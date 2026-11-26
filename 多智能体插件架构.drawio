@@ -1,0 +1,897 @@
+<?xml version='1.0' encoding='utf-8'?>
+<mxfile host="app.diagrams.net" version="26.0.0" type="device">
+  <diagram id="p1" name="01 总体架构">
+    <mxGraphModel dx="1700" dy="1100" grid="1" gridSize="10" page="1" pageWidth="1700" pageHeight="1100">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="title" value="01 总体架构  |  多智能体独立交互插件" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#18345A;strokeColor=#18345A;fontColor=#FFFFFF;fontSize=22;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="40" y="20" width="1600" height="58" as="geometry" />
+        </mxCell>
+        <mxCell id="subtitle" value="v1 核心：主管-专员、顺序流水线；自由圆桌为轻量版；对抗辩论为 v2。" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F2F4F7;strokeColor=#788594;fontColor=#20344B;fontSize=14;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="40" y="90" width="1600" height="55" as="geometry" />
+        </mxCell>
+        <mxCell id="ref" value="依据：技术共识文档 v0.14 · §1、§4、§10、§13、§15    |    本图描述设计，不代表已实现；🔶 待确认 / ⚠ 待验证" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F2F4F7;strokeColor=#788594;fontColor=#20344B;fontSize=12;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="40" y="1020" width="1600" height="45" as="geometry" />
+        </mxCell>
+        <mxCell id="entry" value="用户 / DSH 模式选择器&#10;注册 agent preset；新建会话即新房间" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F2F4F7;strokeColor=#788594;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="590" y="170" width="500" height="85" as="geometry" />
+        </mxCell>
+        <mxCell id="ui" value="房间界面&#10;合并时间线 · 成员抽屉 · 任务板&#10;流水线 / 四模式配置 · Agent 详情" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#EAF2FF;strokeColor=#5C83BE;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="590" y="300" width="500" height="100" as="geometry" />
+        </mxCell>
+        <mxCell id="service" value="房间服务与编排&#10;成员 / 任务 / 模板 / 审批 / 预算" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FFF3D8;strokeColor=#C99C31;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="590" y="450" width="500" height="90" as="geometry" />
+        </mxCell>
+        <mxCell id="topology" value="TopologyEngine&#10;每模式 / run：策略与调度" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FFF3D8;strokeColor=#C99C31;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="70" y="610" width="390" height="95" as="geometry" />
+        </mxCell>
+        <mxCell id="bus" value="MessageBus&#10;每房间一个：路由 / 可靠投递" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FFF3D8;strokeColor=#C99C31;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="650" y="610" width="390" height="95" as="geometry" />
+        </mxCell>
+        <mxCell id="agent" value="Agent 运行时&#10;根会话 + 子 Agent 独立 Session" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F0E8F7;strokeColor=#9270A7;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="1210" y="610" width="390" height="95" as="geometry" />
+        </mxCell>
+        <mxCell id="domain" value="插件 storage domain&#10;房间 / 成员 / 任务 / run / mailbox&#10;审批 / 检查点 / 预算 / 审计" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#E6F4E6;strokeColor=#70A872;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="280" y="800" width="450" height="110" as="geometry" />
+        </mxCell>
+        <mxCell id="dsh" value="DSH / Cordis 能力&#10;Agent 生命周期 · Session JSONL&#10;Inbox · systemPrompt · tokenMeter" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F2F4F7;strokeColor=#788594;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="950" y="800" width="470" height="110" as="geometry" />
+        </mxCell>
+        <mxCell id="edge0" value="选择 / 交互" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=0.300000;exitY=1.000000;entryX=0.300000;entryY=0.000000;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="entry" target="ui">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="740" y="280" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="edge1" value="操作 / 查询" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=0.300000;exitY=1.000000;entryX=0.300000;entryY=0.000000;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="ui" target="service">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="740" y="420" />
+              <mxPoint x="740" y="430" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="edge2" value="选择策略" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=0.000000;exitY=0.666667;entryX=0.692308;entryY=0.000000;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="service" target="topology">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="570" y="510" />
+              <mxPoint x="340" y="510" />
+              <mxPoint x="340" y="590" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="edge3" value="发布消息" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=0.500000;exitY=1.000000;entryX=0.487179;entryY=0.000000;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="service" target="bus">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="840" y="560" />
+              <mxPoint x="840" y="590" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="edge4" value="计划 / 下一目标" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=1.000000;exitY=0.315789;entryX=0.000000;entryY=0.315789;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="topology" target="bus">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="480" y="640" />
+              <mxPoint x="630" y="640" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="edge5" value="投递" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=1.000000;exitY=0.315789;entryX=0.000000;entryY=0.315789;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="bus" target="agent">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="1060" y="640" />
+              <mxPoint x="1190" y="640" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="edge6" value="运行状态" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=1.000000;exitY=0.736842;entryX=0.488889;entryY=0.000000;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="topology" target="domain">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="480" y="680" />
+              <mxPoint x="500" y="680" />
+              <mxPoint x="500" y="780" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="edge7" value="mailbox" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=0.307692;exitY=1.000000;entryX=1.000000;entryY=0.272727;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="bus" target="domain">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="770" y="730" />
+              <mxPoint x="770" y="830" />
+              <mxPoint x="750" y="830" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="edge8" value="会话与运行" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=0.000000;exitY=0.736842;entryX=0.489362;entryY=0.000000;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="agent" target="dsh">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="1190" y="680" />
+              <mxPoint x="1180" y="680" />
+              <mxPoint x="1180" y="780" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="edge9" value="配置与状态" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=0.300000;exitY=1.000000;entryX=0.711111;entryY=0.000000;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="service" target="domain">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="740" y="560" />
+              <mxPoint x="740" y="600" />
+              <mxPoint x="640" y="600" />
+              <mxPoint x="640" y="770" />
+              <mxPoint x="600" y="770" />
+              <mxPoint x="600" y="780" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram id="p2" name="02 房间与成员">
+    <mxGraphModel dx="1700" dy="1100" grid="1" gridSize="10" page="1" pageWidth="1700" pageHeight="1100">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="title" value="02 房间与成员  |  多智能体独立交互插件" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#18345A;strokeColor=#18345A;fontColor=#FFFFFF;fontSize=22;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="40" y="20" width="1600" height="58" as="geometry" />
+        </mxCell>
+        <mxCell id="subtitle" value="房间隔离；一个根 Session 对应一个房间。用户默认消息进入主控，也可直接与任意成员对话。" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F2F4F7;strokeColor=#788594;fontColor=#20344B;fontSize=14;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="40" y="90" width="1600" height="55" as="geometry" />
+        </mxCell>
+        <mxCell id="ref" value="依据：技术共识文档 v0.14 · §4、§5、§15.10    |    本图描述设计，不代表已实现；🔶 待确认 / ⚠ 待验证" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F2F4F7;strokeColor=#788594;fontColor=#20344B;fontSize=12;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="40" y="1020" width="1600" height="45" as="geometry" />
+        </mxCell>
+        <mxCell id="user" value="用户&#10;查看全部成员；创建 / 删除成员" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#EAF2FF;strokeColor=#5C83BE;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="60" y="200" width="350" height="95" as="geometry" />
+        </mxCell>
+        <mxCell id="root" value="主控 Agent / 根 Session&#10;主管 / 流程经理 / 主持人&#10;承载 L1 与房间生命周期" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F0E8F7;strokeColor=#9270A7;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="650" y="200" width="410" height="100" as="geometry" />
+        </mxCell>
+        <mxCell id="resident" value="常驻专员 / 子专员&#10;保留 AgentHandle + Session&#10;列入成员树，可跨任务复用" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F0E8F7;strokeColor=#9270A7;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="220" y="440" width="420" height="110" as="geometry" />
+        </mxCell>
+        <mxCell id="temp" value="临时 Agent&#10;由 task_create 创建，单任务使用&#10;不列入成员树，任务结束释放并归档" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F0E8F7;strokeColor=#9270A7;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="1060" y="440" width="450" height="110" as="geometry" />
+        </mxCell>
+        <mxCell id="member" value="成员服务&#10;room_member_create / list / remove&#10;不提供 room_member_update" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FFF3D8;strokeColor=#C99C31;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="650" y="650" width="410" height="100" as="geometry" />
+        </mxCell>
+        <mxCell id="permission" value="管理权限&#10;用户可管理全房间；主控 / 专员只能管理自己创建的下级&#10;主控不可删除；有运行任务先终止或移交，删除需确认" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F2F4F7;strokeColor=#788594;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="70" y="840" width="780" height="115" as="geometry" />
+        </mxCell>
+        <mxCell id="view" value="可观察性&#10;右侧成员树显示角色、状态、任务、token；可查看轨迹与产物&#10;合并时间线显示开关仅影响显示；直聊通知主控 system_notice" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#EAF2FF;strokeColor=#5C83BE;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="900" y="840" width="700" height="115" as="geometry" />
+        </mxCell>
+        <mxCell id="edge0" value="默认对话" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=1.000000;exitY=0.315789;entryX=0.000000;entryY=0.300000;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="user" target="root">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="430" y="230" />
+              <mxPoint x="630" y="230" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="edge1" value="创建 / 指派" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=0.292683;exitY=1.000000;entryX=1.000000;entryY=0.272727;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="root" target="resident">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="770" y="320" />
+              <mxPoint x="770" y="470" />
+              <mxPoint x="660" y="470" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="edge2" value="任务触发" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=0.707317;exitY=1.000000;entryX=0.000000;entryY=0.272727;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="root" target="temp">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="940" y="320" />
+              <mxPoint x="940" y="470" />
+              <mxPoint x="1040" y="470" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="edge3" value="UI 管理" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=0.285714;exitY=1.000000;entryX=0.000000;entryY=0.300000;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="user" target="member">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="160" y="320" />
+              <mxPoint x="160" y="680" />
+              <mxPoint x="630" y="680" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="edge4" value="管理自有下级" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=1.000000;exitY=0.727273;entryX=0.292683;entryY=0.000000;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="resident" target="member">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="660" y="520" />
+              <mxPoint x="770" y="520" />
+              <mxPoint x="770" y="630" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="edge5" value="校验 / 审计" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=0.512195;exitY=0.000000;entryX=0.512195;entryY=1.000000;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="member" target="root">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="860" y="630" />
+              <mxPoint x="860" y="320" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram id="p3" name="03 消息投递闭环">
+    <mxGraphModel dx="1700" dy="1100" grid="1" gridSize="10" page="1" pageWidth="1700" pageHeight="1100">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="title" value="03 消息投递闭环  |  多智能体独立交互插件" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#18345A;strokeColor=#18345A;fontColor=#FFFFFF;fontSize=22;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="40" y="20" width="1600" height="58" as="geometry" />
+        </mxCell>
+        <mxCell id="subtitle" value="MessageBus 负责实际投递；TopologyEngine 只产生投递计划并决定下一步。" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F2F4F7;strokeColor=#788594;fontColor=#20344B;fontSize=14;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="40" y="90" width="1600" height="55" as="geometry" />
+        </mxCell>
+        <mxCell id="ref" value="依据：技术共识文档 v0.14 · §13.1、§15.1–15.9    |    本图描述设计，不代表已实现；🔶 待确认 / ⚠ 待验证" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F2F4F7;strokeColor=#788594;fontColor=#20344B;fontSize=12;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="40" y="1020" width="1600" height="45" as="geometry" />
+        </mxCell>
+        <mxCell id="pub" value="① 发布者&#10;用户 / Agent / 引擎&#10;publish(message)" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#EAF2FF;strokeColor=#5C83BE;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="40" y="210" width="300" height="100" as="geometry" />
+        </mxCell>
+        <mxCell id="bus" value="② MessageBus&#10;mailbox 先写 queued&#10;messageId / 幂等键" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FFF3D8;strokeColor=#C99C31;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="420" y="210" width="300" height="100" as="geometry" />
+        </mxCell>
+        <mxCell id="plan" value="③ TopologyEngine&#10;filterContext → DeliveryPlan&#10;消息 / 产物 / 快照" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FFF3D8;strokeColor=#C99C31;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="800" y="210" width="330" height="100" as="geometry" />
+        </mxCell>
+        <mxCell id="deliver" value="④ MessageBus 按计划投递&#10;目标可用后 followup / steer&#10;UserMessage 带来源与 messageId" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FFF3D8;strokeColor=#C99C31;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="1200" y="210" width="400" height="100" as="geometry" />
+        </mxCell>
+        <mxCell id="target" value="⑤ Agent Inbox / 独立 Session&#10;inserted → delivered&#10;claimed → claimed" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F0E8F7;strokeColor=#9270A7;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="1200" y="455" width="400" height="100" as="geometry" />
+        </mxCell>
+        <mxCell id="result" value="⑥ 事件与业务回执&#10;room_message / node_result / turn-end&#10;通过 MessageBus 回传" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FFF3D8;strokeColor=#C99C31;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="800" y="455" width="330" height="100" as="geometry" />
+        </mxCell>
+        <mxCell id="onmsg" value="⑦ TopologyEngine.onMessage&#10;更新 RunLedger、选择下一目标&#10;必要时再次 publish" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FFF3D8;strokeColor=#C99C31;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="420" y="455" width="300" height="100" as="geometry" />
+        </mxCell>
+        <mxCell id="ledger" value="mailbox / runs / tasks&#10;单向状态推进、去重、对账" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#E6F4E6;strokeColor=#70A872;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="40" y="455" width="300" height="100" as="geometry" />
+        </mxCell>
+        <mxCell id="failure" value="投递失败：未 inserted 超时才按 attempt 重试，耗尽进入 dead_letter；已 inserted 未 claimed 只报警、不重复投递。discarded 由 Inbox 事件记录；状态不得倒退。" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F2F4F7;strokeColor=#788594;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="80" y="710" width="1500" height="100" as="geometry" />
+        </mxCell>
+        <mxCell id="distinction" value="消息 completed = 业务回执的投递状态；任务 completed 只能由 node_result 提交并校验。room_message 不结束节点或 turn。" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FFF0EA;strokeColor=#C47455;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="80" y="850" width="1500" height="75" as="geometry" />
+        </mxCell>
+        <mxCell id="edge0" value="publish" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=1.000000;exitY=0.300000;entryX=0.000000;entryY=0.300000;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="pub" target="bus">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="360" y="240" />
+              <mxPoint x="400" y="240" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="edge1" value="请求计划" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=1.000000;exitY=0.300000;entryX=0.000000;entryY=0.300000;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="bus" target="plan">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="740" y="240" />
+              <mxPoint x="780" y="240" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="edge2" value="返回计划" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=1.000000;exitY=0.300000;entryX=0.000000;entryY=0.300000;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="plan" target="deliver">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="1150" y="240" />
+              <mxPoint x="1180" y="240" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="edge3" value="实际投递" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=0.300000;exitY=1.000000;entryX=0.300000;entryY=0.000000;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="deliver" target="target">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="1320" y="330" />
+              <mxPoint x="1320" y="430" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="edge4" value="事件 / 结果" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=0.000000;exitY=0.250000;entryX=1.000000;entryY=0.250000;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="target" target="result">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="1180" y="480" />
+              <mxPoint x="1150" y="480" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="edge5" value="经总线交给引擎" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=0.000000;exitY=0.250000;entryX=1.000000;entryY=0.250000;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="result" target="onmsg">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="780" y="480" />
+              <mxPoint x="740" y="480" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="edge6" value="更新账本" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=0.000000;exitY=0.250000;entryX=1.000000;entryY=0.250000;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="onmsg" target="ledger">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="400" y="480" />
+              <mxPoint x="360" y="480" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="edge7" value="下一消息 / 重试" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=0.700000;exitY=0.000000;entryX=0.300000;entryY=1.000000;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="ledger" target="bus">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="250" y="430" />
+              <mxPoint x="250" y="340" />
+              <mxPoint x="510" y="340" />
+              <mxPoint x="510" y="330" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram id="p4" name="04 模式与上下文">
+    <mxGraphModel dx="1700" dy="1100" grid="1" gridSize="10" page="1" pageWidth="1700" pageHeight="1100">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="title" value="04 模式与上下文  |  多智能体独立交互插件" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#18345A;strokeColor=#18345A;fontColor=#FFFFFF;fontSize=22;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="40" y="20" width="1600" height="58" as="geometry" />
+        </mxCell>
+        <mxCell id="subtitle" value="四种模式由同一总线承载；不同策略决定目标、可见上下文、发言与终止。" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F2F4F7;strokeColor=#788594;fontColor=#20344B;fontSize=14;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="40" y="90" width="1600" height="55" as="geometry" />
+        </mxCell>
+        <mxCell id="ref" value="依据：技术共识文档 v0.14 · §2、§3、§9、§15.4–15.5    |    本图描述设计，不代表已实现；🔶 待确认 / ⚠ 待验证" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F2F4F7;strokeColor=#788594;fontColor=#20344B;fontSize=12;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="40" y="1020" width="1600" height="45" as="geometry" />
+        </mxCell>
+        <mxCell id="engine" value="TopologyEngine 生命周期&#10;init · selectNextSpeaker · filterContext · onMessage · shouldTerminate · onFinish" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FFF3D8;strokeColor=#C99C31;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="480" y="170" width="720" height="85" as="geometry" />
+        </mxCell>
+        <mxCell id="round" value="自由圆桌 · v1 轻量&#10;每条消息广播至各自 Session；每轮更新共识快照&#10;用户点名 + 发言意愿竞价；被点名者必须回应" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#EAF2FF;strokeColor=#5C83BE;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="60" y="360" width="730" height="140" as="geometry" />
+        </mxCell>
+        <mxCell id="super" value="主管-专员 · v1 核心&#10;用户 → 主管 → 专员 / 子专员&#10;独立 Session；点对点 task_assign / task_report&#10;同级默认互不可见" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F0E8F7;strokeColor=#9270A7;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="880" y="360" width="730" height="140" as="geometry" />
+        </mxCell>
+        <mxCell id="pipeline" value="顺序流水线 · v1 核心&#10;流程经理 + 单链 A → B → C；下游接收前序产物与任务&#10;配置 reworkTo / 上限；不支持 fan-out / merge" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#E6F4E6;strokeColor=#70A872;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="60" y="630" width="730" height="140" as="geometry" />
+        </mxCell>
+        <mxCell id="debate" value="对抗辩论 · v2&#10;正反方独立 Session；按轮次传对方论点与用户插话&#10;用户可插话、裁决或终止；轮次上限后请用户裁决" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F2F4F7;strokeColor=#788594;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="880" y="630" width="730" height="140" as="geometry" />
+        </mxCell>
+        <mxCell id="context" value="上下文边界：仅圆桌具有逻辑共享历史——广播到每个独立 Session，不另建共享 transcript；其他模式按任务、上游产物或对方论点路由。" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FFF0EA;strokeColor=#C47455;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="130" y="860" width="1420" height="75" as="geometry" />
+        </mxCell>
+        <mxCell id="edge0" value="广播" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=0.500000;exitY=1.000000;entryX=1.000000;entryY=0.285714;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="engine" target="round">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="840" y="280" />
+              <mxPoint x="840" y="400" />
+              <mxPoint x="810" y="400" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="edge1" value="点对点" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=1.000000;exitY=0.705882;entryX=0.493151;entryY=0.000000;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="engine" target="super">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="1220" y="230" />
+              <mxPoint x="1240" y="230" />
+              <mxPoint x="1240" y="340" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="edge2" value="按工序" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=0.694444;exitY=1.000000;entryX=1.000000;entryY=0.285714;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="engine" target="pipeline">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="980" y="280" />
+              <mxPoint x="980" y="350" />
+              <mxPoint x="850" y="350" />
+              <mxPoint x="850" y="670" />
+              <mxPoint x="810" y="670" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="edge3" value="按轮次" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=0.305556;exitY=1.000000;entryX=0.000000;entryY=0.500000;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="engine" target="debate">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="700" y="280" />
+              <mxPoint x="700" y="350" />
+              <mxPoint x="800" y="350" />
+              <mxPoint x="800" y="700" />
+              <mxPoint x="860" y="700" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram id="p5" name="05 任务与审批">
+    <mxGraphModel dx="1700" dy="1100" grid="1" gridSize="10" page="1" pageWidth="1700" pageHeight="1100">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="title" value="05 任务与审批  |  多智能体独立交互插件" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#18345A;strokeColor=#18345A;fontColor=#FFFFFF;fontSize=22;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="40" y="20" width="1600" height="58" as="geometry" />
+        </mxCell>
+        <mxCell id="subtitle" value="任务树与审批是独立的领域状态；主管汇报节奏由其 L2 Prompt 决定。" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F2F4F7;strokeColor=#788594;fontColor=#20344B;fontSize=14;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="40" y="90" width="1600" height="55" as="geometry" />
+        </mxCell>
+        <mxCell id="ref" value="依据：技术共识文档 v0.14 · §8、§15.8、§15.11    |    本图描述设计，不代表已实现；🔶 待确认 / ⚠ 待验证" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F2F4F7;strokeColor=#788594;fontColor=#20344B;fontSize=12;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="40" y="1020" width="1600" height="45" as="geometry" />
+        </mxCell>
+        <mxCell id="request" value="用户目标 → 主控拆解&#10;房间级执行模式" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#EAF2FF;strokeColor=#5C83BE;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="60" y="190" width="350" height="95" as="geometry" />
+        </mxCell>
+        <mxCell id="approval" value="审批后执行&#10;waiting_approval → 用户确认；&#10;驳回则重规划 planVersion + 意见" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FFF3D8;strokeColor=#C99C31;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="500" y="190" width="450" height="100" as="geometry" />
+        </mxCell>
+        <mxCell id="auto" value="自主执行&#10;无需计划审批，直接派发" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FFF3D8;strokeColor=#C99C31;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="1040" y="190" width="440" height="100" as="geometry" />
+        </mxCell>
+        <mxCell id="task" value="task_create / list / update&#10;用户 / 主控可创建；专员只在自己任务下建子任务&#10;目标、验收、依赖、writeScope、负责人" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FFF3D8;strokeColor=#C99C31;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="460" y="430" width="720" height="110" as="geometry" />
+        </mxCell>
+        <mxCell id="state" value="任务状态&#10;pending → assigned → running&#10;→ completed / failed / blocked / cancelled" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#E6F4E6;strokeColor=#70A872;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="50" y="660" width="560" height="110" as="geometry" />
+        </mxCell>
+        <mxCell id="result" value="node_result&#10;校验 assignee / run / running / attempt&#10;completed 校验 schema、产物存在及工作区范围&#10;写状态后 concludeTurn；重复提交幂等" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F0E8F7;strokeColor=#9270A7;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="680" y="660" width="850" height="120" as="geometry" />
+        </mxCell>
+        <mxCell id="rules" value="指定 assignee 时生成 task_assign；未指定则 pending。task_update 只能取消，不能设置 completed / failed / blocked。两种执行模式均无最终验收门；用户可事后要求返工。" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FFF0EA;strokeColor=#C47455;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="90" y="860" width="1450" height="90" as="geometry" />
+        </mxCell>
+        <mxCell id="edge0" value="审批模式" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=1.000000;exitY=0.315789;entryX=0.000000;entryY=0.300000;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="request" target="approval">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="430" y="220" />
+              <mxPoint x="480" y="220" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="edge1" value="自主模式" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=0.685714;exitY=0.000000;entryX=0.000000;entryY=0.300000;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="request" target="auto">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="300" y="170" />
+              <mxPoint x="1010" y="170" />
+              <mxPoint x="1010" y="220" />
+              <mxPoint x="1020" y="220" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="edge2" value="用户通过" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=0.711111;exitY=1.000000;entryX=0.500000;entryY=0.000000;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="approval" target="task">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="820" y="310" />
+              <mxPoint x="820" y="410" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="edge3" value="派发" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=0.500000;exitY=1.000000;entryX=1.000000;entryY=0.272727;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="auto" target="task">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="1260" y="310" />
+              <mxPoint x="1260" y="460" />
+              <mxPoint x="1200" y="460" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="edge4" value="创建 / 领取" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=0.000000;exitY=0.727273;entryX=0.696429;entryY=0.000000;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="task" target="state">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="440" y="510" />
+              <mxPoint x="440" y="640" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="edge5" value="执行上报" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=1.000000;exitY=0.545455;entryX=0.000000;entryY=0.500000;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="state" target="result">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="630" y="720" />
+              <mxPoint x="660" y="720" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram id="p6" name="06 流水线与返工">
+    <mxGraphModel dx="1700" dy="1100" grid="1" gridSize="10" page="1" pageWidth="1700" pageHeight="1100">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="title" value="06 流水线与返工  |  多智能体独立交互插件" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#18345A;strokeColor=#18345A;fontColor=#FFFFFF;fontSize=22;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="40" y="20" width="1600" height="58" as="geometry" />
+        </mxCell>
+        <mxCell id="subtitle" value="v1 单链 + 返工回边；工序交接产物具体形式 🔶 待确认。" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F2F4F7;strokeColor=#788594;fontColor=#20344B;fontSize=14;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="40" y="90" width="1600" height="55" as="geometry" />
+        </mxCell>
+        <mxCell id="ref" value="依据：技术共识文档 v0.14 · §9、§12、§15.11    |    本图描述设计，不代表已实现；🔶 待确认 / ⚠ 待验证" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F2F4F7;strokeColor=#788594;fontColor=#20344B;fontSize=12;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="40" y="1020" width="1600" height="45" as="geometry" />
+        </mxCell>
+        <mxCell id="template" value="模板列表 / 工序编辑器&#10;无模板：对话 → 草案 → 用户确认 → 保存&#10;节点定义角色、输入输出契约、工具、模型、完成判定" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#EAF2FF;strokeColor=#5C83BE;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="60" y="180" width="640" height="115" as="geometry" />
+        </mxCell>
+        <mxCell id="start" value="选择模板 + 填写参数&#10;启动 run；创建运行实例与历史" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FFF3D8;strokeColor=#C99C31;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="930" y="180" width="570" height="115" as="geometry" />
+        </mxCell>
+        <mxCell id="A" value="工序 A&#10;输入 → 输出 / 产物引用&#10;completed 检查点" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F0E8F7;strokeColor=#9270A7;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="100" y="440" width="330" height="100" as="geometry" />
+        </mxCell>
+        <mxCell id="B" value="工序 B&#10;输入：A 的产物 + 本节点任务&#10;completed 检查点" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F0E8F7;strokeColor=#9270A7;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="650" y="440" width="360" height="100" as="geometry" />
+        </mxCell>
+        <mxCell id="C" value="工序 C&#10;输入：B 的产物 + 本节点任务&#10;completed 检查点" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F0E8F7;strokeColor=#9270A7;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="1210" y="440" width="340" height="100" as="geometry" />
+        </mxCell>
+        <mxCell id="rework" value="返工规则&#10;配置 reworkTo 与最大次数；目标及受影响下游重新执行 / 新 attempt&#10;下游 invalidated；返工目标之前已完成的上游不重跑" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FFF3D8;strokeColor=#C99C31;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="210" y="680" width="1260" height="115" as="geometry" />
+        </mxCell>
+        <mxCell id="limits" value="检查点推进到最后 completed 节点；停止或崩溃后用户手动继续。v1 不支持 fan-out、fan-in 或并行 merge；v2 再考虑 DAG。" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F2F4F7;strokeColor=#788594;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="130" y="860" width="1420" height="75" as="geometry" />
+        </mxCell>
+        <mxCell id="edge0" value="确认后启动" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=1.000000;exitY=0.260870;entryX=0.000000;entryY=0.260870;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="template" target="start">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="720" y="210" />
+              <mxPoint x="910" y="210" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="edge1" value="执行" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=0.000000;exitY=0.695652;entryX=0.696970;entryY=0.000000;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="start" target="A">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="910" y="260" />
+              <mxPoint x="710" y="260" />
+              <mxPoint x="710" y="410" />
+              <mxPoint x="330" y="410" />
+              <mxPoint x="330" y="420" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="edge2" value="产物交接" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=1.000000;exitY=0.300000;entryX=0.000000;entryY=0.300000;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="A" target="B">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="450" y="470" />
+              <mxPoint x="630" y="470" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="edge3" value="产物交接" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=1.000000;exitY=0.300000;entryX=0.000000;entryY=0.300000;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="B" target="C">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="1030" y="470" />
+              <mxPoint x="1190" y="470" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="edge4" value="需要返工" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=0.000000;exitY=0.700000;entryX=0.698413;entryY=0.000000;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="C" target="rework">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="1190" y="510" />
+              <mxPoint x="1090" y="510" />
+              <mxPoint x="1090" y="660" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="edge5" value="退回示例" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=0.301587;exitY=0.000000;entryX=0.000000;entryY=0.700000;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="rework" target="B">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="590" y="660" />
+              <mxPoint x="590" y="510" />
+              <mxPoint x="630" y="510" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram id="p7" name="07 配置与隔离">
+    <mxGraphModel dx="1700" dy="1100" grid="1" gridSize="10" page="1" pageWidth="1700" pageHeight="1100">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="title" value="07 配置与隔离  |  多智能体独立交互插件" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#18345A;strokeColor=#18345A;fontColor=#FFFFFF;fontSize=22;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="40" y="20" width="1600" height="58" as="geometry" />
+        </mxCell>
+        <mxCell id="subtitle" value="全部房间级：创建时从模板复制快照；房间独立修改，下一轮生效。" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F2F4F7;strokeColor=#788594;fontColor=#20344B;fontSize=14;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="40" y="90" width="1600" height="55" as="geometry" />
+        </mxCell>
+        <mxCell id="ref" value="依据：技术共识文档 v0.14 · §6、§7、第三部分 1–6    |    本图描述设计，不代表已实现；🔶 待确认 / ⚠ 待验证" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F2F4F7;strokeColor=#788594;fontColor=#20344B;fontSize=12;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="40" y="1020" width="1600" height="45" as="geometry" />
+        </mxCell>
+        <mxCell id="templates" value="角色 / 组织 / 模式模板&#10;仅用于创建时的初始值" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#EAF2FF;strokeColor=#5C83BE;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="70" y="190" width="380" height="90" as="geometry" />
+        </mxCell>
+        <mxCell id="snapshot" value="房间配置快照&#10;Prompt、模型 / provider、工具、Skills、插件、预算" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#E6F4E6;strokeColor=#70A872;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="650" y="190" width="420" height="90" as="geometry" />
+        </mxCell>
+        <mxCell id="agent" value="每 Agent scoped 运行时组合&#10;setup(agentCtx, agent) 注入；恢复后须重装" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F0E8F7;strokeColor=#9270A7;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="1230" y="190" width="390" height="90" as="geometry" />
+        </mxCell>
+        <mxCell id="prompt" value="Prompt 分层&#10;L0 平台硬边界 section -900；L1 模式 section 10&#10;L2 角色 section 20 / persona；L3 任务 context 100&#10;L4 用户消息；禁止 complete=true" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F0E8F7;strokeColor=#9270A7;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="80" y="420" width="700" height="150" as="geometry" />
+        </mxCell>
+        <mxCell id="guard" value="工具与消息权限守卫&#10;按 Agent 工具策略、房间拓扑及调用者校验&#10;关键约束由守卫执行；临时越权默认关闭" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FFF3D8;strokeColor=#C99C31;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="900" y="420" width="660" height="150" as="geometry" />
+        </mxCell>
+        <mxCell id="workspace" value="房间工作区 = 根会话 workingDirectory；成员继承房间 sandbox。writeScope 重叠任务串行，读任务可并行；它是调度约束，不能代替权限强制。" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F2F4F7;strokeColor=#788594;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="80" y="670" width="1500" height="95" as="geometry" />
+        </mxCell>
+        <mxCell id="risks" value="⚠ 待实测：每 Agent 插件组合隔离、嵌套 Agent 深度与 parentAgent 限制；API key / baseURL 通过注册的 provider route 选择。Prompt 装配校验失败应拒绝启动。" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FFF0EA;strokeColor=#C47455;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="80" y="825" width="1500" height="95" as="geometry" />
+        </mxCell>
+        <mxCell id="edge0" value="复制" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=1.000000;exitY=0.333333;entryX=0.000000;entryY=0.333333;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="templates" target="snapshot">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="470" y="220" />
+              <mxPoint x="630" y="220" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="edge1" value="按成员装配" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=1.000000;exitY=0.333333;entryX=0.000000;entryY=0.333333;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="snapshot" target="agent">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="1090" y="220" />
+              <mxPoint x="1210" y="220" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="edge2" value="分层配置" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=0.000000;exitY=0.666667;entryX=0.700000;entryY=0.000000;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="snapshot" target="prompt">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="630" y="250" />
+              <mxPoint x="570" y="250" />
+              <mxPoint x="570" y="400" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="edge3" value="工具调用校验" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=0.307692;exitY=1.000000;entryX=0.696970;entryY=0.000000;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="agent" target="guard">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="1350" y="300" />
+              <mxPoint x="1350" y="390" />
+              <mxPoint x="1360" y="390" />
+              <mxPoint x="1360" y="400" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="edge4" value="作用域内注册" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=0.000000;exitY=0.666667;entryX=1.000000;entryY=0.266667;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="agent" target="prompt">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="1210" y="250" />
+              <mxPoint x="1080" y="250" />
+              <mxPoint x="1080" y="410" />
+              <mxPoint x="810" y="410" />
+              <mxPoint x="810" y="460" />
+              <mxPoint x="800" y="460" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram id="p8" name="08 存储与恢复">
+    <mxGraphModel dx="1700" dy="1100" grid="1" gridSize="10" page="1" pageWidth="1700" pageHeight="1100">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="title" value="08 存储与恢复  |  多智能体独立交互插件" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#18345A;strokeColor=#18345A;fontColor=#FFFFFF;fontSize=22;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="40" y="20" width="1600" height="58" as="geometry" />
+        </mxCell>
+        <mxCell id="subtitle" value="两类真相源分离；图中的恢复步骤描述插件责任，具体表结构仍需实现验证。" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F2F4F7;strokeColor=#788594;fontColor=#20344B;fontSize=14;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="40" y="90" width="1600" height="55" as="geometry" />
+        </mxCell>
+        <mxCell id="ref" value="依据：技术共识文档 v0.14 · §12、§13、§15.6    |    本图描述设计，不代表已实现；🔶 待确认 / ⚠ 待验证" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F2F4F7;strokeColor=#788594;fontColor=#20344B;fontSize=12;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="40" y="1020" width="1600" height="45" as="geometry" />
+        </mxCell>
+        <mxCell id="domain" value="插件 domain / KV 表&#10;rooms · agents · tasks · runs · mailbox&#10;pipelines / steps · checkpoints · approvals&#10;reports · interrupts · audit · 预算" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#E6F4E6;strokeColor=#70A872;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="70" y="190" width="630" height="140" as="geometry" />
+        </mxCell>
+        <mxCell id="jsonl" value="DSH Session JSONL&#10;对话 / 工具事件真相源；agents.create 持久化&#10;resume 修复未闭合 turn；插件不复制对话历史" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#E6F4E6;strokeColor=#70A872;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="960" y="190" width="630" height="140" as="geometry" />
+        </mxCell>
+        <mxCell id="load" value="① 加载 domain、校验版本&#10;读取房间 / 成员 / 运行 / mailbox" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FFF3D8;strokeColor=#C99C31;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="80" y="450" width="440" height="100" as="geometry" />
+        </mxCell>
+        <mxCell id="resume" value="② 先恢复主控，再逐层恢复子 Agent&#10;重装 Prompt、工具、Skills、模型路由" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FFF3D8;strokeColor=#C99C31;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="620" y="450" width="440" height="100" as="geometry" />
+        </mxCell>
+        <mxCell id="reconcile" value="③ 会话 / Inbox / mailbox 对账&#10;缺失 Session → orphaned；重建拓扑&#10;幂等核对，避免重复投递" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FFF3D8;strokeColor=#C99C31;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="1160" y="450" width="450" height="100" as="geometry" />
+        </mxCell>
+        <mxCell id="review" value="④ 异常 running → needs_review&#10;TOOL_OUTCOME_UNKNOWN 先核对副作用&#10;不自动续跑" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FFF0EA;strokeColor=#C47455;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="250" y="700" width="560" height="100" as="geometry" />
+        </mxCell>
+        <mxCell id="continue" value="⑤ 用户手动继续&#10;保留已完成检查点；中断节点核查后&#10;选择继续 / 重试 / 跳过或标记完成" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#EAF2FF;strokeColor=#5C83BE;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="900" y="700" width="560" height="100" as="geometry" />
+        </mxCell>
+        <mxCell id="uncertain" value="🔶 Q23：推荐节点级检查点 + DSH 步骤级持久化，粒度仍待确认；文档另处要求挂载 checkpoint policy，存在状态标注张力。" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FFF0EA;strokeColor=#C47455;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="120" y="880" width="1440" height="75" as="geometry" />
+        </mxCell>
+        <mxCell id="edge0" value="读取" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=0.492063;exitY=1.000000;entryX=0.704545;entryY=0.000000;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="domain" target="load">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="380" y="350" />
+              <mxPoint x="380" y="420" />
+              <mxPoint x="390" y="420" />
+              <mxPoint x="390" y="430" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="edge1" value="恢复会话" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=0.000000;exitY=0.714286;entryX=0.704545;entryY=0.000000;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="jsonl" target="resume">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="940" y="290" />
+              <mxPoint x="930" y="290" />
+              <mxPoint x="930" y="430" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="edge2" value="按成员树" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=1.000000;exitY=0.300000;entryX=0.000000;entryY=0.300000;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="load" target="resume">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="540" y="480" />
+              <mxPoint x="600" y="480" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="edge3" value="核对" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=1.000000;exitY=0.300000;entryX=0.000000;entryY=0.300000;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="resume" target="reconcile">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="1080" y="480" />
+              <mxPoint x="1140" y="480" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="edge4" value="中断 / 不一致" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=0.311111;exitY=1.000000;entryX=1.000000;entryY=0.300000;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="reconcile" target="review">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="1300" y="570" />
+              <mxPoint x="1300" y="690" />
+              <mxPoint x="840" y="690" />
+              <mxPoint x="840" y="730" />
+              <mxPoint x="830" y="730" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="edge5" value="用户决策" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=1.000000;exitY=0.500000;entryX=0.000000;entryY=0.500000;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="review" target="continue">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="830" y="750" />
+              <mxPoint x="880" y="750" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram id="p9" name="09 预算、终止与并发">
+    <mxGraphModel dx="1700" dy="1100" grid="1" gridSize="10" page="1" pageWidth="1700" pageHeight="1100">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="title" value="09 预算、终止与并发  |  多智能体独立交互插件" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#18345A;strokeColor=#18345A;fontColor=#FFFFFF;fontSize=22;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="40" y="20" width="1600" height="58" as="geometry" />
+        </mxCell>
+        <mxCell id="subtitle" value="预算按 token 计量，阈值 100%；终止与删除、暂停是不同操作。" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F2F4F7;strokeColor=#788594;fontColor=#20344B;fontSize=14;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="40" y="90" width="1600" height="55" as="geometry" />
+        </mxCell>
+        <mxCell id="ref" value="依据：技术共识文档 v0.14 · §6.6、§12、§14    |    本图描述设计，不代表已实现；🔶 待确认 / ⚠ 待验证" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F2F4F7;strokeColor=#788594;fontColor=#20344B;fontSize=12;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="40" y="1020" width="1600" height="45" as="geometry" />
+        </mxCell>
+        <mxCell id="meter" value="tokenMeter.measure(session)&#10;按请求回放 tokenUsage；房间总预算必填&#10;Agent 子预算可选，恢复后重新汇总" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F2F4F7;strokeColor=#788594;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="70" y="200" width="570" height="120" as="geometry" />
+        </mxCell>
+        <mxCell id="budget" value="达到 100%&#10;terminate：终止并标记 budget_exhausted&#10;alert：继续运行、提醒并记录" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FFF3D8;strokeColor=#C99C31;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="950" y="200" width="570" height="120" as="geometry" />
+        </mxCell>
+        <mxCell id="agentstop" value="Agent 普通 Stop&#10;cancel(user, keepInbox: true)&#10;保留已排队输入" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F0E8F7;strokeColor=#9270A7;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="70" y="470" width="570" height="110" as="geometry" />
+        </mxCell>
+        <mxCell id="roomstop" value="房间终止全部&#10;先停止调度；沿成员树终止运行 Agent&#10;保留各成员队列和检查点" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F0E8F7;strokeColor=#9270A7;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="950" y="470" width="570" height="110" as="geometry" />
+        </mxCell>
+        <mxCell id="archive" value="stop-and-archive 不带 keepInbox：清空待处理输入；普通 Stop 不清队列。Session / 任务 / 产物 / 检查点保留；无插件级暂停。" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FFF0EA;strokeColor=#C47455;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="80" y="700" width="1450" height="100" as="geometry" />
+        </mxCell>
+        <mxCell id="scope" value="writeScope 在房间工作区内；重叠写任务串行、读任务可并行。产物目录：.multiagent/artifacts/&lt;runId&gt;/&lt;taskId&gt;/。每 Agent 独立 worktree 属 v2。" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#E6F4E6;strokeColor=#70A872;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="80" y="850" width="1450" height="90" as="geometry" />
+        </mxCell>
+        <mxCell id="edge0" value="累加 / 达上限" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=1.000000;exitY=0.333333;entryX=0.000000;entryY=0.333333;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="meter" target="budget">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="660" y="240" />
+              <mxPoint x="930" y="240" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="edge1" value="子预算终止" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=0.000000;exitY=0.666667;entryX=1.000000;entryY=0.272727;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="budget" target="agentstop">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="930" y="280" />
+              <mxPoint x="670" y="280" />
+              <mxPoint x="670" y="500" />
+              <mxPoint x="660" y="500" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="edge2" value="房间预算终止" style="orthogonalLoop=1;jettySize=auto;html=1;endArrow=block;endSize=8;strokeColor=#53687E;strokeWidth=1.5;fontSize=12;labelBackgroundColor=#FFFFFF;edgeStyle=none;rounded=0;exitX=0.298246;exitY=1.000000;entryX=0.298246;entryY=0.000000;exitPerimeter=1;entryPerimeter=1;" edge="1" parent="1" source="budget" target="roomstop">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="1120" y="340" />
+              <mxPoint x="1120" y="450" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram id="p10" name="10 已知问题与设计边界">
+    <mxGraphModel dx="1700" dy="1100" grid="1" gridSize="10" page="1" pageWidth="1700" pageHeight="1100">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="title" value="10 已知问题与设计边界  |  多智能体独立交互插件" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#18345A;strokeColor=#18345A;fontColor=#FFFFFF;fontSize=22;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="40" y="20" width="1600" height="58" as="geometry" />
+        </mxCell>
+        <mxCell id="subtitle" value="以下为文档明确保留的待确认事项和技术风险；不把历史版本中的冲突描述视作最新定案。" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F2F4F7;strokeColor=#788594;fontColor=#20344B;fontSize=14;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="40" y="90" width="1600" height="55" as="geometry" />
+        </mxCell>
+        <mxCell id="ref" value="依据：技术共识文档 v0.14 · §4.2、§9.5、§11、第三部分    |    本图描述设计，不代表已实现；🔶 待确认 / ⚠ 待验证" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F2F4F7;strokeColor=#788594;fontColor=#20344B;fontSize=12;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="40" y="1020" width="1600" height="45" as="geometry" />
+        </mxCell>
+        <mxCell id="pending" value="🔶 产品待确认&#10;同工作区多个同模式房间（推荐允许）；房间命名（推荐复用会话标题）；&#10;流水线交接产物形式；Q23 检查点保存粒度。" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FFF0EA;strokeColor=#C47455;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="80" y="190" width="1500" height="120" as="geometry" />
+        </mxCell>
+        <mxCell id="tech" value="⚠ 技术待验证&#10;parentAgent 与嵌套层级限制；每 Agent 插件隔离方案；provider route 与模型配置；&#10;自研消息总线投递回执 / 去重 / 恢复；storage domain 表结构与对账。" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FFF0EA;strokeColor=#C47455;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="80" y="380" width="1500" height="130" as="geometry" />
+        </mxCell>
+        <mxCell id="conflict" value="文档冲突 / 解释边界&#10;Q23 标为待确认，但 §12.3 / §12.6 又要求 checkpoint policy；需确认最终粒度。&#10;§15.3 的成功投递措辞与 §15.8 的 inserted 回执口径应统一；按后者表达回执。" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F2F4F7;strokeColor=#788594;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="80" y="580" width="1500" height="130" as="geometry" />
+        </mxCell>
+        <mxCell id="v2" value="v2 / 后续：对抗辩论、实验台、流水线 DAG 并行、独立 worktree、可选跨房间仪表盘。&#10;参考优先级：第一、三部分及 §15 的新结论优先于保留的 v0.1 旧文。" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#EAF2FF;strokeColor=#5C83BE;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="80" y="800" width="1500" height="100" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram id="p11" name="11 待收敛的接口语义">
+    <mxGraphModel dx="1700" dy="1100" grid="1" gridSize="10" page="1" pageWidth="1700" pageHeight="1100">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="title" value="11 待收敛的接口语义  |  多智能体独立交互插件" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#18345A;strokeColor=#18345A;fontColor=#FFFFFF;fontSize=22;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="40" y="20" width="1600" height="58" as="geometry" />
+        </mxCell>
+        <mxCell id="subtitle" value="文档内部仍有交叉约束；以下为需要设计澄清的问题，而非补充的既定实现。" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F2F4F7;strokeColor=#788594;fontColor=#20344B;fontSize=14;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="40" y="90" width="1600" height="55" as="geometry" />
+        </mxCell>
+        <mxCell id="ref" value="依据：技术共识文档 v0.14 · §5、§6、§8、§9、§12、§13、§15    |    本图描述设计，不代表已实现；🔶 待确认 / ⚠ 待验证" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F2F4F7;strokeColor=#788594;fontColor=#20344B;fontSize=12;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="40" y="1020" width="1600" height="45" as="geometry" />
+        </mxCell>
+        <mxCell id="gate" value="审批 / 依赖 / 写入冲突与派发&#10;§15.11 说指定负责人立即发 task_assign；§8.3 又要求审批后派发，且调度需检查 dependsOn 与 writeScope。创建、指派、投递、启动的门控时点需统一。" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FFF0EA;strokeColor=#C47455;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="80" y="180" width="720" height="145" as="geometry" />
+        </mxCell>
+        <mxCell id="hierarchy" value="多层组织的汇报路由&#10;专员可创建子专员，但 room_message 称专员只能发给“主管”；尚未明确这里指根主控还是直接上级，以及各层任务汇报权限。" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FFF0EA;strokeColor=#C47455;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="880" y="180" width="720" height="145" as="geometry" />
+        </mxCell>
+        <mxCell id="resume2" value="返工与恢复位置&#10;返工后下游 invalidated、新 attempt；“最后 completed 节点”如何结合有效 attempt 与失效区间计算，需要细化。" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FFF0EA;strokeColor=#C47455;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="80" y="420" width="720" height="140" as="geometry" />
+        </mxCell>
+        <mxCell id="delivery2" value="崩溃时重投与用户继续&#10;恢复要求核对 / 重投 mailbox，同时异常 run 又不得自动推进；需明确对账是否可唤醒 Agent，claimed 消息如何避免重复执行。" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FFF0EA;strokeColor=#C47455;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="880" y="420" width="720" height="140" as="geometry" />
+        </mxCell>
+        <mxCell id="authority" value="双真相源对账&#10;会话日志对应对话事件，domain 对应编排状态；“不一致时以日志修插件”需细化各字段权威来源，审批、依赖及预算等不能笼统由日志覆盖。" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FFF0EA;strokeColor=#C47455;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="80" y="660" width="720" height="140" as="geometry" />
+        </mxCell>
+        <mxCell id="guards" value="工具权限与界面边界&#10;详情抽屉可编辑层应与 L0/L1 不可编辑一致；临时越权不能突破平台硬边界。writeScope 的任务级运行时强制方式仍需验证。" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#FFF0EA;strokeColor=#C47455;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="880" y="660" width="720" height="140" as="geometry" />
+        </mxCell>
+        <mxCell id="attention" value="图中的流程依据现有文档表达；以上问题尚无确定答案，不应据图推断实现细节。" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#F2F4F7;strokeColor=#788594;fontColor=#20344B;fontSize=16;spacing=10;strokeWidth=1.5;align=center;verticalAlign=middle;" vertex="1" parent="1">
+          <mxGeometry x="240" y="880" width="1200" height="70" as="geometry" />
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>
