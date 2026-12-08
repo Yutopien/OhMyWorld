@@ -1,0 +1,58 @@
+import { budget, budgetTrackingFields, modelReference, promptProfile, roomMode, tools } from './configuration';
+import { pipelineDefinition } from './pipelines';
+import {
+  boolean, defineTable, dictionary, integerBetween, listOf, nonblank, nonnegativeInteger, oneOf,
+  positiveInteger, shape, text, timestamp,
+} from './schema';
+import type { Infer } from './schema';
+
+const snapshotMember = shape({ localId: nonblank, name: nonblank, role: nonblank }, {
+  parentLocalId: nonblank,
+  promptProfile,
+  model: modelReference,
+  tools,
+  skills: listOf(nonblank),
+  budget,
+});
+
+/** 快照按字段保存房间配置和模板副本，模型配置沿用 DSH 目录引用。 */
+const configSnapshot = shape({ configVersion: positiveInteger }, {
+  workingDirectory: nonblank,
+  sandbox: nonblank,
+  executionMode: oneOf(['approval-required', 'autonomous']),
+  model: modelReference,
+  members: listOf(snapshotMember),
+  pipeline: pipelineDefinition,
+  memberVisibility: dictionary(boolean),
+  onlyRoot: boolean,
+  maxDepth: integerBetween(1, 5),
+  maxMembers: positiveInteger,
+  maxRounds: positiveInteger,
+  summarizationModel: modelReference,
+  retryLimit: integerBetween(1, 5),
+  reworkLimit: integerBetween(1, 5),
+  timeoutMinutes: positiveInteger,
+});
+export type RoomConfigSnapshot = Infer<typeof configSnapshot>;
+
+/** roomId 即根 Session ID，title 只缓存原生标题。 */
+export const roomSchema = defineTable('roomId', shape({
+  roomId: nonblank,
+  mode: roomMode,
+  title: text,
+  // 草案未定义完整枚举，v1 区分可用与已归档。
+  status: oneOf(['active', 'archived']),
+  configSnapshot,
+  budget,
+  lastEventSeq: nonnegativeInteger,
+  createdAt: timestamp,
+  updatedAt: timestamp,
+}, {
+  // 省略时上层采用 conservative，避免校验时隐式改写记录。
+  deliveryPolicy: oneOf(['conservative', 'responsive']),
+  ...budgetTrackingFields,
+  archivedAt: timestamp,
+  archivedBy: nonblank,
+}));
+
+export type RoomRecord = Infer<typeof roomSchema.is>;
