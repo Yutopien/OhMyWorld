@@ -1,0 +1,54 @@
+- insert:
+    - id: multiagent-room-storage
+      name: cordis:group
+      group: true
+      isolate:
+        storage: true
+        storageDomain: true
+        storage.backend.json: true
+      config:
+        - id: storage
+          name: '@deepseek-ai/dsh-storage'
+        - id: storage-json
+          name: '@deepseek-ai/dsh-storage-json'
+          config:
+            root: !!js dshHomePath('plugin-data', 'multiagent-room')
+        - id: storage-domain
+          name: '@deepseek-ai/dsh-storage-domain'
+          config:
+            backend: json
+        - id: multiagent-room
+          name: '@local/dsh-multiagent-room'
+    - id: preset-multiagent-room
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: multiagent-room
+        name: 多智能体房间
+        description: 多智能体房间的独立会话预设
+        plugins:
+          # 存储服务与检查点策略共用预设内的作用域，保留 Host 原生会话服务。
+          - id: room-session-durability
+            name: cordis:group
+            group: true
+            isolate:
+              sessionPersistence: true
+            config:
+              - id: session-persistence
+                name: '@deepseek-ai/dsh-session-persistence-jsonl'
+                config:
+                  root: !!js dshHomePath('sessions')
+              - id: session-checkpoints
+                name: '@deepseek-ai/dsh-session-checkpoint-policy'
+          - id: room-compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+                config:
+                  # DSH Host 已负责自动压力和溢出恢复。此处提供房间内的手动入口。
+                  auto: false
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
