@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,6 +16,17 @@ const requireFromBundle = createRequire(join(bundleRoot, 'package.json'));
 interface ClientRegistration {
   id: string;
   factory: () => { apply: () => void };
+}
+
+/**
+ * 删除临时验收目录，但不穿透其中的 junction。
+ * Windows 上 rmSync(recursive) 会跟随 junction 删除它指向的真实目录，
+ * 而这里的 junction 指向仓库 node_modules，直接递归会掏空真实依赖。
+ */
+function removeFixture(root: string): void {
+  const link = join(root, 'node_modules');
+  if (lstatSync(link, { throwIfNoEntry: false })?.isSymbolicLink()) unlinkSync(link);
+  rmSync(root, { recursive: true, force: true });
 }
 
 describe('DSH bundle 构建产物', () => {
@@ -57,6 +68,30 @@ describe('DSH bundle 构建产物', () => {
     });
     expect(registrations.map(registration => registration.id)).toEqual([manifest.name]);
     expect(registrations[0]?.factory().apply()).toBeUndefined();
+  });
+
+  it('导出中英文展示元数据与图标，且图标为自包含 SVG', () => {
+    for (const locale of ['zh', 'en']) {
+      const path = requireFromBundle.resolve(`${manifest.name}/locale/${locale}.json`);
+      expect(path).toBe(join(bundleRoot, 'locale', `${locale}.json`));
+      const meta = JSON.parse(readFileSync(path, 'utf8')) as { meta?: { title?: unknown; description?: unknown } };
+      expect(typeof meta.meta?.title).toBe('string');
+      expect((meta.meta?.title as string).trim().length).toBeGreaterThan(0);
+      expect(typeof meta.meta?.description).toBe('string');
+      expect((meta.meta?.description as string).trim().length).toBeGreaterThan(0);
+      // 详情页回退到 README，因此不得声明指向不存在文件的 meta.detail。
+      expect(meta.meta).not.toHaveProperty('detail');
+    }
+    expect(manifest.files).toContain('icon.svg');
+    const iconPath = requireFromBundle.resolve(`${manifest.name}/icon`);
+    expect(iconPath).toBe(join(bundleRoot, 'icon.svg'));
+    const icon = readFileSync(iconPath, 'utf8');
+    expect(icon).toMatch(/^<svg[\s>]/);
+    expect(icon).toContain('viewBox="0 0 36 36"');
+    for (const forbidden of ['<script', '<style', 'foreignObject', '<image', 'onload=', 'xlink:href']) {
+      expect(icon).not.toContain(forbidden);
+    }
+    expect(Buffer.byteLength(icon)).toBeLessThan(256 * 1024);
   });
 
   it('bundle 组装独立房间账本，房间预设同时挂载 JSONL 持久化和检查点策略', () => {
@@ -137,7 +172,8 @@ describe('任务验收命令', () => {
   });
 
   afterAll(() => {
-    if (fixtureRoot !== undefined) rmSync(fixtureRoot, { recursive: true, force: true });
+    if (fixtureRoot === undefined) return;
+    removeFixture(fixtureRoot);
   });
 
   function runTask(...paths: string[]) {
@@ -170,5 +206,31 @@ describe('任务验收命令', () => {
     expect(result.status, result.output).toBe(1);
     expect(result.output).toContain(diagnostic);
     expect(result.output).not.toMatch(/^PASS\b/m);
+  }, 25_000);
+
+  it('验收结束后保留真实依赖，只删除临时目录与 junction', () => {
+    const realRoot = mkdtempSync(join(tmpdir(), 'dsh fixture real '));
+    const fixture = mkdtempSync(join(tmpdir(), 'dsh fixture link '));
+    try {
+      writeFileSync(join(realRoot, 'marker.txt'), 'kept', 'utf8');
+      symlinkSync(realRoot, join(fixture, 'node_modules'), 'junction');
+      writeFileSync(join(fixture, 'fixture.txt'), 'temp', 'utf8');
+
+      removeFixture(fixture);
+
+      // 临时目录被整体删除，junction 指向的真实目录必须原样保留。
+      expect(statSync(fixture, { throwIfNoEntry: false })).toBeUndefined();
+      expect(readFileSync(join(realRoot, 'marker.txt'), 'utf8')).toBe('kept');
+    } finally {
+      rmSync(fixture, { recursive: true, force: true });
+      rmSync(realRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('验收命令跑完不影响仓库依赖', () => {
+    const marker = join(bundleRoot, 'node_modules', '@deepseek-ai', 'dsh-storage-domain', 'package.json');
+    expect(statSync(marker, { throwIfNoEntry: false })?.isFile()).toBe(true);
+    expect(runTask('passing.test.mjs').status).toBe(0);
+    expect(statSync(marker, { throwIfNoEntry: false })?.isFile()).toBe(true);
   }, 25_000);
 });

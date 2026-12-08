@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Multi-agent room",
+    "description": "Create a multi-agent room in DSH: a coordinator leads resident members that collaborate in a shared workspace through roundtable, supervisor-specialist or sequential pipeline modes, with tasks, approvals and artifacts recorded in a dedicated run ledger that resumes from saved progress after a restart."
+  }
+}

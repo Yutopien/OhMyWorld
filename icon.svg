@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" fill="none" role="img" aria-label="Multi-agent room">
+  <rect x="4.6" y="6.6" width="26.8" height="22.8" rx="6" stroke="#5B6BC0" stroke-width="2.2"/>
+  <circle cx="18" cy="14.6" r="3" fill="#5B6BC0"/>
+  <circle cx="12.7" cy="22" r="2.5" fill="#8A97D8"/>
+  <circle cx="23.3" cy="22" r="2.5" fill="#8A97D8"/>
+</svg>
