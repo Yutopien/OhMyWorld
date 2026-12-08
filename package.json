@@ -14,6 +14,7 @@
     ".": "./dist/host.js",
     "./client": "./dist/client.js",
     "./locale/*.json": "./locale/*.json",
+    "./templates/*": "./templates/*",
     "./icon": "./icon.svg"
   },
   "files": ["dist", "cordis.patch.yml", "locale", "templates", "icon.svg"],

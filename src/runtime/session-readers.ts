@@ -6,7 +6,10 @@ interface ProjectionSnapshot {
 
 /** DSH Session、持久日志和原生投影的最小只读接口。 */
 export interface SessionReaderContext<Event, Header, Session extends { header: Header; snapshotEvents(): readonly Event[] }> {
-  sessions: { get(id: string): Session | undefined };
+  sessions: {
+    get(id: string): Session | undefined;
+    flush?(session: Session): Promise<boolean>;
+  };
   sessionPersistence: {
     stat(id: string): Promise<unknown | undefined>;
     open(id: string, access: 'read'): Promise<{
@@ -47,6 +50,31 @@ function asUsage(value: unknown): TokenUsage | undefined {
   return { uncachedInputTokens, cacheReadTokens, cacheWriteTokens, outputTokens };
 }
 
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === 'object' && value !== null ? value as Record<string, unknown> : undefined;
+}
+
+function withCompactionUsage<Event>(events: readonly Event[]): readonly Event[] {
+  const settlements = events.map(asRecord);
+  const samples = settlements.flatMap(event => {
+    if (event?.type !== 'compaction/summary' || typeof event.time !== 'number') return [];
+    const usage = asRecord(event.data)?.usage;
+    return asRecord(usage) ? [{ time: event.time, usage }] : [];
+  });
+  if (samples.length === 0) return events;
+  const turn = settlements.reduce((max, event) => {
+    const value = asRecord(event?.data)?.turn;
+    return typeof value === 'number' ? Math.max(max, value) : max;
+  }, 0) + 1;
+  // 0.2.2-rc.5 将压缩用量保存在 compaction/summary，tokenUsage 只折叠 assistant 样本。
+  // 临时补入彼此独立的计费样本，保留原投影的缓存归一化和换样逻辑，不写回会话。
+  const supplemental = samples.map(({ time, usage }, index) => ({
+    type: 'assistant/attempt', seq: events.length + index, time,
+    data: { turn, step: index + 1, stream: [{ type: 'chunk', time, chunk: { type: 'usage', usage } }] },
+  }));
+  return [...events, ...(supplemental as unknown as readonly Event[])];
+}
+
 function asInbox(value: unknown): RuntimeSessionSnapshot<unknown, unknown>['inbox'] {
   if (typeof value !== 'object' || value === null || !('next-turn' in value) || !('next-step' in value)
     || !Array.isArray(value['next-turn']) || !Array.isArray(value['next-step'])) return undefined;
@@ -69,6 +97,22 @@ export class SessionReaders<Event, Header, Session extends { header: Header; sna
       const { events } = await handle.read(0);
       const { snapshot: { values } } = this.ctx.sessionProjections.restore({}, events, 0, handle.header, handle.inheritedEventCount);
       return this.snapshot(handle.header, events, values);
+    } finally {
+      await handle.close();
+    }
+  }
+
+  /** 在线也先刷盘，再将完整持久事件交给 DSH tokenUsage 投影。 */
+  async readTokenUsage(sessionId: string): Promise<TokenUsage | undefined> {
+    const { sessions, sessionPersistence, sessionProjections } = this.ctx;
+    const live = sessions.get(sessionId);
+    if (live !== undefined) await sessions.flush?.(live);
+    if (await sessionPersistence.stat(sessionId) === undefined) return undefined;
+    const handle = await sessionPersistence.open(sessionId, 'read');
+    try {
+      const { events } = await handle.read(0);
+      const { snapshot: { values } } = sessionProjections.restore({}, withCompactionUsage(events), 0, handle.header, handle.inheritedEventCount);
+      return asUsage(values.tokenUsage);
     } finally {
       await handle.close();
     }

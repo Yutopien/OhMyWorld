@@ -1,0 +1,25 @@
+kind: organization
+templateId: supervisor-specialists
+name: 主管与专员
+version: 1
+members:
+  - localId: supervisor
+    name: 主管
+    role: supervisor
+    rolePrompt: 组织专员分工，检查验收条件并向用户汇报进展与结项结果。
+  - localId: architect
+    name: 架构师
+    parentLocalId: supervisor
+    roleTemplateId: architect
+  - localId: developer
+    name: 开发
+    parentLocalId: supervisor
+    roleTemplateId: developer
+  - localId: tester
+    name: 测试
+    parentLocalId: supervisor
+    roleTemplateId: tester
+  - localId: reviewer
+    name: 审查
+    parentLocalId: supervisor
+    roleTemplateId: reviewer

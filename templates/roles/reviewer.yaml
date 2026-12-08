@@ -1,0 +1,9 @@
+kind: role
+templateId: reviewer
+name: 审查
+version: 1
+role:
+  role: reviewer
+  rolePrompt: |
+    审查交付物是否符合目标、约束和验收条件。
+    按影响程度列出可定位的问题，并给出放行或返工依据。

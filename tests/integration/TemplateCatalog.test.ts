@@ -1,0 +1,266 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DomainFacility } from '@deepseek-ai/dsh-storage-domain';
+import { JsonStorageBackend } from '@deepseek-ai/dsh-storage-json';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { RoomSetup } from '../../src/domain/RoomSetup';
+import type { CreateRoomInput, RoomSetupOptions } from '../../src/domain/RoomSetup';
+import { TemplateCatalog, TemplateCatalogError } from '../../src/domain/TemplateCatalog';
+import type { TemplateDraft, WorkspaceTemplate, WorkspaceTemplateStore } from '../../src/domain/TemplateCatalog';
+import { RunLedger } from '../../src/storage';
+import { validatePipeline } from '../../src/topology';
+
+const workspace = '/workspace/one';
+const otherWorkspace = '/workspace/two';
+const user = { kind: 'user', id: 'operator' } as const;
+const agent = { kind: 'agent', id: 'root' } as const;
+const model = { provider: 'local-models', model: 'code-model', reasoningEffort: 'medium', maxTokens: 4096 };
+const modelRole = {
+  kind: 'role', templateId: 'builder', name: '构建', role: { role: 'builder', rolePrompt: '构建初版', model },
+} satisfies TemplateDraft;
+const demoPipeline = {
+  kind: 'pipeline', templateId: 'build', name: '构建流水线', definition: {
+    nodes: [{
+      nodeId: 'step-a', role: modelRole.templateId, inputContract: { source: 'parameters' },
+      outputContract: { objective: '交付文件' }, completionCriteria: '文件已列入 manifest',
+      outputSchema: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] },
+    }],
+    edges: [],
+  },
+} satisfies TemplateDraft;
+
+function templates() {
+  const records = new Map<string, WorkspaceTemplate>();
+  const key = (scope: string, kind: string, id: string) => JSON.stringify([scope, kind, id]);
+  const store = {
+    list: vi.fn<WorkspaceTemplateStore['list']>(scope => [...records].filter(([id]) => JSON.parse(id)[0] === scope)
+      .map(([, template]) => structuredClone(template))),
+    put: vi.fn<WorkspaceTemplateStore['put']>((scope, template, expected) => {
+      const id = key(scope, template.kind, template.templateId);
+      if ((records.get(id)?.version ?? 'missing') !== expected) {
+        throw new TemplateCatalogError('template/version-conflict', '模板版本已改变');
+      }
+      records.set(id, structuredClone(template));
+    }),
+    remove: vi.fn<WorkspaceTemplateStore['remove']>((scope, kind, templateId, expected) => {
+      const id = key(scope, kind, templateId);
+      if (records.get(id)?.version !== expected) throw new TemplateCatalogError('template/version-conflict', '模板版本已改变');
+      records.delete(id);
+    }),
+  } satisfies WorkspaceTemplateStore;
+  return { store, catalog: new TemplateCatalog({ store, validatePipeline }) };
+}
+
+const cleanup: (() => Promise<void>)[] = [];
+afterEach(async () => { for (const close of cleanup.splice(0)) await close(); });
+
+async function setup(overrides: Partial<RoomSetupOptions> = {}) {
+  const path = await mkdtemp(join(tmpdir(), 'room-setup-'));
+  const backend = new JsonStorageBackend(path);
+  const context = { emit: vi.fn(), logger: { warn: vi.fn() }, storage: { backend: { get: () => backend } } };
+  const domain = new DomainFacility(context as unknown as ConstructorParameters<typeof DomainFacility>[0], { backend: 'json' });
+  const ledger = await RunLedger.open(domain);
+  cleanup.push(async () => { await ledger.close(); await backend.close(); await rm(path, { recursive: true, force: true }); });
+  const { catalog, store } = templates();
+  let sequence = 0;
+  const rooms = new RoomSetup({
+    ledger, catalog, validatePipeline, validateModel: vi.fn(), createRuntime: vi.fn(async () => {}),
+    newId: kind => `${kind}-${++sequence}`, now: () => 1000, ...overrides,
+  });
+  return { ledger, catalog, store, rooms };
+}
+
+function createInput(rootSessionId: string, overrides: Partial<CreateRoomInput> = {}): CreateRoomInput {
+  return { rootSessionId, workspace, title: '同名房间', mode: 'supervisor', model, budget: { limit: 1000, policy: 'alert' }, ...overrides };
+}
+
+describe('TemplateCatalog', () => {
+  it('从随包资源读取三类内置样板与汇报文本并拒绝改删', async () => {
+    const { catalog, store } = templates();
+    const builtin = await catalog.list(workspace);
+    expect(builtin.map(entry => entry.kind)).toEqual([...Array(6).fill('role'), 'organization', 'pipeline']);
+    expect(builtin.every(entry => entry.source === 'builtin')).toBe(true);
+    const sample = (await catalog.get(workspace, 'role', 'developer'))!;
+    sample.role.rolePrompt = '改动返回值';
+    expect((await catalog.get(workspace, 'role', 'developer'))?.role.rolePrompt).not.toBe(sample.role.rolePrompt);
+    await expect(catalog.save(workspace, user, { ...modelRole, templateId: 'developer' })).rejects.toMatchObject({ code: 'template/read-only' });
+    await expect(catalog.remove(workspace, user, 'organization', 'supervisor-specialists', 1)).rejects.toMatchObject({ code: 'template/read-only' });
+    expect(store.put).not.toHaveBeenCalled();
+    expect(store.remove).not.toHaveBeenCalled();
+    await expect(catalog.reportingPrompt()).resolves.toMatch(/里程碑.*软汇报/u);
+    const styles = await Promise.all([catalog.reportingPrompt(), catalog.reportingPrompt('fully-automatic'), catalog.reportingPrompt('live-stream')]);
+    expect(new Set(styles).size).toBe(3);
+  });
+
+  it('按工作区维护三个类型，检查变更版本，并在确认前拒绝主控草案', async () => {
+    const { catalog, store } = templates();
+    const org = {
+      kind: 'organization', templateId: 'laboratory', name: '团队',
+      members: [{ localId: 'lead', name: '主管', roleTemplateId: modelRole.templateId }],
+    } satisfies TemplateDraft;
+    await expect(catalog.save(workspace, agent, modelRole)).rejects.toMatchObject({ code: 'template/forbidden' });
+    await expect(catalog.confirmDraft(workspace, user, demoPipeline, false)).rejects.toMatchObject({ code: 'template/confirmation-required' });
+    expect(store.put).not.toHaveBeenCalled();
+    await expect(catalog.save(workspace, user, modelRole)).resolves.toMatchObject({ version: 1 });
+    await catalog.save(workspace, user, org);
+    await catalog.confirmDraft(workspace, user, demoPipeline, true);
+    expect((await catalog.list(workspace)).filter(entry => entry.source === 'workspace').map(entry => entry.kind))
+      .toEqual(['role', 'organization', 'pipeline']);
+    expect((await catalog.list(otherWorkspace)).every(entry => entry.source === 'builtin')).toBe(true);
+    for (const [kind, id] of [['role', 'builder'], ['organization', 'laboratory'], ['pipeline', 'build']] as const) {
+      await expect(catalog.get(otherWorkspace, kind, id)).resolves.toBeUndefined();
+      await expect(catalog.remove(otherWorkspace, user, kind, id, 1)).rejects.toMatchObject({ code: 'template/unknown' });
+    }
+    await expect(catalog.save(workspace, user, { ...modelRole, name: '新版' }, 1)).resolves.toMatchObject({ version: 2 });
+    await expect(catalog.remove(workspace, user, 'role', 'builder', 1)).rejects.toMatchObject({ code: 'template/version-conflict' });
+    await catalog.remove(workspace, user, 'pipeline', 'build', 1);
+    await expect(catalog.get(workspace, 'pipeline', 'build')).resolves.toBeUndefined();
+  });
+
+  it('拒绝嵌套凭据、额外字段、未知角色、并行分支、非法返工和错误契约', async () => {
+    const { catalog, store } = templates();
+    await catalog.save(workspace, user, modelRole);
+    const node = demoPipeline.definition.nodes[0]!;
+    const credential = 'sensitive-value';
+    const invalidTemplates: unknown[] = [
+      { ...modelRole, templateId: 'key', role: { ...modelRole.role, model: { ...model, apiKey: credential } } },
+      { ...modelRole, templateId: 'unknown', source: 'builtin' },
+      { ...modelRole, templateId: 'version', version: 9 },
+      { kind: 'organization', templateId: 'bad-org', name: '组织', members: [
+        { localId: 'root', name: '主管', role: 'supervisor', model: { ...model, baseURL: credential } },
+      ] },
+      { ...demoPipeline, definition: { ...demoPipeline.definition, nodes: [{ ...node, role: 'unknown' }] } },
+      { ...demoPipeline, definition: { ...demoPipeline.definition, nodes: [{ ...node, reworkTo: 'step-a' }] } },
+      { ...demoPipeline, definition: { ...demoPipeline.definition, nodes: [{ ...node, completionCriteria: '' }] } },
+      { ...demoPipeline, definition: { ...demoPipeline.definition, nodes: [{ ...node, outputSchema: { type: 'oops' } }] } },
+      { ...demoPipeline, definition: { ...demoPipeline.definition, nodes: [{ ...node, model: { ...model, baseURL: credential } }] } },
+      { ...demoPipeline, definition: { ...demoPipeline.definition, nodes: [{ ...node, inputContract: { some: { api_key: credential } } }] } },
+      { ...demoPipeline, definition: { nodes: [node, { ...node, nodeId: 'two' }, { ...node, nodeId: 'three' }],
+        edges: [{ from: 'step-a', to: 'two' }, { from: 'step-a', to: 'three' }] } },
+    ];
+    for (const invalid of invalidTemplates) await expect(catalog.save(workspace, user, invalid)).rejects.toThrow();
+    expect(store.put).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(await catalog.list(workspace))).not.toContain(credential);
+  });
+});
+
+describe('RoomSetup', () => {
+  it('用不同根 Session 隔离同名房间和预算，拦截不可用模型与越权模板引用', async () => {
+    const validateModel = vi.fn(candidate => { if (candidate.model === 'missing') throw new Error('模型不在目录中'); });
+    const configureRoot = vi.fn<NonNullable<RoomSetupOptions['configureRoot']>>(async root => {
+      if (root.agentId === 'invalid-prompt') throw new Error('根提示词无法装配');
+    });
+    const { rooms, ledger, catalog } = await setup({ validateModel, configureRoot });
+    await catalog.save(otherWorkspace, user, {
+      kind: 'organization', templateId: 'private', name: '另一个工作区的团队', members: [{ localId: 'root', name: '主管', role: 'supervisor' }],
+    });
+    const first = await rooms.create(createInput('session-1', { config: { executionMode: 'autonomous' }, deliveryPolicy: 'responsive' }));
+    const second = await rooms.create(createInput('session-2', { budget: { limit: 700, policy: 'terminate' } }));
+    expect(first).toMatchObject({ root: { agentId: 'session-1', sessionId: 'session-1', roomId: 'session-1', role: 'supervisor' },
+      room: { roomId: 'session-1', title: '同名房间', mode: 'supervisor', deliveryPolicy: 'responsive', budget: { limit: 1000 },
+        configSnapshot: { configVersion: 1, workingDirectory: workspace, model, executionMode: 'autonomous' } } });
+    expect(second.room).toMatchObject({ roomId: 'session-2', title: first.room.title, budget: { limit: 700 } });
+    expect(first.initialRunId).toBe('session-1:initial');
+    expect(ledger.list('runs')).toEqual([
+      expect.objectContaining({ runId: 'session-1:initial', roomId: 'session-1', mode: 'supervisor', status: 'running' }),
+      expect.objectContaining({ runId: 'session-2:initial', roomId: 'session-2', mode: 'supervisor', status: 'running' }),
+    ]);
+    await expect(rooms.create(createInput('invalid-prompt'))).rejects.toThrow('根提示词无法装配');
+    await expect(rooms.create(createInput('invalid-session', { model: { ...model, model: 'missing' } })))
+      .rejects.toMatchObject({ code: 'room/model-unavailable', message: expect.stringContaining('DSH 设置') });
+    await expect(rooms.create(createInput('wrong-workspace', { selection: { organizationTemplateId: 'private' } })))
+      .rejects.toMatchObject({ code: 'room/unknown-template' });
+    await expect(rooms.reselect('session-1', otherWorkspace, { organizationTemplateId: 'private' }))
+      .rejects.toMatchObject({ code: 'room/unknown-room' });
+    expect(ledger.list('rooms')).toHaveLength(2);
+    expect(ledger.list('agents')).toHaveLength(2);
+    expect(ledger.list('runs')).toHaveLength(2);
+    expect(configureRoot.mock.calls.map(([root, room]) => [root.agentId, room.roomId])).toEqual([
+      ['session-1', 'session-1'], ['session-2', 'session-2'], ['invalid-prompt', 'invalid-prompt'],
+    ]);
+  });
+
+  it('父级先创建，组织快照从实际名单独立导出且只保留配置字段', async () => {
+    const createRuntime = vi.fn<NonNullable<RoomSetupOptions['createRuntime']>>(async () => {});
+    const { rooms, ledger, catalog } = await setup({ createRuntime });
+    await catalog.save(workspace, user, modelRole);
+    await catalog.save(workspace, user, {
+      kind: 'organization', templateId: 'my-team', name: '团队', members: [
+        { localId: 'leaf', name: '测试', parentLocalId: 'child', roleTemplateId: 'tester' },
+        { localId: 'child', name: '构建', parentLocalId: 'root', roleTemplateId: 'builder', skills: ['lint'], budget: { limit: 120, policy: 'alert' } },
+        { localId: 'root', name: '主管', role: 'supervisor', rolePrompt: '甲公司的主管。' },
+      ],
+    });
+    const created = await rooms.create(createInput('team', { selection: { organizationTemplateId: 'my-team' } }));
+    const [child, leaf] = created.members;
+    expect(createRuntime.mock.calls.map(([member, , parent]) => [member.name, parent.name, parent.status]))
+      .toEqual([['构建', '主管', 'active'], ['测试', '构建', 'active']]);
+    expect([child?.status, leaf?.status]).toEqual(['active', 'active']);
+    expect(child).toMatchObject({ ...model, parentAgentId: 'team', skills: ['lint'], budget: { limit: 120 } });
+    const saved = await rooms.saveOrganization('team', workspace, user, { templateId: 'saved-team', name: '房间组织' });
+    expect(saved).toMatchObject({ kind: 'organization', source: 'workspace', members: [
+      { name: '主管', role: 'supervisor', model }, { name: '构建', role: 'builder', model, skills: ['lint'] }, { name: '测试', role: 'tester', model },
+    ] });
+    expect(JSON.stringify(saved)).not.toMatch(/agentId|sessionId|apiKey|baseURL|tokenUsage/u);
+    await catalog.remove(workspace, user, 'role', 'builder', 1);
+    await catalog.remove(workspace, user, 'organization', 'my-team', 1);
+    await expect(rooms.resolveRole(ledger.get('rooms', 'team')!, 'builder')).resolves.toEqual({ role: 'builder', rolePrompt: '构建初版' });
+    const recreated = await rooms.create(createInput('export-copy', { selection: { organizationTemplateId: 'saved-team' } }));
+    expect(recreated.root.promptProfile.rolePrompt?.match(/在关键里程碑/gu)).toHaveLength(1);
+    const updated = await rooms.reselect('team', workspace, { reportingStyle: 'live-stream' });
+    const prompt = updated.room.configSnapshot.members?.[0]?.promptProfile?.rolePrompt;
+    expect(prompt).toMatch(/甲公司的主管。\n\n通过可见/u);
+    expect(ledger.get('agents', 'team')?.promptProfile.rolePrompt).toBe(prompt);
+    expect(createRuntime).toHaveBeenCalledTimes(4);
+  });
+
+  it('模板更新和删除不改已存流水线，仅显式重选复制新版本且保留历史定义', async () => {
+    const { rooms, ledger, catalog, store } = await setup();
+    await catalog.save(workspace, user, modelRole);
+    await catalog.save(workspace, user, demoPipeline);
+    const created = await rooms.create(createInput('pipeline-room', { mode: 'pipeline', selection: { pipelineTemplateId: 'build' } }));
+    expect(created.pipeline).toMatchObject({ roomId: 'pipeline-room', templateVersion: 1, agentBindings: { 'step-a': created.members[0]?.agentId } });
+    expect(created.initialRunId).toBeUndefined();
+    expect(ledger.list('runs')).toEqual([]);
+    expect(ledger.get('pipelines', created.pipeline!.pipelineId)?.nodes).toEqual(created.room.configSnapshot.pipeline?.nodes);
+    expect(ledger.get('agents', created.members[0]!.agentId)).toMatchObject({ status: 'active', ...model });
+    const published = { ...demoPipeline, definition: { ...demoPipeline.definition, nodes: [
+      { ...demoPipeline.definition.nodes[0]!, completionCriteria: '新版验收' },
+    ] } };
+    await catalog.save(workspace, user, published, 1);
+    await catalog.save(workspace, user, { ...modelRole, role: { ...modelRole.role, rolePrompt: '构建新版' } }, 1);
+    published.definition.nodes[0]!.completionCriteria = '修改调用方对象';
+    expect(ledger.get('rooms', 'pipeline-room')?.configSnapshot.pipeline?.nodes[0]?.completionCriteria).toBe('文件已列入 manifest');
+    await expect(rooms.resolveRole(ledger.get('rooms', 'pipeline-room')!, 'builder')).resolves.toMatchObject({ rolePrompt: '构建初版' });
+    const selected = await rooms.reselect('pipeline-room', workspace, { pipelineTemplateId: 'build' });
+    expect(selected).toMatchObject({ room: { configSnapshot: { configVersion: 2 } }, pipeline: { templateVersion: 2, nodes: [{ completionCriteria: '新版验收' }] } });
+    expect(selected.pipeline?.pipelineId).not.toBe(created.pipeline?.pipelineId);
+    await catalog.remove(workspace, user, 'pipeline', 'build', 2);
+    await catalog.remove(workspace, user, 'role', 'builder', 2);
+    store.list.mockClear();
+    const persisted = ledger.get('rooms', 'pipeline-room')!;
+    expect(persisted.configSnapshot.pipeline?.templateVersion).toBe(2);
+    expect(ledger.get('pipelines', created.pipeline!.pipelineId)?.templateVersion).toBe(1);
+    await expect(rooms.resolveRole(persisted, 'builder')).resolves.toMatchObject({ rolePrompt: '构建新版' });
+    expect(store.list).not.toHaveBeenCalled();
+    await expect(rooms.reselect('pipeline-room', workspace, { pipelineTemplateId: 'build' })).rejects.toMatchObject({ code: 'room/unknown-template' });
+    expect(ledger.get('rooms', 'pipeline-room')?.configSnapshot.configVersion).toBe(2);
+  });
+
+  it('仅保存匹配本房间常驻成员的流水线定义', async () => {
+    const { rooms, ledger } = await setup();
+    await rooms.create(createInput('foreign', { mode: 'pipeline' }));
+    await rooms.create(createInput('current', { mode: 'pipeline' }));
+    const definition = {
+      nodes: [{ nodeId: 's', role: 'pipeline-manager', inputContract: {}, outputContract: {}, completionCriteria: '符合验收' }],
+      edges: [], agentBindings: { s: 'foreign' },
+    };
+    await expect(rooms.savePipeline('current', workspace, definition)).rejects.toMatchObject({ code: 'room/invalid-config' });
+    await expect(rooms.savePipeline('current', workspace, { ...definition, agentBindings: { s: 'current', extra: 'current' } }))
+      .rejects.toMatchObject({ code: 'template/invalid' });
+    expect(ledger.list('pipelines')).toEqual([]);
+    const saved = await rooms.savePipeline('current', workspace, { ...definition, agentBindings: { s: 'current' } });
+    expect(saved.pipeline).toMatchObject({ roomId: 'current', agentBindings: { s: 'current' } });
+  });
+});

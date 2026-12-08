@@ -32,6 +32,7 @@ export type TaskEvent =
   | { type: 'check_reply_wait'; now: number }
   | { type: 'review_required' }
   | { type: 'readiness_checked'; dependenciesSatisfied: boolean; approvalsSatisfied: boolean }
+  | { type: 'approval_required' }
   | { type: 'invalidate' }
   | { type: 'restore_result'; inputsMatch: boolean }
   | { type: 'start_new_attempt'; previousAttempt: number; attempt: number }
@@ -100,6 +101,9 @@ export function transitionTask(current: TaskState, event: TaskEvent): TaskTransi
       }
       if (current.status !== 'blocked' && current.status !== 'ready') return undefined;
       return { state: { status: event.dependenciesSatisfied && event.approvalsSatisfied ? 'ready' : 'blocked' } };
+    case 'approval_required':
+      return current.status === 'pending' || current.status === 'ready' || current.status === 'assigned'
+        ? { state: { status: 'blocked' } } : undefined;
     case 'invalidate':
       return current.status === 'completed' ? { state: { status: 'invalidated' } } : undefined;
     case 'restore_result':

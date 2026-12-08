@@ -5,6 +5,9 @@ export type { AgentRuntimeAdapters, AgentRuntimeContext, DeliveryAgent } from '.
 /** DSH 原生 Agent、作用域、启动环境及 Prompt 接口。 */
 export type { AgentSetupAdapters, NativeAgent, NativeAgentContext, RuntimeRoomEnvironment, RuntimeSandbox } from './agent-setup';
 export type { RuntimePrompt } from './prompt-sections';
+/** 用与新建成员相同的装配逻辑绑定已经由 DSH 打开的房间主控。 */
+export { setupAgent } from './agent-setup';
+export type { LiveConfiguration } from './agent-setup';
 /** 只读原生 Session、Inbox 和完整的用量投影。 */
 export { SessionReaders } from './session-readers';
 export type { RuntimeSessionSnapshot, SessionReaderContext } from './session-readers';

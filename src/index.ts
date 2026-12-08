@@ -1,17 +1,117 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { realpath } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
+import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain';
+import { z } from 'zod';
+import { RoomOperations, RunCoordinator, UserInputFanout } from './application';
+import { PeerTransport, RoomMessageBus } from './bus';
+import type { RoomMessageBusOptions } from './bus';
+import type { RoomOperationsOptions } from './application';
+import { ApprovalManager, BudgetMonitor, CompletionWriter, MemberManager, RoomSetup, TaskManager, TemplateCatalog, TemplateCatalogError,
+  isWorkspaceTemplate, validateTemplateTools } from './domain';
+import type { BudgetMonitorOptions, MemberRecordReader, WorkspaceTemplate, WorkspaceTemplateStore } from './domain';
+import { bindBudgetEvents, EventHandlers } from './events';
+import type { RoomEventSource } from './events';
+import { RoomEndpoints, registerRoomEndpoints } from './host-api';
+import type { RoomHostPorts, RoomWebContext } from './host-api';
+import { MailboxReconciliation, RecoveryCoordinator, sessionRecoveryReaders } from './recovery';
+import type { RecoveryCoordinatorOptions } from './recovery';
+import { AgentRuntime, SessionReaders, setupAgent } from './runtime';
+import type { AgentRuntimeAdapters, AgentRuntimeContext, LiveConfiguration, NativeAgent, NativeAgentContext, RuntimeRoomEnvironment, RuntimeSandbox, SessionReaderContext } from './runtime';
 import { RunLedger } from './storage';
-import type { LedgerStorage } from './storage';
+import type { LedgerReader, LedgerStorage } from './storage';
+import { registerRoomTools } from './tools';
+import type { RoomToolContext } from './tools';
+import { validatePipeline } from './topology';
+import type { AgentRecord, MailboxRecord, RoomRecord } from './types';
+import { RoomReadModels } from './views';
+import type { NativeSessionEvent, SessionEventReader } from './views';
+
+/** 已装配好的原生事件处理器与事件源，由 Host 启动阶段注入。 */
+export interface RoomEventBinding {
+  handlers: EventHandlers;
+  source: RoomEventSource;
+}
+
+/** 由房间服务装配恢复所需的原生读取和业务操作，使用同一个已打开的账本。 */
+export interface RoomRecoveryBinding {
+  options: Omit<RecoveryCoordinatorOptions, 'ledger'>;
+  /** 账本与原生证据对账完成后，再解除总线的启动投递保护。 */
+  finishStartup?(roomId: string): void | Promise<void>;
+  /** 在挂载原生事件前提供受控恢复入口。 */
+  ready?(coordinator: RecoveryCoordinator): void;
+}
+
+/** 已有房间服务可提供同一应用实例及总线，供预算业务复用。 */
+export interface RoomBudgetBinding {
+  readUsage?: BudgetMonitorOptions['readUsage'];
+  operations?: Pick<RoomOperations, 'stopForBudget' | 'notifyBudget'>;
+  publish?: RoomOperationsOptions['publish'];
+  authorize?: NonNullable<RoomOperationsOptions['budget']>['authorize'];
+  runtime?: NonNullable<RoomOperationsOptions['budgetStop']>['runtime'];
+  ready?(monitor: BudgetMonitor, operations: RoomOperations): void;
+}
+
+type NativeSession = { header: unknown; snapshotEvents(): readonly unknown[] };
+type NativeReaders = SessionReaderContext<unknown, unknown, NativeSession>;
+type LlmListener = (request: { sessionId?: string; signal?: AbortSignal }, next: () => AsyncIterable<unknown>) => AsyncIterable<unknown>;
+
+interface RoomNativeSession extends NativeSession {
+  readonly id: string;
+  readonly header: { readonly cwd?: string; readonly agentPreset?: string; readonly parentSession?: string };
+  append(type: 'sandbox/mode', data: { mode: RuntimeSandbox }): unknown;
+}
+type RoomNativeMessage = { id: string; role: 'user'; content: readonly { type: 'text'; text: string }[]; source: object };
+interface RoomAgentFiber extends PromiseLike<unknown> { dispose(): void | Promise<void> }
+interface RoomNativeAgent extends NativeAgent {
+  ctx: NativeAgentContext<RoomNativeAgent, unknown> & {
+    plugin(apply: (context: NativeAgentContext<RoomNativeAgent, unknown>) => Promise<void>): RoomAgentFiber;
+  };
+  session: RoomNativeSession;
+  followup(message: RoomNativeMessage): void;
+  steer(message: RoomNativeMessage): void;
+  runMaintenance<T>(work: () => Promise<T>): Promise<T>;
+}
+interface NativeRoomServices {
+  agents: AgentRuntimeContext<RoomNativeAgent, unknown>['agents'];
+  sessions: { get(id: string): RoomNativeSession | undefined };
+  workspaceRegistry: AgentRuntimeContext<RoomNativeAgent, unknown>['workspaceRegistry'] & { unarchiveSession(id: string): Promise<void> };
+  llm: { listProviders(): readonly { id: string }[]; listModels(provider: string): Promise<readonly { id: string; name: string }[]> };
+  agentPresets: { mount(context: NativeAgentContext<RoomNativeAgent, unknown>, presetId: string): Promise<unknown>; presetForSession(session: RoomNativeSession): string | undefined };
+  sandboxPolicy: { resolve(input: { session: RoomNativeSession }): { mode: RuntimeSandbox } };
+  workingDirectory: { get(session: RoomNativeSession): string };
+  sessionTitle: { get(session: RoomNativeSession): { title: string } | undefined; rename(session: RoomNativeSession, title: string): { title: string } };
+  tools: { definitions(): readonly { name: string }[] };
+}
 
 interface HostContext {
   storageDomain: LedgerStorage;
+  get?(name: string): unknown;
   logger: { warn(message: string): void };
   effect(setup: () => () => Promise<void>): unknown;
   provide(name: 'multiagentRoomLedger', ledger: RunLedger): unknown;
+  /** 原生事件源可用时，入口在此挂载房间事件翻译与调度。 */
+  roomEvents?: RoomEventBinding;
+  createRoomRecovery?(ledger: RunLedger): RoomRecoveryBinding;
+  /** 用同一已恢复账本装配任务、审批、消息和成员业务。 */
+  createRoomOperations?(ledger: RunLedger): RoomOperations;
+  inject?(services: ['tools', 'agents'], setup: (ctx: RoomToolContext & Pick<HostContext, 'effect'>) => void): unknown;
+  roomBudget?: RoomBudgetBinding;
+  sessions?: NativeReaders['sessions'];
+  sessionPersistence?: NativeReaders['sessionPersistence'];
+  sessionProjections?: NativeReaders['sessionProjections'];
+  agents?: { get(agentId: string): {
+    cancel(reason: { kind: 'hook'; reason: string }, options: { keepInbox: true }): void;
+    whenIdle(): Promise<void>;
+  } | undefined };
+  on?: RoomEventSource['on'] & ((event: 'llm/stream', listener: LlmListener) => (() => void) | void);
 }
 
 /** 等待 DSH 存储域服务可用后再装配房间账本。 */
 export const inject = ['storageDomain'];
 
-/** 在 Host 启动时补齐账本，再发布服务，并在卸载时关闭存储。 */
+/** 在 Host 启动时补齐账本，再发布服务，并在卸载时关闭存储与原生事件订阅。 */
 export async function apply(ctx: HostContext): Promise<void> {
   const opening = RunLedger.open(ctx.storageDomain, error => ctx.logger.warn(`运行账本通知失败 ${String(error)}`));
   let disposed = false;
@@ -23,10 +123,695 @@ export async function apply(ctx: HostContext): Promise<void> {
   const ledger = await opening;
   if (disposed) return;
   try {
+    const binding = ctx.createRoomRecovery?.(ledger);
     await ledger.recover();
-    if (!disposed) ctx.provide('multiagentRoomLedger', ledger);
+    if (!binding && !ctx.createRoomOperations && ctx.get && ctx.inject) {
+      const start = ctx.inject as unknown as NativeInjection;
+      start.call(ctx, [...nativeServiceNames, 'sessionPersistence', 'sessionProjections'], async nativeContext => {
+        if (disposed) return;
+        const native = nativeRoomServices(nativeContext);
+        if (!native) throw new Error('房间 Host 缺少 DSH 原生运行服务');
+        await attachNativeRoom(nativeContext, native, ledger, () => disposed);
+      });
+      if (!disposed) ctx.provide('multiagentRoomLedger', ledger);
+      return;
+    }
+    const budget = openBudget(ctx, ledger, binding);
+    if (budget) {
+      await budget.operations.recoverLifecycleIntents();
+      await budget.monitor.startup();
+      budget.attach();
+    }
+    if (disposed) return;
+    const recovery = binding && new RecoveryCoordinator({ ...binding.options, ledger });
+    if (recovery) {
+      await recovery.startup();
+      if (disposed) return;
+      const detach = recovery.attach();
+      const interval = setInterval(() => {
+        void recovery.checkTimeouts().catch(error => ctx.logger.warn(`恢复超时核对失败 ${String(error)}`));
+      }, 30_000);
+      interval.unref();
+      ctx.effect(() => async () => { clearInterval(interval); detach(); });
+      binding.ready?.(recovery);
+    }
+    if (disposed) return;
+    if (ctx.roomEvents) {
+      const disposeEvents = ctx.roomEvents.handlers.attach(ctx.roomEvents.source);
+      ctx.effect(() => async () => { disposeEvents(); });
+    }
+    if (binding?.finishStartup) {
+      for (const room of ledger.list('rooms').filter(row => row.status === 'active')) {
+        await binding.finishStartup(room.roomId);
+        if (disposed) return;
+      }
+    }
+    if (budget) ctx.roomBudget?.ready?.(budget.monitor, budget.operations);
+    ctx.provide('multiagentRoomLedger', ledger);
+    const recoveryOperations = binding?.options.operations;
+    const toolOperations = ctx.createRoomOperations?.(ledger) ?? (recoveryOperations instanceof RoomOperations
+      ? recoveryOperations : budget?.operations ?? new RoomOperations({ ledger }));
+    ctx.inject?.(['tools', 'agents'], toolContext => {
+      if (disposed) return;
+      const detachTools = registerRoomTools(toolContext, toolOperations);
+      toolContext.effect(() => async () => { detachTools(); });
+    });
   } catch (error) {
     await ledger.close();
     throw error;
+  }
+}
+
+function openBudget(ctx: HostContext, ledger: RunLedger, recovery: RoomRecoveryBinding | undefined) {
+  const { sessions, sessionPersistence, sessionProjections, roomBudget: binding } = ctx;
+  const readers = sessions && sessionPersistence && sessionProjections
+    ? new SessionReaders({ sessions, sessionPersistence, sessionProjections }) : undefined;
+  const readUsage = binding?.readUsage ?? (readers && (sessionId => readers.readTokenUsage(sessionId)));
+  if (!readUsage) return undefined;
+  const nativeEvidence = readers && sessionRecoveryReaders(readers);
+  const transport = new PeerTransport();
+  const runtime = binding?.runtime ?? {
+    async hasInboxEntry(message) {
+      const member = ledger.get('agents', message.targetId ?? message.to);
+      if (!nativeEvidence || member?.roomId !== message.roomId) return false;
+      const evidence = await nativeEvidence.readInboxEvidence(message, member.sessionId);
+      return evidence?.some(event => transport.matches(message, event)) ?? false;
+    },
+    async stop(member) {
+      const agent = ctx.agents?.get(member.agentId);
+      if (!agent) return;
+      agent.cancel({ kind: 'hook', reason: 'budget_exhausted' }, { keepInbox: true });
+      await agent.whenIdle();
+    },
+  } satisfies NonNullable<RoomOperationsOptions['budgetStop']>['runtime'];
+  const monitor: BudgetMonitor = new BudgetMonitor({
+    ledger, readUsage,
+    stop: notice => (binding?.operations ?? operations).stopForBudget(notice),
+    notify: notice => (binding?.operations ?? operations).notifyBudget(notice),
+  });
+  const publish = binding?.publish ?? ctx.roomEvents?.handlers.publishRoomMessage;
+  const operations: RoomOperations = new RoomOperations({
+    ledger, budgetStop: { ledger, runtime },
+    ...(recovery === undefined ? {} : { coordinator: recovery.options.coordinator }),
+    ...(publish === undefined ? {} : { publish }),
+    budget: {
+      monitor,
+      authorize: request => binding?.authorize?.(request)
+        ?? recovery?.options.authorize(request.roomId, { source: 'user', userId: request.userId }) ?? false,
+    },
+  });
+  return {
+    monitor, operations,
+    attach() {
+      const source = ctx.on ? ctx : ctx.roomEvents?.source;
+      const onError = (error: unknown) => ctx.logger.warn(`预算重算失败 ${String(error)}`);
+      const detach = source?.on ? bindBudgetEvents({ on: source.on.bind(source) }, id => monitor.onSessionUsage(id), onError) : undefined;
+      const disposeGate = ctx.on?.('llm/stream', (request, next) => (async function* () {
+        if (request.sessionId !== undefined) await monitor.admitRequest(request.sessionId);
+        request.signal?.throwIfAborted();
+        yield* next();
+      })());
+      let reminder: Promise<void> | undefined;
+      const interval = setInterval(() => {
+        if (reminder) return;
+        reminder = monitor.checkReminders().catch(onError).finally(() => { reminder = undefined; });
+      }, 1000);
+      interval.unref();
+      ctx.effect(() => async () => { clearInterval(interval); detach?.(); disposeGate?.(); await reminder; });
+    },
+  };
+}
+
+type NativeInjection = (services: string[], apply: (context: HostContext) => void | Promise<void>) => unknown;
+const roomPreset = 'multiagent-room';
+const nativeServiceNames = ['agents', 'sessions', 'workspaceRegistry', 'llm', 'agentPresets', 'sandboxPolicy',
+  'workingDirectory', 'sessionTitle', 'tools'] as const;
+const templateStorageSpec = defineDomain({
+  name: 'multiagent_room_templates', version: 1, layout: 'single',
+  tables: { templates: domainTable(z.strictObject({ workspace: z.string().min(1), template: z.custom<WorkspaceTemplate>(isWorkspaceTemplate) })) },
+});
+
+function nativeRoomServices(ctx: HostContext): NativeRoomServices | undefined {
+  if (!ctx.get || !ctx.sessionPersistence || !ctx.sessionProjections || !ctx.on) return undefined;
+  const services = Object.fromEntries(nativeServiceNames.map(key => [key, ctx.get?.(key)]));
+  if (nativeServiceNames.some(key => services[key] == null)) return undefined;
+  return services as unknown as NativeRoomServices;
+}
+
+async function openTemplates(ctx: HostContext) {
+  // 同一 DSH StorageDomain 服务以具体域定义决定表和记录类型。
+  const storage = ctx.storageDomain as unknown as { open(spec: typeof templateStorageSpec): Promise<import('@deepseek-ai/dsh-storage-domain').Domain<typeof templateStorageSpec>> };
+  const domain = await storage.open(templateStorageSpec);
+  const table = domain.table('templates');
+  let writes: Promise<unknown> = Promise.resolve();
+  const update = (work: () => Promise<unknown>) => {
+    const pending = writes.then(work);
+    writes = pending.catch(() => undefined);
+    return pending.then(() => undefined);
+  };
+  const keyFor = (workspace: string, kind: string, templateId: string) => Buffer.from(JSON.stringify([workspace, kind, templateId])).toString('base64url');
+  const version = (key: string) => table.get(key)?.template.version ?? 'missing';
+  const conflict = () => new TemplateCatalogError('template/version-conflict', '模板版本已变化，请重新读取');
+  const store: WorkspaceTemplateStore = {
+    list: workspace => [...table.entries()].flatMap(([, row]) => row.workspace === workspace ? [structuredClone(row.template)] : []),
+    put: (workspace, template, expected) => update(async () => {
+      const key = keyFor(workspace, template.kind, template.templateId);
+      if (version(key) !== expected || template.version !== (expected === 'missing' ? 1 : expected + 1)) throw conflict();
+      if (!isWorkspaceTemplate(template)) throw new TemplateCatalogError('template/invalid', '模板记录字段无效');
+      await table.put(key, { workspace, template: structuredClone(template) });
+    }),
+    remove: (workspace, kind, id, expected) => update(async () => {
+      const key = keyFor(workspace, kind, id);
+      if (version(key) !== expected) throw conflict();
+      await table.delete(key);
+    }),
+  };
+  ctx.effect(() => async () => { await writes; await domain.close(); });
+  return new TemplateCatalog({ store, validatePipeline });
+}
+
+// ScopeKey 由正在运行的 DSH 实例创建，必须从同一安装解析 scopeOf。
+async function installedRoomSdk() {
+  const require = createRequire(import.meta.url);
+  const paths = [process.env.DSH_INSTALL_DIR, process.argv[1]].filter((path): path is string => Boolean(path));
+  const load = (name: string): Promise<unknown> => import(pathToFileURL(require.resolve(name, paths.length ? { paths } : undefined)).href);
+  const scope = await load('@deepseek-ai/dsh-scope') as { scopeOf(context: RoomNativeAgent['ctx']): unknown };
+  const agent = await load('@deepseek-ai/dsh-agent') as { installModelSelection(context: NativeAgentContext<RoomNativeAgent, unknown>): unknown };
+  return { ...scope, ...agent };
+}
+
+const modePrompt: Record<RoomRecord['mode'], string> = {
+  roundtable: '按主持人点名和加入顺序轮流发言。通过房间通知举手，按讨论事实记录共识。',
+  supervisor: '主管分解目标并按房间执行模式提交计划。专员只处理授权任务，按合同记录产物并汇报阻塞。',
+  pipeline: '按顺序完成分配的工序。读取前序清单和产物，写自己的 manifest 并提交节点结果。',
+  debate: '对抗辩论设置仅供查看。',
+};
+
+function roomEnvironment(room: RoomRecord): RuntimeRoomEnvironment {
+  const { workingDirectory, sandbox } = room.configSnapshot;
+  if (!workingDirectory || (sandbox !== 'read-only' && sandbox !== 'workspace-write' && sandbox !== 'danger-full-access')) {
+    throw new Error('房间缺少已核验的工作区或 sandbox 策略');
+  }
+  return { workingDirectory, sandbox, modePrompt: modePrompt[room.mode] };
+}
+
+function nativeMessage(text: string, source: object = { kind: 'user' }, messageId: string = randomUUID()): RoomNativeMessage {
+  return { id: messageId, role: 'user', source, content: [{ type: 'text', text }] };
+}
+
+function bindingFor(reader: LedgerReader, roomId: string, runId: string | undefined, subjectId: string | undefined) {
+  if (!runId || !subjectId) return undefined;
+  const run = reader.get('runs', runId);
+  if (run?.roomId !== roomId) return undefined;
+  if (run.mode === 'supervisor') {
+    const task = reader.get('tasks', subjectId);
+    if (task?.runId === runId && task.roomId === roomId) return { agentId: task.assigneeId, attempt: task.attempt,
+      version: task.taskVersion, status: task.status };
+  }
+  if (run.mode === 'pipeline') {
+    const step = reader.get('pipeline_steps', subjectId);
+    const instance = reader.get('pipeline_runs', runId);
+    const definition = instance && reader.get('pipelines', instance.pipelineId);
+    if (step?.runId === runId && definition?.roomId === roomId) return {
+      agentId: Object.hasOwn(definition.agentBindings, step.nodeId) ? definition.agentBindings[step.nodeId] : undefined,
+      version: 1, attempt: step.attempt, status: step.status,
+    };
+  }
+  return undefined;
+}
+
+function objectRow(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+
+function sessionEvent(raw: unknown): NativeSessionEvent | undefined {
+  const row = objectRow(raw);
+  if (typeof row?.type !== 'string') return undefined;
+  const data = objectRow(row.data);
+  const source = objectRow(data?.source);
+  const messageId = typeof data?.id === 'string' ? data.id : undefined;
+  const originalMessageId = source?.broadcast === true && typeof source.originalMessageId === 'string'
+    ? source.originalMessageId : undefined;
+  return { type: row.type, data: row.data,
+    ...(typeof row.seq === 'number' ? { seq: row.seq } : {}), ...(typeof row.time === 'number' ? { timestamp: row.time } : {}),
+    ...(messageId === undefined ? {} : { messageId }), ...(originalMessageId === undefined ? {} : { originalMessageId }),
+  };
+}
+
+function promptTask(ledger: LedgerReader, member: AgentRecord): string {
+  const record = ledger.get('agents', member.agentId);
+  const subjectId = record?.currentTaskId;
+  if (!subjectId) return '';
+  const task = ledger.get('tasks', subjectId);
+  if (task?.roomId === member.roomId && task.assigneeId === member.agentId) {
+    const artifacts = task.dependsOn.flatMap(id => {
+      const dependency = ledger.get('tasks', id);
+      return dependency?.roomId === task.roomId && dependency.runId === task.runId && dependency.artifactRef ? [dependency.artifactRef] : [];
+    });
+    return JSON.stringify({ taskId: subjectId, title: task.title, goal: task.objective, acceptance: task.acceptance,
+      taskVersion: task.taskVersion, attempt: task.attempt, writeScope: task.writeScope, artifacts });
+  }
+  const step = ledger.get('pipeline_steps', subjectId);
+  const pipelineRun = step && ledger.get('pipeline_runs', step.runId);
+  const pipeline = pipelineRun && ledger.get('pipelines', pipelineRun.pipelineId);
+  if (!step || pipeline?.roomId !== member.roomId || pipeline.agentBindings[step.nodeId] !== member.agentId) return '';
+  const node = pipeline.nodes.find(item => item.nodeId === step.nodeId);
+  const previousId = pipeline.edges.find(edge => edge.to === step.nodeId)?.from;
+  const previous = previousId && ledger.list('pipeline_steps').find(row => row.runId === step.runId && row.nodeId === previousId);
+  return JSON.stringify({ taskId: subjectId, attempt: step.attempt, node, artifactRef: previous ? previous.outputRef : undefined });
+}
+
+async function attachNativeRoom(ctx: HostContext, native: NativeRoomServices, ledger: RunLedger, disposed: () => boolean) {
+  const persistence = ctx.sessionPersistence;
+  const projections = ctx.sessionProjections;
+  const source = ctx.on && { on: ctx.on.bind(ctx) };
+  if (!persistence || !projections || !source) return;
+  const sdk = await installedRoomSdk();
+  if (disposed()) return;
+  const templates = await openTemplates(ctx);
+  if (disposed()) return;
+  const onError = (error: unknown) => ctx.logger.warn(`房间 Host 操作失败 ${String(error)}`);
+  const owner = (id: string) => id === 'owner';
+  const readers = new SessionReaders({ sessions: { get: native.sessions.get.bind(native.sessions),
+    ...(ctx.sessions?.flush && { flush: ctx.sessions.flush.bind(ctx.sessions) }),
+  }, sessionPersistence: persistence, sessionProjections: projections });
+  const evidence = sessionRecoveryReaders(readers);
+  const transport = new PeerTransport();
+  const hasInboxEntry = async (message: MailboxRecord) => {
+    const member = ledger.get('agents', message.targetId ?? message.to);
+    return member?.roomId === message.roomId && ((await evidence.readInboxEvidence(message, member.sessionId))
+      ?.some(item => transport.matches(message, item)) ?? false);
+  };
+  const configured = new WeakSet<RoomNativeAgent>();
+  const rootConfigurations = new Map<RoomNativeAgent, { configuration: LiveConfiguration; fiber: RoomAgentFiber }>();
+  const adapters: AgentRuntimeAdapters<RoomNativeAgent, unknown> = {
+    scopeOf: agent => sdk.scopeOf(agent.ctx),
+    async composePreset(context) {
+      sdk.installModelSelection(context);
+      await native.agentPresets.mount(context, roomPreset);
+    },
+    setSandbox(agent, mode) {
+      if (native.sandboxPolicy.resolve({ session: agent.session }).mode !== mode) agent.session.append('sandbox/mode', { mode });
+    },
+    restrictableTools: () => new Set(native.tools.definitions().map(tool => tool.name)),
+    // 全局房间守卫按已提交 Agent/Session 双重身份鉴别；冷恢复复用同一份守卫。
+    installGuard(_context, agent) { configured.add(agent); },
+    taskPrompt: member => promptTask(ledger, member),
+    environment(roomId) {
+      const room = ledger.get('rooms', roomId);
+      if (!room) throw new Error('房间尚未建立');
+      return roomEnvironment(room);
+    },
+    readMember: id => ledger.get('agents', id), onConfigurationError: (_member, error) => onError(error),
+  };
+  const runtime = new AgentRuntime({ agents: native.agents, workspaceRegistry: native.workspaceRegistry,
+    llm: native.llm, sessionPersistence: persistence }, adapters);
+  const configureRoot = async (member: AgentRecord, room: RoomRecord, agent = native.agents.get(member.agentId)) => {
+    if (!agent || agent.status !== 'idle') throw Object.assign(new Error('请等待根会话空闲后配置房间'), { code: 'room/config-conflict' });
+    if (configured.has(agent)) return;
+    // 根 Session 已有 DSH preset。独立的 Cordis 子作用域负责房间配置的安装和清理。
+    let configuration: LiveConfiguration | undefined;
+    const fiber = agent.ctx.plugin(async context => {
+      configuration = await setupAgent(context, agent, member, roomEnvironment(room), {
+        ...adapters, composePreset: async () => {}, installGuard: () => {},
+      }, () => {});
+    });
+    try {
+      await fiber;
+      if (!configuration) throw new Error('未能装配根会话的提示词与权限');
+      configured.add(agent);
+      rootConfigurations.set(agent, { configuration, fiber });
+    } catch (error) {
+      await fiber.dispose();
+      throw error;
+    }
+  };
+  const defineRoot = source.on('agent/created', async payload => {
+    const agentId = objectRow(objectRow(payload)?.agent)?.id;
+    const member = typeof agentId === 'string' ? ledger.get('agents', agentId) : undefined;
+    const room = member && ledger.get('rooms', member.roomId);
+    if (room?.status === 'active' && member?.sessionId === room.roomId && member.status === 'active') {
+      await configureRoot(member, room);
+    }
+  });
+  const validateToolCatalog = (tools: AgentRecord['tools']) => {
+    const definitions = new Set(native.tools.definitions().map(tool => tool.name));
+    const unknown = tools.allow?.find(name => !definitions.has(name));
+    if (unknown) throw Object.assign(new Error(`DSH 工具目录中没有 ${unknown}`), { code: 'room/invalid-config' });
+  };
+  const setup = new RoomSetup({ ledger, catalog: templates, validatePipeline, validateModel: model => runtime.validateModel(model),
+    validateTools: validateToolCatalog, configureRoot, createRuntime: (member, _room, parent) => runtime.create(member, parent),
+    discardCreation: member => runtime.discardCreation(member), onMemberCreated: () => bus.onAgentCreated(),
+    reportMemberError: (_member, error) => onError(error),
+  });
+  const bus = new RoomMessageBus({ ledger, runtime, transport, startupReconciliation: true,
+    authorize: input => input.actor.source !== 'user' || owner(input.actor.userId),
+    systemBinding: (input, reader) => bindingFor(reader, input.roomId, input.runId, input.taskId)?.agentId,
+    dispatchCommitted(message, reader) {
+      const binding = bindingFor(reader, message.roomId, message.runId, message.taskId);
+      return binding?.agentId === message.targetId && binding?.version === message.taskVersion &&
+        binding?.attempt === (message.payload?.executionAttempt ?? 1) && ['assigned', 'ready'].includes(binding.status);
+    },
+    canReadReport: (roomId, userId, reader) => owner(userId) && reader.get('rooms', roomId) !== undefined,
+    buildContext: message => message.content, readInboxEvidence: evidence.readInboxEvidence,
+    // 在线结算由 EventHandlers 通知总线；离线结算证据由启动对账读取。
+    readSenderTurn: () => undefined, onError,
+    onSignal: signal => { void coordinator.onDeliverySignal(signal).catch(onError); },
+  } satisfies RoomMessageBusOptions);
+  const tasks = new TaskManager({ ledger, appendAssignment: (tx, request) => bus.append(tx, request), systemBinding: (_reader, task) => task.assigneeId });
+  const approvals = new ApprovalManager({ ledger, tasks });
+  const completions = new CompletionWriter({ ledger, tasks, stageNodeApproval: (tx, facts) => approvals.stageNodeApproval(tx, facts) });
+  const coordinator = new RunCoordinator({ ledger, tasks, bus, readTurnOutcome: evidence.readSenderTurn,
+    temporary: {
+      async create(member, parent) {
+        const room = ledger.get('rooms', member.roomId);
+        const task = ledger.list('tasks').find(row => row.roomId === member.roomId && row.assigneeId === member.agentId);
+        const role = task?.temporaryRoleTemplateId && room?.configSnapshot.members?.find(item =>
+          item.promptProfile?.templateId === task.temporaryRoleTemplateId);
+        const rolePrompt = task?.temporaryRolePrompt ?? (role ? role.promptProfile?.rolePrompt : undefined);
+        await runtime.create(rolePrompt === undefined ? member : { ...member, ...(role && { role: role.role }),
+          promptProfile: { ...member.promptProfile, rolePrompt },
+        }, parent);
+      },
+      async archive(member) { await runtime.release(member); await native.workspaceRegistry.archiveSession(member.sessionId); },
+    },
+    notify: notice => ctx.logger.warn(notice.content),
+  });
+  const members = new MemberManager({
+    records: {
+      ...memberRecords(ledger),
+      transaction: work => ledger.transaction(tx => work({ ...memberRecords(tx),
+        putAgent: (record, expected) => { tx.put('agents', record, expected); }, putAudit: record => { tx.put('audit', record, 'missing'); },
+      })),
+    },
+    resolveRole: (room, id) => setup.resolveRole(room, id), validateModel: model => runtime.validateModel(model),
+    createRuntime(member, _room, parent) {
+      validateTemplateTools(member.tools, false);
+      validateToolCatalog(member.tools);
+      return runtime.create(member, parent);
+    },
+    discardCreation: member => runtime.discardCreation(member),
+    archiveRuntime: member => runtime.archive(member), disposeTasks: (member, disposition, actor) => operations.disposeMemberTasks(member, disposition, actor),
+    async updateRuntimeConfig(previous, next, policy, persist) {
+      validateTemplateTools(next.tools, next.parentAgentId === undefined);
+      validateToolCatalog(next.tools);
+      const live = native.agents.get(next.agentId);
+      const root = live && rootConfigurations.get(live);
+      if (root && live) {
+        await persist();
+        if (policy === 'next-turn') root.configuration.update(next);
+        else {
+          const rebuild = async () => {
+            await live.whenIdle();
+            const latest = ledger.get('agents', next.agentId);
+            const room = latest && ledger.get('rooms', latest.roomId);
+            if (!latest || room?.status !== 'active' || native.agents.get(next.agentId) !== live || disposed()) return;
+            await live.runMaintenance(async () => {
+              await rootConfigurations.get(live)?.fiber.dispose();
+              rootConfigurations.delete(live);
+              configured.delete(live);
+              await configureRoot(latest, room, live);
+            });
+          };
+          if (live.status === 'idle') await rebuild();
+          else void rebuild().catch(onError);
+        }
+        return;
+      }
+      await runtime.updateConfiguration(previous, next, policy, persist);
+    },
+    emit: () => bus.onAgentCreated(), reportBackgroundError: (_member, error) => onError(error), newId: () => randomUUID(), now: Date.now,
+  });
+  const lifecycleRuntime = {
+    stop: (member: AgentRecord) => runtime.stop(member),
+    async clearQueue(member: AgentRecord) {
+      const agent = native.agents.get(member.agentId);
+      if (agent) { agent.cancel({ kind: 'user' }, { keepInbox: true }); await agent.whenIdle(); agent.inbox.clear(); }
+    },
+    archive: (member: AgentRecord) => runtime.archive(member),
+    async restore(member: AgentRecord) {
+      if (!native.sessions.get(member.sessionId) && !await persistence.stat(member.sessionId)) return false;
+      await native.workspaceRegistry.unarchiveSession(member.sessionId);
+      return true;
+    },
+    async release(member: AgentRecord) { await runtime.release(member); await native.workspaceRegistry.archiveSession(member.sessionId); },
+    hasInboxEntry,
+  };
+  const budget = new BudgetMonitor({ ledger, readUsage: id => readers.readTokenUsage(id),
+    stop: notice => operations.stopForBudget(notice), notify: notice => operations.notifyBudget(notice),
+  });
+  const operations: RoomOperations = new RoomOperations({ ledger, completions, coordinator, publish: request => bus.publish(request),
+    model: { messages: { ledger, bus }, tasks, results: completions, plans: approvals, members },
+    lifecycle: { ledger, runtime: lifecycleRuntime, approvals, authorize: input => owner(input.userId) },
+    budget: { monitor: budget, authorize: input => owner(input.userId) },
+    users: { ledger, tasks, members, approvals, reports: bus, coordinator,
+      resolveRole: (room, id) => setup.resolveRole(room, id),
+      async rename(roomId, title) {
+        const root = ledger.get('agents', roomId);
+        const result = await runtime.forDelivery(root);
+        if (result.kind !== 'ready') throw Object.assign(new Error('根会话暂不可用'), { code: 'room/unknown-target' });
+        return native.sessionTitle.rename(result.agent.session, title).title;
+      },
+      async directMessage(member, text, mode) {
+        const result = await runtime.forDelivery(member);
+        if (result.kind !== 'ready') throw Object.assign(new Error('目标会话暂不可用'), { code: 'room/unknown-target' });
+        if (mode === 'steer') result.agent.steer(nativeMessage(text));
+        else result.agent.followup(nativeMessage(text));
+      },
+    },
+  });
+  const mailbox = new MailboxReconciliation({ ledger, ...evidence, readClaimedTurn: evidence.readSenderTurn, flush: () => bus.flush() });
+  const recovery = new RecoveryCoordinator({ ledger, coordinator, approvals, tasks, operations, mailbox, sessions: readers,
+    runtime: {
+      forDelivery: member => runtime.forDelivery(member),
+      async continueExecution(input) {
+        const result = await runtime.forDelivery(input.member);
+        if (result.kind !== 'ready') throw new Error('执行者没有可继续的原生会话');
+        return continueNativeExecution(ledger, source, result.agent, input);
+      },
+    },
+    authorize: (roomId, actor) => ledger.get('rooms', roomId) !== undefined && (
+      actor.source === 'user' ? owner(actor.userId) : actor.source === 'model' && ledger.get('agents', actor.agentId)?.roomId === roomId),
+    notify: notice => ctx.logger.warn(`房间恢复 ${notice.reason} ${notice.subjectId ?? ''}`),
+  });
+  const readSession: SessionEventReader = async id => (await readers.read(id))?.events.flatMap(raw => sessionEvent(raw) ?? []);
+  const views = new RoomReadModels({ ledger, readSession,
+    readActivity(member) {
+      const live = native.agents.get(member.agentId);
+      if (live?.status !== 'running') return undefined;
+      const question = objectRow(projections.snapshot(live.session, ['userQuestions']).values.userQuestions);
+      return Array.isArray(question?.pending) && question.pending.length > 0 ? 'waiting_input' : 'running';
+    },
+  });
+  const ports = roomHostPorts(native, sdk, ledger, readers, persistence);
+  const endpoints = new RoomEndpoints({ ...ports, ledger, views, operations, setup, templates, recovery, onError,
+    async afterCreate(roomId, title) {
+      await bus.finishStartupReconciliation(roomId);
+      if (title !== undefined) await operations.performUserAction(roomId, 'owner', { type: 'rename', title });
+    },
+    async afterRestore(roomId) {
+      await mailbox.startup(roomId);
+      await bus.finishStartupReconciliation(roomId);
+    },
+    afterReselect(roomId) {
+      const member = ledger.get('agents', roomId);
+      const agent = native.agents.get(roomId);
+      if (member && agent) rootConfigurations.get(agent)?.configuration.update(member);
+    },
+  });
+  const detachRoot = source.on('agent/disposed', payload => {
+    const id = objectRow(objectRow(payload)?.agent)?.id;
+    for (const agent of rootConfigurations.keys()) if (agent.id === id) rootConfigurations.delete(agent);
+  });
+  ctx.effect(() => async () => {
+    endpoints.close(); defineRoot?.(); detachRoot?.(); await bus.close();
+    await Promise.all([...rootConfigurations.values()].map(root => root.fiber.dispose()));
+    rootConfigurations.clear();
+  });
+  await recovery.startup();
+  if (disposed()) return;
+  await budget.startup();
+  if (disposed()) return;
+  const detachRecovery = recovery.attach();
+  const fanout = new UserInputFanout({ ledger, async deliver(member, input) {
+    const target = await runtime.forDelivery(member);
+    if (target.kind === 'ready') target.agent.followup(nativeMessage(input.content, input.source));
+  } });
+  const events = new EventHandlers({ bus, coordinator, fanout,
+    locate(sessionId) {
+      const member = ledger.get('agents', sessionId);
+      return member && { roomId: member.roomId, agentId: member.agentId };
+    },
+  });
+  const detachEvents = events.attach({ on(event, listener) {
+    if (event !== 'agent/inbox/claimed') return source.on(event, listener);
+    return source.on(event, payload => {
+      const claimed = objectRow(payload);
+      const message = objectRow(claimed?.message);
+      const marker = objectRow(message?.source);
+      if (claimed && message) listener({ ...claimed, message: { ...message, turn: claimed.turn, messageId: marker?.messageId } });
+    });
+  } });
+  const detachViewUpdates = source.on('session/event', (payload, raw) => {
+    void onRoomSessionEvent(ledger, endpoints, fanout, payload, raw).catch(onError);
+  });
+  const detachBudget = bindBudgetEvents(source, id => budget.onSessionUsage(id), onError);
+  const detachGate = ctx.on?.('llm/stream', (request, next) => (async function* () {
+    if (request.sessionId !== undefined) await budget.admitRequest(request.sessionId);
+    request.signal?.throwIfAborted();
+    yield* next();
+  })());
+  let checks: Promise<unknown> | undefined;
+  const interval = setInterval(() => { checks ??= Promise.all([recovery.checkTimeouts(), budget.checkReminders()])
+    .catch(onError).finally(() => { checks = undefined; }); }, 1000);
+  interval.unref();
+  ctx.effect(() => async () => { clearInterval(interval); detachGate?.(); detachBudget(); detachViewUpdates?.(); detachEvents(); detachRecovery(); await checks; });
+  for (const room of ledger.list('rooms')) {
+    if (room.status !== 'active') continue;
+    const root = ledger.get('agents', room.roomId);
+    const agent = root && native.agents.get(root.agentId);
+    if (root && agent?.status === 'idle') await configureRoot(root, room, agent);
+    await bus.finishStartupReconciliation(room.roomId);
+  }
+  ctx.inject?.(['tools', 'agents'], toolContext => {
+    if (disposed()) return;
+    const detachTools = registerRoomTools(toolContext, operations);
+    toolContext.effect(() => async () => { detachTools(); });
+  });
+  const attachWeb = ctx.inject as unknown as NativeInjection | undefined;
+  attachWeb?.call(ctx, ['webServer', 'connection'], webContext => {
+    const webServer = webContext.get?.('webServer') as RoomWebContext['webServer'] | undefined;
+    const connection = webContext.get?.('connection') as RoomWebContext['connection'] | undefined;
+    if (disposed() || !webServer || !connection) return;
+    const detach = registerRoomEndpoints({ webServer, connection }, endpoints);
+    webContext.effect(() => async () => { detach(); });
+  });
+}
+
+function memberRecords(reader: LedgerReader): MemberRecordReader {
+  return { getRoom: id => reader.get('rooms', id), listAgents: id => reader.list('agents').filter(member => member.roomId === id) };
+}
+
+function roomHostPorts(native: NativeRoomServices, sdk: Awaited<ReturnType<typeof installedRoomSdk>>, ledger: RunLedger,
+  readers: RecoveryCoordinatorOptions['sessions'], persistence: NativeReaders['sessionPersistence']): RoomHostPorts {
+  return {
+    async resolveSession(user, roomId, access) {
+      if (user.userId !== 'owner') return undefined;
+      const live = native.agents.get(roomId);
+      const session = live?.session ?? native.sessions.get(roomId);
+      const header = session?.header ?? objectRow(objectRow(await persistence.stat(roomId))?.header);
+      if (!header || typeof header.cwd !== 'string' || header.parentSession !== undefined) return undefined;
+      const room = ledger.get('rooms', roomId);
+      if (access === 'create' && (!live || !session || native.agentPresets.presetForSession(session) !== roomPreset)) return undefined;
+      if (access !== 'create' && !room) return undefined;
+      const rawWorkspace = session ? native.workingDirectory.get(session) : header.cwd;
+      const workspace = await realpath(rawWorkspace).catch(() => rawWorkspace);
+      const sandbox = session ? native.sandboxPolicy.resolve({ session }).mode : 'read-only';
+      const title = session && native.sessionTitle.get(session)?.title;
+      return { sessionId: roomId, workspace, sandbox, ...(live && { agentId: live.id }), ...(title && { title }) };
+    },
+    async listModels() {
+      const settled = await Promise.allSettled(native.llm.listProviders().map(async provider =>
+        (await native.llm.listModels(provider.id)).map(model => ({ provider: provider.id, model: model.id, label: model.name }))));
+      return settled.flatMap(item => item.status === 'fulfilled' ? item.value : []);
+    },
+    async previewPrompt(member) {
+      const live = native.agents.get(member.agentId);
+      const prompt = live && await live.ctx.systemPrompt.assemble({ scope: sdk.scopeOf(live.ctx) });
+      const sections = prompt?.sections ?? [];
+      const contexts = prompt && 'contexts' in prompt && Array.isArray(prompt.contexts) ? prompt.contexts as readonly { name: string; text: string }[] : [];
+      const events = (await readers.read(member.sessionId))?.events ?? [];
+      const lastInput = events.findLast(raw => objectRow(raw)?.type === 'user/message');
+      const preview = (layer: 'L0' | 'L1' | 'L2' | 'L3' | 'L4', order: number, text: string) =>
+        ({ layer, order, text, estimatedTokens: Math.ceil([...text].length / 3) });
+      const section = (name: string) => sections.find(row => row.name === `multiagent.${name}`)?.text ?? '';
+      return [preview('L0', -900, section('l0.platform')), preview('L1', 10, section('l1.mode')),
+        preview('L2', 20, section('l2.role') || member.promptProfile.rolePrompt || ''),
+        preview('L3', 100, contexts.find(row => row.name === 'multiagent.l3.task')?.text ?? ''),
+        preview('L4', 101, nativeInputText(lastInput)),
+      ];
+    },
+  };
+}
+
+async function continueNativeExecution(ledger: RunLedger, source: RoomEventSource, agent: RoomNativeAgent,
+  input: Parameters<NonNullable<RecoveryCoordinatorOptions['runtime']['continueExecution']>>[0]): Promise<{ turn: string }> {
+  if (agent.status !== 'idle' || agent.inbox.nextTurn.length > 0 || agent.inbox.nextStep.length > 0) {
+    throw new Error('执行者已有排队或正在处理的原生回合，请待其空闲后继续');
+  }
+  const id = createHash('sha256').update(JSON.stringify([input.roomId, input.runId, input.subjectId,
+    input.attempt, input.checkpoint.checkpointId])).digest('hex').slice(0, 32);
+  if (agent.session.snapshotEvents().some(raw => {
+    const event = objectRow(raw);
+    const data = objectRow(event?.data);
+    return (event?.type === 'user/message' && data?.id === id) ||
+      (event?.type === 'agent/inbox/spliced' && Array.isArray(data?.inserted) && data.inserted.some(item => objectRow(item)?.id === id));
+  })) throw new Error('原生会话已有本次继续记录，请核验该记录后再操作');
+
+  let turn: string | undefined;
+  let claimed!: (value: { turn: string }) => void;
+  let claimFailed!: (error: Error) => void;
+  const claim = new Promise<{ turn: string }>((resolve, reject) => { claimed = resolve; claimFailed = reject; });
+  let settled!: (value: boolean) => void;
+  const committed = new Promise<boolean>(resolve => { settled = resolve; });
+  const detachClaim = source.on('agent/inbox/claimed', payload => {
+    const row = objectRow(payload);
+    if (objectRow(row?.agent)?.id === agent.id && objectRow(row?.message)?.id === id && typeof row?.turn === 'number') {
+      turn = String(row.turn);
+      claimed({ turn });
+    }
+  });
+  // 先等原生领取，再等上层把同一次 attempt 的回合持久化，之后才允许模型请求继续。
+  const detachRequest = agent.ctx.on('agent/request', async ({ agent: target }, next) => {
+    if (target === agent && turn !== undefined && !await committed) throw new Error('继续执行的回合证据未完成提交');
+    return next();
+  });
+  const detachLedger = ledger.subscribe(() => {
+    const row = input.checkpoint.subjectType === 'task' ? ledger.get('tasks', input.subjectId) : ledger.get('pipeline_steps', input.subjectId);
+    if (turn !== undefined && row?.runId === input.runId && row.attempt === input.attempt && row.claimedTurn === turn && row.status === 'running') settled(true);
+  });
+  const timer = setTimeout(() => { settled(false); claimFailed(new Error('未取得原生继续回合的领取或提交证据')); }, 10_000);
+  timer.unref();
+  void committed.then(() => { clearTimeout(timer); detachClaim?.(); detachRequest(); detachLedger(); });
+  try {
+    const { artifactRef, inputDigest, lastEventSeq } = input.checkpoint;
+    agent.followup(nativeMessage(`从已核验的检查点继续当前执行。${JSON.stringify({ taskId: input.subjectId,
+      attempt: input.attempt, artifactRef, inputDigest, lastEventSeq })}`, { kind: 'multiagent-room', messageId: id, runId: input.runId, from: 'orchestrator' }, id));
+    return await claim;
+  } catch (error) {
+    settled(false);
+    throw error;
+  }
+}
+
+function nativeInputText(raw: unknown): string {
+  const data = objectRow(objectRow(raw)?.data);
+  if (!Array.isArray(data?.content)) return '';
+  return data.content.flatMap((block: unknown) => {
+    const value = objectRow(block);
+    return value?.type === 'text' && typeof value.text === 'string' ? [value.text] : [];
+  }).join('\n');
+}
+
+async function onRoomSessionEvent(ledger: RunLedger, endpoints: RoomEndpoints, fanout: UserInputFanout, payload: unknown, raw: unknown) {
+  const input = objectRow(payload);
+  const sessionId = objectRow(input?.session ?? input)?.id;
+  if (typeof sessionId !== 'string') return;
+  const member = ledger.get('agents', sessionId);
+  if (!member) return;
+  const event = objectRow(raw ?? input?.event);
+  if (!event) return;
+  endpoints.noteSessionChange(member.roomId);
+  if (member.sessionId !== member.roomId) return;
+  const room = ledger.get('rooms', member.roomId);
+  if (!room) return;
+  const data = objectRow(event.data);
+  if (event.type === 'session/title' && typeof data?.title === 'string') {
+    const title = data.title;
+    if (room.title !== title) await ledger.update('rooms', room.roomId, current => ({ ...current, title, updatedAt: Date.now() }));
+  }
+  if (room.status === 'active' && room.mode === 'roundtable' && event.type === 'user/message' && objectRow(data?.source)?.kind === 'user' && typeof data?.id === 'string') {
+    const text = nativeInputText(event);
+    if (text) await fanout.fanoutOne(room.roomId, { originalMessageId: data.id, text });
   }
 }

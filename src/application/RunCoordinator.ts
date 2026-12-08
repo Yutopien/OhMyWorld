@@ -1,0 +1,1080 @@
+import { randomUUID } from 'node:crypto';
+import type { RoomDeliverySignal, RoomPublishReceipt, RoomPublishRequest } from '../bus';
+import type { TaskManager, TaskScope } from '../domain';
+import { transitionApproval, transitionCheckpoint, transitionRun, transitionTask } from '../state-machines';
+import type { TaskState, TaskStatus } from '../state-machines';
+import type { RunLedger } from '../storage';
+import { TopologyEngine, validatePipeline } from '../topology';
+import type {
+  TopologyAgent, TopologyApproval, TopologyContext, TopologyPipeline, TopologyReport, TopologyStep, TopologyTask,
+} from '../topology';
+import type {
+  AgentRecord, ApprovalRecord, CheckpointRecord, JsonObject, MailboxRecord, PipelineNode, PipelineRecord, PipelineStepRecord,
+  RoomRecord, RunRecord, TaskRecord,
+} from '../types';
+
+/** 模型回合结束的四种异常原因与正常完成。 */
+export type SessionTurnOutcome = 'completed' | 'aborted' | 'error' | 'max-tokens' | 'interrupted';
+
+/** 调度不可用、失败与提醒的对外事实通知。 */
+export type CoordinatorNoticeKind = 'assignee_unavailable' | 'turn_failed' | 'reply_reminder' | 'temporary_agent_released';
+
+export interface CoordinatorNotice {
+  readonly kind: CoordinatorNoticeKind;
+  readonly roomId: string;
+  readonly runId: string;
+  readonly subjectId?: string;
+  readonly recipients: readonly ('root' | 'user' | 'parent')[];
+  readonly content: string;
+  readonly createdAt: number;
+}
+
+/** 临时执行者的运行原语，由入口用 AgentRuntime 装配。 */
+export interface TemporaryAgentPort {
+  create(member: AgentRecord, parent: AgentRecord): Promise<void>;
+  /** 直接向临时执行者派发任务；不可用时由上层显式拒绝点对点总线。 */
+  dispatch?(member: AgentRecord, task: TaskRecord): Promise<{ messageId?: string } | undefined>;
+  archive(member: AgentRecord): Promise<void>;
+}
+
+export interface RunCoordinatorOptions {
+  ledger: Pick<RunLedger, 'get' | 'list' | 'transaction'>;
+  tasks: Pick<TaskManager, 'readExecutionInputDigest'>;
+  bus: { publish(request: RoomPublishRequest): Promise<RoomPublishReceipt> };
+  temporary?: TemporaryAgentPort;
+  notify?: (notice: CoordinatorNotice) => void | Promise<void>;
+  /** 从 DSH Session 日志取证；事件先到时可补查正常收轮。 */
+  readTurnOutcome?: (sessionId: string, turn: string) => Promise<SessionTurnOutcome | undefined>;
+  now?(): number;
+  newId?(): string;
+  /** 等待回复的提醒间隔，默认 24 小时。 */
+  replyReminderMs?: number;
+}
+
+export interface TurnEndInput {
+  roomId: string;
+  runId?: string;
+  sessionId: string;
+  turn: string | number;
+  outcome: SessionTurnOutcome;
+  failure?: 'provider_auth' | 'tool_outcome_unknown' | 'user_stop' | 'budget_exhausted' | 'ordinary_error';
+}
+
+/** 协调器交给恢复层处置的已匹配执行失败事实。 */
+export interface NodeFailureSignal extends TaskScope {
+  subjectId: string;
+  attempt: number;
+  kind: NonNullable<TurnEndInput['failure']> | 'blocked' | 'interrupted' | 'timeout' | 'rework_limit';
+  turn?: string;
+}
+
+export interface InboxClaimedInput {
+  roomId: string;
+  runId?: string;
+  sessionId: string;
+  turn: string | number;
+  messageId?: string;
+}
+
+export interface DispatchReceipt {
+  readonly subjectId: string;
+  readonly agentId: string;
+  readonly messageId?: string;
+}
+
+export interface ReconcileSummary {
+  readonly dispatched: readonly DispatchReceipt[];
+  readonly reviewed: readonly string[];
+}
+
+export interface StartPipelineInput {
+  roomId: string;
+  runId: string;
+  pipelineId: string;
+  params?: JsonObject;
+}
+
+export interface StartPipelineReceipt {
+  readonly runId: string;
+  readonly firstStepId: string;
+  readonly stepRunIds: readonly string[];
+}
+
+type SubjectRef =
+  | { readonly type: 'task'; readonly row: TaskRecord }
+  | { readonly type: 'pipeline_step'; readonly row: PipelineStepRecord; readonly node: PipelineNode };
+
+interface RunSnapshot {
+  readonly room: RoomRecord;
+  readonly run: RunRecord;
+  readonly agents: readonly AgentRecord[];
+  readonly tasks: readonly TaskRecord[];
+  readonly steps: readonly PipelineStepRecord[];
+  readonly pipelineRun?: import('../types').PipelineRunRecord;
+  readonly pipeline?: PipelineRecord;
+  readonly approvals: readonly ApprovalRecord[];
+  readonly mailbox: readonly MailboxRecord[];
+  readonly reports: readonly import('../types').ReportRecord[];
+}
+
+/** 等待回复超过 24 小时只提醒，不自动判失败或改派。 */
+export const REPLY_REMINDER_MS = 24 * 60 * 60 * 1000;
+
+function taskState(row: TaskRecord): TaskState {
+  if (row.status === 'running') return { status: 'running', claimedTurn: row.claimedTurn ?? '' };
+  if (row.status === 'awaiting_reply') {
+    return { status: 'awaiting_reply', pendingQuestionIds: row.pendingQuestionIds ?? [], waitingSince: row.waitingSince ?? 0 };
+  }
+  return { status: row.status };
+}
+
+function stepState(row: PipelineStepRecord): TaskState {
+  if (row.status === 'running') return { status: 'running', claimedTurn: row.claimedTurn ?? '' };
+  if (row.status === 'awaiting_reply') {
+    return { status: 'awaiting_reply', pendingQuestionIds: row.pendingQuestionIds ?? [], waitingSince: row.waitingSince ?? 0 };
+  }
+  return { status: row.status };
+}
+
+function subjectAssignee(subject: SubjectRef, snapshot: RunSnapshot): string | undefined {
+  if (subject.type === 'task') return subject.row.assigneeId;
+  const binding = snapshot.pipeline?.agentBindings[subject.node.nodeId];
+  return typeof binding === 'string' ? binding : undefined;
+}
+
+function dependencyIds(subject: SubjectRef, snapshot: RunSnapshot): readonly string[] {
+  if (subject.type === 'task') return subject.row.dependsOn;
+  if (!snapshot.pipeline) return [];
+  return snapshot.pipeline.edges.filter(edge => edge.to === subject.node.nodeId)
+    .flatMap(edge => snapshot.steps.filter(step => step.nodeId === edge.from).map(step => step.stepRunId));
+}
+
+function dependencyReleased(subject: SubjectRef, snapshot: RunSnapshot, statuses: ReadonlyMap<string, TaskStatus>): boolean {
+  return dependencyIds(subject, snapshot).every(id => {
+    const status = statuses.get(id);
+    return status === 'completed' || status === 'skipped';
+  });
+}
+
+/**
+ * 运行协调器：把原生领取、结果、收轮和审批事实串成唯一推进链。
+ * 只有 node_result 已落库、claimedTurn 与正常 turn/end 匹配、审批 gate 通过后才派发下一步。
+ */
+export class RunCoordinator {
+  private readonly now: () => number;
+  private readonly newId: () => string;
+  private readonly replyReminderMs: number;
+  private readonly turnOutcomes = new Map<string, SessionTurnOutcome>();
+  private readonly pendingTurnEnds = new Map<string, { scope: TaskScope; sessionId: string; turn: string }>();
+  private readonly reminded = new Set<string>();
+  private readonly locks = new Map<string, Promise<unknown>>();
+  private handleFailure: ((signal: NodeFailureSignal) => Promise<void>) | undefined;
+
+  /** 装配失败处置。恢复层经回调接入，应用层无需导入恢复模块。 */
+  bindFailureHandler(handler: (signal: NodeFailureSignal) => Promise<void>): () => void {
+    this.handleFailure = handler;
+    return () => { if (this.handleFailure === handler) this.handleFailure = undefined; };
+  }
+
+  /** 房间停止操作与派发使用同一把锁，先落盘停止事实再执行原生动作。 */
+  withSchedulingLock<Result>(roomId: string, work: () => Promise<Result>): Promise<Result> {
+    return this.serialize(`schedule:${roomId}`, work);
+  }
+
+  constructor(private readonly options: RunCoordinatorOptions) {
+    this.now = options.now ?? Date.now;
+    this.newId = options.newId ?? randomUUID;
+    this.replyReminderMs = options.replyReminderMs ?? REPLY_REMINDER_MS;
+  }
+
+  /** 建立顺序流水线运行：参数、房间定义、首工序与全部工序行一次写入。 */
+  async startPipeline(input: StartPipelineInput): Promise<StartPipelineReceipt> {
+    const room = this.options.ledger.get('rooms', input.roomId);
+    if (!room || room.mode !== 'pipeline') throw new Error('房间不存在或不是顺序流水线模式');
+    const pipeline = this.options.ledger.get('pipelines', input.pipelineId);
+    if (pipeline?.roomId !== room.roomId) throw new Error('流水线定义不属于当前房间');
+    const order = validatePipeline(toTopologyPipeline(pipeline));
+    const stepIds = new Map(order.map(nodeId => [nodeId, `${input.runId}:${nodeId}`]));
+    const at = this.now();
+    await this.options.ledger.transaction(tx => {
+      if (!tx.get('runs', input.runId)) {
+        tx.put('runs', {
+          runId: input.runId, roomId: room.roomId, mode: 'pipeline', status: 'running',
+          configVersion: room.configSnapshot.configVersion, planVersion: 0, activeGateCount: 0,
+          startedAt: at, updatedAt: at,
+        }, 'missing');
+      }
+      const first = order[0] === undefined ? undefined : stepIds.get(order[0]);
+      tx.put('pipeline_runs', {
+        runId: input.runId, roomId: room.roomId, pipelineId: pipeline.pipelineId, status: 'running',
+        params: input.params ?? {}, ...(first === undefined ? {} : { currentStepId: first }), startedAt: at, updatedAt: at,
+      });
+      for (const node of pipeline.nodes) {
+        tx.put('pipeline_steps', {
+          stepRunId: stepIds.get(node.nodeId) ?? `${input.runId}:${node.nodeId}`, runId: input.runId, nodeId: node.nodeId,
+          status: 'pending', attempt: 1, retryCount: 0, reworkCount: 0, lastEventSeq: room.lastEventSeq,
+        }, 'missing');
+      }
+    });
+    const firstStepId = stepIds.get(order[0] ?? '');
+    if (firstStepId === undefined) throw new Error('流水线缺少首工序');
+    await this.reconcile({ roomId: input.roomId, runId: input.runId });
+    return { runId: input.runId, firstStepId, stepRunIds: [...stepIds.values()] };
+  }
+
+  /** 核对已提交事实并派发全部可执行任务或下一道工序。 */
+  reconcile(scope: TaskScope): Promise<ReconcileSummary> {
+    return this.withSchedulingLock(scope.roomId, async () => {
+      const snapshot = this.snapshot(scope);
+      if (!snapshot || snapshot.room.status !== 'active' || !['pending', 'running', 'waiting_approval'].includes(snapshot.run.status)) {
+        return { dispatched: [], reviewed: [] };
+      }
+      await this.ensureTurnOutcomes(snapshot);
+      await this.releaseFinishedTemporaryAgents(snapshot);
+      const dispatched: DispatchReceipt[] = [];
+      const reviewed: string[] = [];
+      for (const subject of this.selectCandidates(snapshot)) {
+        const outcome = await this.dispatchSubject(scope, subject);
+        if (outcome.kind === 'dispatched') dispatched.push(outcome.receipt);
+        if (outcome.kind === 'unavailable') reviewed.push(subject.type === 'task' ? subject.row.taskId : subject.row.stepRunId);
+      }
+      return { dispatched, reviewed };
+    });
+  }
+
+  /** 用户继续后复查阻塞和失效执行，依赖或审批仍未通过时保持等待。 */
+  async recoverReadiness(scope: TaskScope): Promise<void> {
+    await this.withSchedulingLock(scope.roomId, async () => {
+      const snapshot = this.snapshot(scope);
+      if (!snapshot || snapshot.room.status !== 'active' || !['running', 'waiting_approval', 'pending'].includes(snapshot.run.status)) return;
+      await this.ensureTurnOutcomes(snapshot);
+      const statuses = snapshot.run.mode === 'pipeline' ? this.effectiveStepStatuses(snapshot) : this.effectiveTaskStatuses(snapshot);
+      await this.options.ledger.transaction(tx => {
+        const run = tx.get('runs', scope.runId);
+        if (!run || !['running', 'waiting_approval', 'pending'].includes(run.status)) return;
+        for (const subject of this.allSubjects(snapshot)) {
+          const task = subject.type === 'task' ? tx.get('tasks', subject.row.taskId) : undefined;
+          const step = subject.type === 'pipeline_step' ? tx.get('pipeline_steps', subject.row.stepRunId) : undefined;
+          const row = task ?? step;
+          if (!row || row.attempt !== subject.row.attempt || !['blocked', 'invalidated', 'ready'].includes(row.status)) continue;
+          const approvalsSatisfied = !(row.blockedByApprovalIds?.length) && dependencyIds(subject, snapshot).every(id =>
+            !snapshot.approvals.some(card => card.gateType === 'node_exit' && (card.taskId ?? card.pipelineStepId) === id &&
+              (card.status === 'pending' || card.status === 'rejected') && this.findSubject(snapshot, id)?.row.attempt === card.attempt));
+          const next = transitionTask(task ? taskState(task) : stepState(step!), {
+            type: 'readiness_checked', dependenciesSatisfied: dependencyReleased(subject, snapshot, statuses), approvalsSatisfied,
+          });
+          if (!next || row.status === next.state.status) continue;
+          const restart = row.status === 'invalidated' || (row.status === 'blocked' && row.claimedTurn !== undefined);
+          const advance = restart && next.state.status === 'ready' ? transitionTask(next.state, {
+            type: 'start_new_attempt', previousAttempt: row.attempt, attempt: row.attempt + 1,
+          }) : undefined;
+          if (task) {
+            const changed = { ...task, status: next.state.status, updatedAt: this.now() };
+            if (advance) { changed.attempt++; delete changed.claimedTurn; }
+            tx.put('tasks', changed, task.taskVersion);
+          } else if (step) {
+            const changed = { ...step, status: next.state.status };
+            if (advance) { changed.attempt++; delete changed.claimedTurn; }
+            tx.put('pipeline_steps', changed);
+          }
+          if (advance) {
+            tx.put('audit', {
+              auditId: this.newId(), roomId: scope.roomId, actorId: 'orchestrator', action: 'recovery/dependencies-ready',
+              targetType: subject.type, targetId: task?.taskId ?? step!.stepRunId, createdAt: this.now(),
+              detail: { runId: scope.runId, previousAttempt: row.attempt, attempt: row.attempt + 1 },
+            }, 'missing');
+          }
+        }
+      });
+    });
+  }
+
+  /** 领取回执是任务真正开工的唯一信号：写 running、claimedTurn 与开始检查点。 */
+  async onInboxClaimed(input: InboxClaimedInput): Promise<{ claimed: readonly string[]; resumed: readonly string[] }> {
+    const scope = this.scopeFor(input);
+    const snapshot = this.snapshot(scope);
+    if (!snapshot || snapshot.room.status !== 'active' || !['pending', 'running', 'waiting_approval'].includes(snapshot.run.status)) {
+      return { claimed: [], resumed: [] };
+    }
+    const agent = snapshot.agents.find(member => member.sessionId === input.sessionId);
+    if (!agent) return { claimed: [], resumed: [] };
+    const turn = String(input.turn);
+    const rows = snapshot.mailbox.filter(row => row.targetId === agent.agentId && row.status === 'claimed' &&
+      row.claimedTurn === turn && (input.messageId === undefined || row.messageId === input.messageId));
+    const claimed: string[] = [];
+    for (const message of rows.filter(row => row.kind === 'task_assign' && row.taskId !== undefined)) {
+      const taskId = message.taskId;
+      if (taskId === undefined) continue;
+      const subject = this.findSubject(snapshot, taskId);
+      if (!subject || subject.row.attempt !== (message.payload?.executionAttempt ?? 1)) continue;
+      if (subject.row.status !== 'assigned' && subject.row.status !== 'ready') continue;
+      const at = this.now();
+      await this.options.ledger.transaction(tx => this.claimSubject(tx, scope, agent, subject, turn, at));
+      claimed.push(subject.type === 'task' ? subject.row.taskId : subject.row.stepRunId);
+    }
+    const resumed = await this.resolveReplies(snapshot, agent, turn, rows);
+    if (claimed.length > 0 || resumed.length > 0) await this.reconcile(scope);
+    return { claimed, resumed };
+  }
+
+  /** 原生 turn/end 结算：缺结果时按已送达提问决定等待回复或待核验。 */
+  async onTurnEnd(input: TurnEndInput): Promise<{ settled: readonly { subjectId: string; state: string }[] }> {
+    const scope = this.scopeFor(input);
+    const turn = String(input.turn);
+    this.turnOutcomes.set(`${input.sessionId}:${turn}`, input.outcome);
+    const snapshot = this.snapshot(scope);
+    if (!snapshot || snapshot.room.status !== 'active' || ['cancelled', 'archived'].includes(snapshot.run.status)) return { settled: [] };
+    const agent = snapshot.agents.find(member => member.sessionId === input.sessionId);
+    if (!agent) return { settled: [] };
+    const settled: { subjectId: string; state: string }[] = [];
+    for (const subject of this.subjectsForTurn(snapshot, agent.agentId, turn)) {
+      const state = await this.settleSubject(scope, snapshot, subject, agent, turn, input.outcome, input.failure);
+      if (state !== undefined) settled.push({ subjectId: subject.type === 'task' ? subject.row.taskId : subject.row.stepRunId, state });
+    }
+    await this.reconcile(scope);
+    return { settled };
+  }
+
+  /** 结果写入回调只触发核对；推进仍以已提交结果、收轮与审批三项为准。 */
+  async onNodeResultCommitted(scope: TaskScope): Promise<ReconcileSummary> {
+    return this.reconcile(scope);
+  }
+
+  /** 审批决定后重核下游阻塞与可派发任务。 */
+  async onApprovalDecided(scope: TaskScope): Promise<ReconcileSummary> {
+    const snapshot = this.snapshot(scope);
+    if (this.handleFailure && snapshot?.room.status === 'active') {
+      for (const subject of this.allSubjects(snapshot)) {
+        if (subject.row.status !== 'needs_review' || subject.row.reviewReason !== 'rework_limit') continue;
+        await this.handleFailure({ ...scope, kind: 'rework_limit', attempt: subject.row.attempt,
+          subjectId: subject.type === 'task' ? subject.row.taskId : subject.row.stepRunId });
+      }
+    }
+    return this.reconcile(scope);
+  }
+
+  /** 总线回执通知：提问送达后才可进入等待回复；派发目标失联时转待核验。 */
+  async onDeliverySignal(signal: RoomDeliverySignal): Promise<void> {
+    const message = signal.message;
+    if (signal.kind === 'unknown-target' || signal.kind === 'needs_review' ||
+        (signal.kind === 'alert' && signal.reason === 'dead_letter' && message.kind !== 'question')) {
+      await this.reviewUnavailableMessage(message);
+      return;
+    }
+    if ((signal.kind === 'inserted' || signal.kind === 'claimed' || signal.kind === 'discarded') && message.kind === 'question') {
+      await this.resettlePendingQuestion(message);
+      return;
+    }
+    if (signal.kind === 'alert' && signal.reason === 'dead_letter' && message.kind === 'question') {
+      await this.resettlePendingQuestion(message);
+      return;
+    }
+  }
+
+  private async resettlePendingQuestion(message: MailboxRecord): Promise<void> {
+    const pending = this.pendingTurnEnds.get(`${message.senderSessionId}:${message.senderTurn ?? ''}`);
+    if (!pending) return;
+    const snapshot = this.snapshot(pending.scope);
+    if (!snapshot) return;
+    const agent = snapshot.agents.find(member => member.sessionId === pending.sessionId);
+    if (!agent) return;
+    const subject = this.subjectsForTurn(snapshot, agent.agentId, pending.turn)[0];
+    if (subject) await this.settleSubject(pending.scope, snapshot, subject, agent, pending.turn, 'completed');
+    this.pendingTurnEnds.delete(`${pending.sessionId}:${pending.turn}`);
+    await this.reconcile(pending.scope);
+  }
+
+  /** 扫描等待回复超时的任务和工序，只发提醒，不改变等待状态。 */
+  async checkReplyWait(scope: TaskScope): Promise<number> {
+    const snapshot = this.snapshot(scope);
+    if (!snapshot) return 0;
+    let reminded = 0;
+    const at = this.now();
+    for (const subject of this.allSubjects(snapshot)) {
+      if (subject.row.status !== 'awaiting_reply' || subject.row.waitingSince === undefined) continue;
+      const id = subject.type === 'task' ? subject.row.taskId : subject.row.stepRunId;
+      const key = `${id}:${subject.row.waitingSince}`;
+      if (at - subject.row.waitingSince < this.replyReminderMs || this.reminded.has(key)) continue;
+      this.reminded.add(key);
+      await this.options.ledger.transaction(tx => {
+        tx.put('audit', {
+          auditId: this.newId(), roomId: scope.roomId, actorId: 'system', action: 'task/reply-reminder',
+          targetType: subject.type, targetId: id, createdAt: at,
+          detail: { runId: scope.runId, waitingSince: subject.row.waitingSince ?? 0 },
+        }, 'missing');
+      });
+      await this.notify({
+        kind: 'reply_reminder', roomId: scope.roomId, runId: scope.runId, subjectId: id,
+        recipients: ['root', 'user'], content: `「${id}」等待回复已超过 24 小时，请相关成员继续跟进`, createdAt: at,
+      });
+      reminded++;
+    }
+    return reminded;
+  }
+
+  /** 按 D30 判断临时执行者是否已到真正终局，保留待审、待返工与待核验实例。 */
+  async releaseTemporary(scope: TaskScope, taskId: string): Promise<boolean> {
+    return this.serialize(`release:${scope.roomId}:${scope.runId}:${taskId}`,
+      () => this.releaseTemporaryInner(scope, taskId));
+  }
+
+  private async releaseTemporaryInner(scope: TaskScope, taskId: string): Promise<boolean> {
+    const task = this.options.ledger.get('tasks', taskId);
+    if (!task || task.roomId !== scope.roomId || task.runId !== scope.runId || task.execution !== 'temporary-agent') return false;
+    if (!this.temporaryTerminal(task, scope)) return false;
+    const member = task.assigneeId === undefined ? undefined : this.options.ledger.get('agents', task.assigneeId);
+    if (!member || member.status === 'archived') return false;
+    const at = this.now();
+    await this.options.ledger.transaction(tx => {
+      this.cancelPendingApprovals(tx, scope, taskId, 'temporary_agent_release', at);
+      const archived: AgentRecord = { ...member, status: 'archived', inRoster: false };
+      delete archived.currentTaskId;
+      tx.put('agents', archived);
+      tx.put('audit', {
+        auditId: this.newId(), roomId: scope.roomId, actorId: 'orchestrator', action: 'temporary_agent/release',
+        targetType: 'agent', targetId: member.agentId, createdAt: at, detail: { runId: scope.runId, taskId },
+      }, 'missing');
+    });
+    await this.options.temporary?.archive({ ...member, status: 'archived', inRoster: false });
+    await this.notify({
+      kind: 'temporary_agent_released', roomId: scope.roomId, runId: scope.runId, subjectId: taskId,
+      recipients: ['root', 'user'], content: `临时执行者「${member.name}」已释放并归档`, createdAt: at,
+    });
+    return true;
+  }
+
+  private temporaryTerminal(task: TaskRecord, scope: TaskScope): boolean {
+    if (task.status === 'cancelled' || task.status === 'skipped') return true;
+    if (task.status !== 'completed') return false;
+    const approvals = this.options.ledger.list('approvals').filter(card => card.roomId === scope.roomId &&
+      card.runId === scope.runId && card.gateType === 'node_exit' && card.taskId === task.taskId);
+    return !approvals.some(card => card.status === 'pending' || card.status === 'rejected');
+  }
+
+  private async releaseFinishedTemporaryAgents(snapshot: RunSnapshot): Promise<void> {
+    for (const task of snapshot.tasks.filter(row => row.execution === 'temporary-agent' && row.assigneeId !== undefined)) {
+      if (task.status === 'completed' || task.status === 'cancelled' || task.status === 'skipped') {
+        await this.releaseTemporaryInner({ roomId: snapshot.room.roomId, runId: snapshot.run.runId }, task.taskId);
+      }
+    }
+  }
+
+  private async dispatchSubject(scope: TaskScope, subject: SubjectRef): Promise<
+    { kind: 'dispatched'; receipt: DispatchReceipt } | { kind: 'unavailable' } | { kind: 'skipped' }
+  > {
+    const current = this.options.ledger.get(subject.type === 'task' ? 'tasks' : 'pipeline_steps',
+      subject.type === 'task' ? subject.row.taskId : subject.row.stepRunId);
+    if (!current) return { kind: 'skipped' };
+    const fresh = subject.type === 'task'
+      ? { type: 'task' as const, row: current as TaskRecord }
+      : { type: 'pipeline_step' as const, row: current as PipelineStepRecord, node: (subject as { node: PipelineNode }).node };
+    if (!['pending', 'ready', 'assigned'].includes(fresh.row.status)) return { kind: 'skipped' };
+    if ((fresh.row.blockedByApprovalIds?.length ?? 0) > 0) return { kind: 'skipped' };
+    const snapshot = this.snapshot(scope);
+    if (!snapshot) return { kind: 'skipped' };
+    let agentId = subjectAssignee(fresh, snapshot);
+    if (fresh.type === 'task' && fresh.row.execution === 'temporary-agent') {
+      const ensured = await this.ensureTemporaryAgent(scope, fresh.row);
+      if (ensured === undefined) {
+        await this.markAssigneeUnavailable(scope, fresh, 'temporary_role_unavailable');
+        return { kind: 'unavailable' };
+      }
+      agentId = ensured.agentId;
+    }
+    if (agentId === undefined) return { kind: 'skipped' };
+    const agent = snapshot.agents.find(member => member.agentId === agentId) ?? this.options.ledger.get('agents', agentId);
+    if (!agent) {
+      await this.markAssigneeUnavailable(scope, { ...fresh, row: fresh.row } as SubjectRef, 'assignee_missing');
+      return { kind: 'unavailable' };
+    }
+    if (agent.status === 'creating') return { kind: 'skipped' };
+    if (agent.status !== 'active' || (agent.lifecycle === 'resident' && !agent.inRoster)) {
+      await this.markAssigneeUnavailable(scope, fresh, 'assignee_unavailable');
+      return { kind: 'unavailable' };
+    }
+    if (fresh.type === 'task' && fresh.row.execution === 'temporary-agent') {
+      const dispatched = await this.options.temporary?.dispatch?.(agent, fresh.row);
+      return { kind: 'dispatched', receipt: { subjectId: fresh.row.taskId, agentId: agent.agentId,
+        ...(dispatched?.messageId === undefined ? {} : { messageId: dispatched.messageId }) } };
+    }
+    await this.transitionToAssigned(scope, fresh);
+    const receipt = await this.options.bus.publish(this.assignmentRequest(scope, snapshot, fresh, agent.agentId));
+    return { kind: 'dispatched', receipt: { subjectId: fresh.type === 'task' ? fresh.row.taskId : fresh.row.stepRunId,
+      agentId: agent.agentId, messageId: receipt.messageId } };
+  }
+
+  private assignmentRequest(scope: TaskScope, snapshot: RunSnapshot, subject: SubjectRef, agentId: string): RoomPublishRequest {
+    const root = snapshot.agents.find(member => member.parentAgentId === undefined && member.inRoster);
+    const at = this.now();
+    if (subject.type === 'task') {
+      return {
+        roomId: scope.roomId, runId: scope.runId, actor: { source: 'system', actorId: 'orchestrator' },
+        senderSessionId: root?.sessionId ?? snapshot.room.roomId, to: agentId, kind: 'task_assign',
+        content: subject.row.objective,
+        payload: {
+          title: subject.row.title, acceptance: [...subject.row.acceptance], writeScope: [...subject.row.writeScope],
+          executionAttempt: subject.row.attempt,
+        },
+        taskId: subject.row.taskId, taskVersion: subject.row.taskVersion, executionAttempt: subject.row.attempt,
+        idempotencyKey: `dispatch:${scope.roomId}:${scope.runId}:${subject.row.taskId}:${subject.row.taskVersion}:${subject.row.attempt}`,
+        deliveryIntent: 'dispatch',
+      };
+    }
+    const stepId = subject.row.stepRunId;
+    return {
+      roomId: scope.roomId, runId: scope.runId, actor: { source: 'system', actorId: 'orchestrator' },
+      senderSessionId: root?.sessionId ?? snapshot.room.roomId, to: agentId, kind: 'task_assign',
+      content: typeof subject.node.outputContract.objective === 'string'
+        ? subject.node.outputContract.objective : `执行工序 ${subject.node.nodeId}`,
+      payload: {
+        title: subject.node.nodeId, acceptance: [subject.node.completionCriteria], writeScope: [],
+        executionAttempt: subject.row.attempt, stepRunId: stepId,
+      },
+      taskId: stepId, taskVersion: 1, executionAttempt: subject.row.attempt,
+      idempotencyKey: `dispatch:${scope.roomId}:${scope.runId}:${stepId}:1:${subject.row.attempt}`,
+      deliveryIntent: 'dispatch',
+    };
+  }
+
+  private async transitionToAssigned(scope: TaskScope, subject: SubjectRef): Promise<void> {
+    if (subject.row.status === 'assigned') return;
+    await this.options.ledger.transaction(tx => {
+      const current = subject.type === 'task' ? tx.get('tasks', subject.row.taskId) : tx.get('pipeline_steps', subject.row.stepRunId);
+      if (!current || current.status === 'assigned' || current.status === 'running') return;
+      const next = transitionTask(subject.type === 'task' ? taskState(current as TaskRecord) : stepState(current as PipelineStepRecord),
+        { type: 'assign' });
+      if (!next) return;
+      if (subject.type === 'task') {
+        tx.put('tasks', { ...(current as TaskRecord), status: next.state.status, updatedAt: this.now() }, (current as TaskRecord).taskVersion);
+      } else {
+        tx.put('pipeline_steps', { ...(current as PipelineStepRecord), status: next.state.status });
+      }
+    });
+  }
+
+  private async ensureTemporaryAgent(scope: TaskScope, task: TaskRecord): Promise<AgentRecord | undefined> {
+    const lockKey = `temporary:${scope.roomId}:${scope.runId}:${task.taskId}`;
+    return this.serialize(lockKey, async () => {
+      if (task.assigneeId !== undefined) {
+        const existing = this.options.ledger.get('agents', task.assigneeId);
+        if (existing && existing.status !== 'archived') {
+          if (existing.status === 'creating') return this.activateTemporary(scope, task, existing);
+          return existing;
+        }
+      }
+      const room = this.options.ledger.get('rooms', scope.roomId);
+      if (!room) return undefined;
+      const agents = this.options.ledger.list('agents').filter(member => member.roomId === scope.roomId);
+      const root = agents.find(member => member.parentAgentId === undefined && member.inRoster);
+      if (!root) return undefined;
+      const parent = task.temporaryParentAgentId === undefined ? root
+        : agents.find(member => member.agentId === task.temporaryParentAgentId);
+      if (!parent) return undefined;
+      const existing = agents.find(member => member.lifecycle === 'temporary' && member.currentTaskId === task.taskId &&
+        member.status !== 'archived');
+      if (existing) return existing.status === 'creating' ? this.activateTemporary(scope, task, existing) : existing;
+      const at = this.now();
+      const agentId = this.newId();
+      const prompt = task.temporaryRolePrompt ?? `执行任务「${task.title}」`;
+      const model = room.configSnapshot.model ?? root;
+      const member: AgentRecord = {
+        agentId, sessionId: agentId, roomId: scope.roomId, name: `${task.title}执行者`, role: task.temporaryRoleTemplateId ?? 'temporary',
+        lifecycle: 'temporary', inRoster: false, status: 'creating', promptProfile: { rolePrompt: prompt },
+        provider: model.provider, model: model.model, tools: { deny: ['bash', 'write'], allowTemporaryOverride: false },
+        skills: [], exitGate: 'none', parentAgentId: parent.agentId, currentTaskId: task.taskId,
+      };
+      await this.options.ledger.transaction(tx => tx.put('agents', member, 'missing'));
+      try {
+        await this.options.temporary?.create(member, parent);
+      } catch (error) {
+        await this.options.ledger.transaction(tx => {
+          const stored = tx.get('agents', agentId);
+          if (stored) {
+            const archived: AgentRecord = { ...stored, status: 'archived' };
+            delete archived.currentTaskId;
+            tx.put('agents', archived);
+          }
+        });
+        throw error;
+      }
+      return this.activateTemporary(scope, task, member);
+    });
+  }
+
+  private async activateTemporary(scope: TaskScope, task: TaskRecord, member: AgentRecord): Promise<AgentRecord> {
+    const at = this.now();
+    return this.options.ledger.transaction(tx => {
+      const storedTask = tx.get('tasks', task.taskId) ?? task;
+      const storedMember = tx.get('agents', member.agentId) ?? member;
+      const assigned = storedTask.status === 'pending' || storedTask.status === 'ready'
+        ? transitionTask(taskState(storedTask), { type: 'assign' }) : undefined;
+      const updatedTask: TaskRecord = {
+        ...storedTask, assigneeId: member.agentId, updatedAt: at,
+        ...(assigned === undefined ? {} : { status: assigned.state.status }),
+      };
+      tx.put('tasks', updatedTask, storedTask.taskVersion);
+      tx.put('agents', { ...storedMember, status: 'active' });
+      tx.put('audit', {
+        auditId: this.newId(), roomId: scope.roomId, actorId: 'orchestrator', action: 'temporary_agent/create',
+        targetType: 'task', targetId: task.taskId, createdAt: at,
+        detail: { runId: scope.runId, agentId: member.agentId, parentAgentId: member.parentAgentId ?? '' },
+      }, 'missing');
+      return { ...storedMember, status: 'active' as const };
+    });
+  }
+
+  private async markAssigneeUnavailable(scope: TaskScope, subject: SubjectRef, reason: string): Promise<void> {
+    const id = subject.type === 'task' ? subject.row.taskId : subject.row.stepRunId;
+    const at = this.now();
+    const snapshot = this.snapshot(scope);
+    const assignee = snapshot === undefined ? undefined : subjectAssignee(subject, snapshot);
+    await this.options.ledger.transaction(tx => {
+      if (subject.type === 'task') {
+        const current = tx.get('tasks', id);
+        if (!current || ['completed', 'failed', 'cancelled', 'skipped', 'needs_review', 'invalidated'].includes(current.status)) return;
+        const next = transitionTask(taskState(current), { type: 'review_required' });
+        if (!next) return;
+        tx.put('tasks', { ...current, status: next.state.status, reviewReason: 'assignee_unavailable', updatedAt: at }, current.taskVersion);
+        this.stageCheckpoint(tx, scope, subject, 'needs_review', at);
+      } else {
+        const current = tx.get('pipeline_steps', id);
+        if (!current || ['completed', 'failed', 'cancelled', 'skipped', 'needs_review', 'invalidated'].includes(current.status)) return;
+        const next = transitionTask(stepState(current), { type: 'review_required' });
+        if (!next) return;
+        tx.put('pipeline_steps', { ...current, status: next.state.status, reviewReason: 'assignee_unavailable' });
+        this.stageCheckpoint(tx, scope, subject, 'needs_review', at);
+        const run = tx.get('runs', scope.runId);
+        if (run) {
+          const nextStatus = transitionRun(run.status, { type: 'require_review' }) ?? run.status;
+          tx.put('runs', { ...run, status: nextStatus, updatedAt: at }, run.planVersion);
+          const extension = tx.get('pipeline_runs', scope.runId);
+          if (extension) tx.put('pipeline_runs', { ...extension, status: nextStatus, updatedAt: at });
+        }
+      }
+      tx.put('audit', {
+        auditId: this.newId(), roomId: scope.roomId, actorId: 'orchestrator', action: 'dispatch/assignee-unavailable',
+        targetType: subject.type, targetId: id, createdAt: at,
+        detail: { runId: scope.runId, reason, assigneeId: assignee ?? '' },
+      }, 'missing');
+    });
+    await this.notify({
+      kind: 'assignee_unavailable', roomId: scope.roomId, runId: scope.runId, subjectId: id, recipients: ['root', 'user'],
+      content: `「${id}」的执行者不可用，已转待核验，请处理`, createdAt: at,
+    });
+  }
+
+  private async reviewUnavailableMessage(message: MailboxRecord): Promise<void> {
+    if (message.taskId === undefined || message.roomId === undefined) return;
+    const run = message.runId === undefined ? undefined : this.options.ledger.get('runs', message.runId);
+    if (!run) return;
+    const scope = { roomId: message.roomId, runId: run.runId };
+    const snapshot = this.snapshot(scope);
+    if (!snapshot) return;
+    const subject = this.findSubject(snapshot, message.taskId);
+    if (!subject) return;
+    await this.markAssigneeUnavailable(scope, subject, 'assignee_unavailable');
+  }
+
+  private claimSubject(tx: Parameters<Parameters<RunLedger['transaction']>[0]>[0], scope: TaskScope,
+    agent: AgentRecord, subject: SubjectRef, turn: string, at: number): void {
+    const current = subject.type === 'task' ? tx.get('tasks', subject.row.taskId) : tx.get('pipeline_steps', subject.row.stepRunId);
+    if (!current) return;
+    let state = subject.type === 'task' ? taskState(current as TaskRecord) : stepState(current as PipelineStepRecord);
+    if (state.status === 'ready') {
+      const assigned = transitionTask(state, { type: 'assign' });
+      if (assigned) state = assigned.state;
+    }
+    const claimed = transitionTask(state, { type: 'claim', turnId: turn });
+    if (!claimed) return;
+    const at2 = this.now();
+    if (subject.type === 'task') {
+      tx.put('tasks', { ...(current as TaskRecord), status: claimed.state.status, claimedTurn: turn, updatedAt: at2 }, (current as TaskRecord).taskVersion);
+    } else {
+      tx.put('pipeline_steps', { ...(current as PipelineStepRecord), status: claimed.state.status, claimedTurn: turn });
+    }
+    tx.put('agents', { ...agent, currentTaskId: subject.type === 'task' ? subject.row.taskId : subject.row.stepRunId });
+    let inputDigest: string | undefined;
+    try { inputDigest = this.options.tasks.readExecutionInputDigest(scope, subject.type === 'task' ? subject.row.taskId : subject.row.stepRunId); }
+    catch { inputDigest = undefined; }
+    this.stageCheckpoint(tx, scope, { ...subject, row: { ...subject.row, status: claimed.state.status } } as SubjectRef, 'running', at2,
+      { ...(inputDigest === undefined ? {} : { inputDigest }) });
+    tx.put('audit', {
+      auditId: this.newId(), roomId: scope.roomId, actorId: agent.agentId, action: subject.type === 'task' ? 'task/claim' : 'step/claim',
+      targetType: subject.type, targetId: subject.type === 'task' ? subject.row.taskId : subject.row.stepRunId, createdAt: at2,
+      detail: { runId: scope.runId, turn, attempt: subject.row.attempt },
+    }, 'missing');
+  }
+
+  private stageCheckpoint(tx: Parameters<Parameters<RunLedger['transaction']>[0]>[0], scope: TaskScope, subject: SubjectRef,
+    status: CheckpointRecord['status'], at: number, extra: Partial<CheckpointRecord> = {}): CheckpointRecord | undefined {
+    const current = tx.list('checkpoints').filter(row => row.runId === scope.runId && row.subjectType === subject.type &&
+      row.subjectId === (subject.type === 'task' ? subject.row.taskId : subject.row.stepRunId) && row.attempt === subject.row.attempt)
+      .sort((left, right) => right.lastEventSeq - left.lastEventSeq || right.createdAt - left.createdAt)[0];
+    const nextStatus = transitionCheckpoint(current?.status, status);
+    if (!nextStatus) return undefined;
+    const room = tx.get('rooms', scope.roomId);
+    const checkpoint: CheckpointRecord = {
+      ...(current ?? {
+        checkpointId: this.newId(), runId: scope.runId, subjectType: subject.type,
+        subjectId: subject.type === 'task' ? subject.row.taskId : subject.row.stepRunId,
+        attempt: subject.row.attempt, lastEventSeq: room?.lastEventSeq ?? 0, createdAt: at,
+      }),
+      status: nextStatus,
+      ...extra,
+    };
+    return tx.put('checkpoints', checkpoint, current ? undefined : 'missing');
+  }
+
+  private async settleSubject(scope: TaskScope, snapshot: RunSnapshot, subject: SubjectRef, agent: AgentRecord,
+    turn: string, outcome: SessionTurnOutcome, failure?: TurnEndInput['failure']): Promise<string | undefined> {
+    const id = subject.type === 'task' ? subject.row.taskId : subject.row.stepRunId;
+    const result = snapshot.mailbox.find(row => row.kind === 'node_result' && row.roomId === scope.roomId &&
+      row.runId === scope.runId && row.taskId === id && row.attempt === subject.row.attempt &&
+      row.senderSessionId === agent.sessionId && row.senderTurn === turn && row.status === 'completed');
+    const kind = failure ?? (subject.row.status === 'blocked' ? 'blocked'
+      : outcome === 'interrupted' ? 'interrupted'
+        : outcome !== 'completed' || subject.row.status === 'failed' ? 'ordinary_error' : undefined);
+    if (this.handleFailure && kind && (!result || subject.row.status === 'blocked' || subject.row.status === 'failed')) {
+      await this.handleFailure({ ...scope, subjectId: id, attempt: subject.row.attempt, kind, turn });
+      return this.options.ledger.get(subject.type === 'task' ? 'tasks' : 'pipeline_steps', id)?.status;
+    }
+    if (result) return undefined;
+    const at = this.now();
+    if (outcome !== 'completed') {
+      await this.options.ledger.transaction(tx => {
+        const current = subject.type === 'task' ? tx.get('tasks', id) : tx.get('pipeline_steps', id);
+        if (!current || current.status !== 'running') return;
+        const next = transitionTask(subject.type === 'task' ? taskState(current as TaskRecord) : stepState(current as PipelineStepRecord),
+          { type: 'review_required' });
+        if (!next) return;
+        if (subject.type === 'task') {
+          tx.put('tasks', { ...(current as TaskRecord), status: next.state.status, reviewReason: `turn_${outcome}`, updatedAt: at },
+            (current as TaskRecord).taskVersion);
+        } else {
+          tx.put('pipeline_steps', { ...(current as PipelineStepRecord), status: next.state.status, reviewReason: `turn_${outcome}` });
+        }
+        this.stageCheckpoint(tx, scope, subject, 'needs_review', at);
+      });
+      await this.notify({
+        kind: 'turn_failed', roomId: scope.roomId, runId: scope.runId, subjectId: id, recipients: ['root', 'user'],
+        content: `「${id}」的模型回合异常结束（${outcome}），已转待核验`, createdAt: at,
+      });
+      return 'needs_review';
+    }
+    const questions = snapshot.mailbox.filter(row => row.kind === 'question' && row.roomId === scope.roomId &&
+      row.senderSessionId === agent.sessionId && row.senderTurn === turn);
+    const qualifying = questions.filter(row => row.status === 'delivered' || row.status === 'claimed');
+    const pending = questions.filter(row => row.status === 'queued' || row.status === 'delivering' || row.status === 'suspended');
+    if (qualifying.length === 0 && pending.length > 0) {
+      this.pendingTurnEnds.set(`${agent.sessionId}:${turn}`, { scope, sessionId: agent.sessionId, turn });
+      return 'pending_receipt';
+    }
+    await this.options.ledger.transaction(tx => {
+      const current = subject.type === 'task' ? tx.get('tasks', id) : tx.get('pipeline_steps', id);
+      if (!current || current.status !== 'running') return;
+      if (qualifying.length > 0) {
+        const next = transitionTask(subject.type === 'task' ? taskState(current as TaskRecord) : stepState(current as PipelineStepRecord), {
+          type: 'turn_ended', turnId: turn, outcome: 'completed', hasNodeResult: false,
+          questions: qualifying.map(row => ({ id: row.messageId, status: row.status })), now: at,
+        });
+        if (!next || next.state.status !== 'awaiting_reply') return;
+        if (subject.type === 'task') {
+          tx.put('tasks', { ...(current as TaskRecord), status: 'awaiting_reply',
+            pendingQuestionIds: [...next.state.pendingQuestionIds], waitingSince: next.state.waitingSince, updatedAt: at },
+          (current as TaskRecord).taskVersion);
+        } else {
+          tx.put('pipeline_steps', { ...(current as PipelineStepRecord), status: 'awaiting_reply',
+            pendingQuestionIds: [...next.state.pendingQuestionIds], waitingSince: next.state.waitingSince });
+        }
+        this.stageCheckpoint(tx, scope, subject, 'awaiting_reply', at);
+      } else {
+        const next = transitionTask(subject.type === 'task' ? taskState(current as TaskRecord) : stepState(current as PipelineStepRecord),
+          { type: 'review_required' });
+        if (!next) return;
+        if (subject.type === 'task') {
+          tx.put('tasks', { ...(current as TaskRecord), status: next.state.status, reviewReason: 'missing_result', updatedAt: at },
+            (current as TaskRecord).taskVersion);
+        } else {
+          tx.put('pipeline_steps', { ...(current as PipelineStepRecord), status: next.state.status, reviewReason: 'missing_result' });
+        }
+        this.stageCheckpoint(tx, scope, subject, 'needs_review', at);
+      }
+    });
+    return qualifying.length > 0 ? 'awaiting_reply' : 'needs_review';
+  }
+
+  private async resolveReplies(snapshot: RunSnapshot, agent: AgentRecord, turn: string, rows: readonly MailboxRecord[]): Promise<readonly string[]> {
+    const resumed: string[] = [];
+    const scope = { roomId: snapshot.room.roomId, runId: snapshot.run.runId };
+    for (const subject of this.allSubjects(snapshot)) {
+      if (subject.row.status !== 'awaiting_reply') continue;
+      const id = subject.type === 'task' ? subject.row.taskId : subject.row.stepRunId;
+      const pending = subject.row.pendingQuestionIds ?? [];
+      const answered = rows.filter(row => row.correlationId !== undefined && pending.includes(row.correlationId)).map(row => row.correlationId!);
+      if (answered.length === 0) continue;
+      await this.options.ledger.transaction(tx => {
+        const current = subject.type === 'task' ? tx.get('tasks', id) : tx.get('pipeline_steps', id);
+        if (!current || current.status !== 'awaiting_reply') return;
+        let state: TaskState = subject.type === 'task' ? taskState(current as TaskRecord) : stepState(current as PipelineStepRecord);
+        for (const questionId of new Set(answered)) {
+          const next = transitionTask(state, { type: 'reply_claimed', questionId, turnId: turn });
+          if (next) state = next.state;
+        }
+        if (subject.type === 'task') {
+          const nextTask: TaskRecord = { ...(current as TaskRecord), status: state.status, updatedAt: this.now() };
+          if (state.status === 'running') nextTask.claimedTurn = turn;
+          if (state.status === 'awaiting_reply') nextTask.pendingQuestionIds = [...state.pendingQuestionIds];
+          else delete nextTask.pendingQuestionIds;
+          tx.put('tasks', nextTask, (current as TaskRecord).taskVersion);
+        } else {
+          const nextStep: PipelineStepRecord = { ...(current as PipelineStepRecord), status: state.status };
+          if (state.status === 'running') nextStep.claimedTurn = turn;
+          if (state.status === 'awaiting_reply') nextStep.pendingQuestionIds = [...state.pendingQuestionIds];
+          else delete nextStep.pendingQuestionIds;
+          tx.put('pipeline_steps', nextStep);
+        }
+        this.stageCheckpoint(tx, scope, subject, state.status === 'running' ? 'running' : 'awaiting_reply', this.now());
+        void agent;
+      });
+      if (!resumed.includes(id)) resumed.push(id);
+    }
+    return resumed;
+  }
+
+  private selectCandidates(snapshot: RunSnapshot): readonly SubjectRef[] {
+    if (snapshot.run.mode === 'supervisor') {
+      const engine = new TopologyEngine('supervisor');
+      engine.init(topologyAgents(snapshot.agents), {});
+      const runnable = engine.selectRunnableTasks(this.topologyContext(snapshot));
+      const byId = new Map(snapshot.tasks.map(task => [task.taskId, task]));
+      const result: SubjectRef[] = runnable.flatMap(id => {
+        const row = byId.get(id);
+        return row ? [{ type: 'task' as const, row }] : [];
+      });
+      const effective = this.effectiveTaskStatuses(snapshot);
+      for (const task of snapshot.tasks) {
+        if (task.execution === 'temporary-agent' || task.status === 'running' || task.status === 'completed' ||
+            task.status === 'failed' || task.status === 'needs_review' || task.status === 'cancelled' || task.status === 'skipped') continue;
+        if (!this.visibleTask(snapshot, task) || !dependencyReleased({ type: 'task', row: task }, snapshot, effective)) continue;
+        if ((task.blockedByApprovalIds?.length ?? 0) > 0) continue;
+        if (!result.some(item => item.type === 'task' && item.row.taskId === task.taskId)) {
+          const assignee = task.assigneeId === undefined ? undefined : snapshot.agents.find(agent => agent.agentId === task.assigneeId);
+          if (assignee === undefined || assignee.status !== 'active' || !assignee.inRoster || assignee.lifecycle !== 'resident') {
+            result.push({ type: 'task', row: task });
+          }
+        }
+      }
+      for (const task of snapshot.tasks) {
+        if (task.execution !== 'temporary-agent' || task.status === 'running' || task.status === 'completed' ||
+            task.status === 'failed' || task.status === 'needs_review' || task.status === 'cancelled' || task.status === 'skipped') continue;
+        if (!dependencyReleased({ type: 'task', row: task }, snapshot, effective)) continue;
+        if ((task.blockedByApprovalIds?.length ?? 0) > 0) continue;
+        if (!result.some(item => item.type === 'task' && item.row.taskId === task.taskId)) result.push({ type: 'task', row: task });
+      }
+      return result;
+    }
+    if (snapshot.run.mode === 'pipeline' && snapshot.pipeline) {
+      const engine = new TopologyEngine('pipeline');
+      engine.init(topologyAgents(snapshot.agents), { pipeline: toTopologyPipeline(snapshot.pipeline) });
+      const decision = engine.selectNextSpeaker(this.topologyContext(snapshot));
+      if (decision.agentId !== null && decision.stepRunId !== undefined) {
+        const step = snapshot.steps.find(row => row.stepRunId === decision.stepRunId);
+        const node = step && snapshot.pipeline.nodes.find(item => item.nodeId === step.nodeId);
+        if (step && node && (step.blockedByApprovalIds?.length ?? 0) === 0) return [{ type: 'pipeline_step', row: step, node }];
+      }
+      // 绑定成员已归档或缺失时仍要进入调度，以便写 needs_review(assignee_unavailable)。
+      const current = snapshot.pipelineRun?.currentStepId === undefined ? undefined
+        : snapshot.steps.find(step => step.stepRunId === snapshot.pipelineRun?.currentStepId);
+      const candidate = current ?? snapshot.steps.filter(step => step.status !== 'completed' && step.status !== 'skipped')
+        .sort((left, right) => left.stepRunId.localeCompare(right.stepRunId))[0];
+      if (!candidate || candidate.status === 'running' || candidate.status === 'completed' || candidate.status === 'failed' ||
+          candidate.status === 'needs_review' || candidate.status === 'cancelled' || (candidate.blockedByApprovalIds?.length ?? 0) > 0) return [];
+      const binding = snapshot.pipeline.agentBindings[candidate.nodeId];
+      const agent = snapshot.agents.find(member => member.agentId === binding);
+      if (agent !== undefined && agent.status === 'active' && agent.inRoster && agent.lifecycle === 'resident') return [];
+      const node = snapshot.pipeline.nodes.find(item => item.nodeId === candidate.nodeId);
+      return node ? [{ type: 'pipeline_step', row: candidate, node }] : [];
+    }
+    return [];
+  }
+
+  private topologyContext(snapshot: RunSnapshot): TopologyContext {
+    const tasks: TopologyTask[] = snapshot.tasks.filter(task => this.visibleTask(snapshot, task)).map(task => ({
+      taskId: task.taskId, title: task.title, objective: task.objective, ...(task.parentTaskId === undefined ? {} : { parentTaskId: task.parentTaskId }),
+      ...(task.assigneeId === undefined ? {} : { assigneeId: task.assigneeId }),
+      status: this.effectiveTaskStatuses(snapshot).get(task.taskId) ?? task.status,
+      dependsOn: [...task.dependsOn], writeScope: [...task.writeScope], attempt: task.attempt, taskVersion: task.taskVersion,
+      priority: task.priority, ...(task.blockedByApprovalIds === undefined ? {} : { blockedByApprovalIds: task.blockedByApprovalIds }),
+      ...(task.artifactRef === undefined ? {} : { artifactRef: task.artifactRef }), acceptance: [...task.acceptance],
+    }));
+    const steps: TopologyStep[] = snapshot.steps.map(step => ({
+      stepRunId: step.stepRunId, nodeId: step.nodeId, status: this.effectiveStepStatuses(snapshot).get(step.stepRunId) ?? step.status,
+      attempt: step.attempt, ...(step.inputRef === undefined ? {} : { inputRef: step.inputRef }),
+      ...(step.outputRef === undefined ? {} : { outputRef: step.outputRef }),
+    }));
+    const approvals: TopologyApproval[] = snapshot.approvals.map(approval => ({
+      approvalId: approval.approvalId, gateType: approval.gateType, subjectId: approval.subjectId, status: approval.status,
+      ...(approval.taskId === undefined ? {} : { taskId: approval.taskId }),
+      ...(approval.pipelineStepId === undefined ? {} : { pipelineStepId: approval.pipelineStepId }),
+    }));
+    const reports: TopologyReport[] = snapshot.reports.map(report => ({
+      reportId: report.reportId, fromAgentId: report.fromAgentId, toAgentId: report.toAgentId,
+      ...(report.taskId === undefined ? {} : { taskId: report.taskId }), summary: report.summary,
+    }));
+    return {
+      agents: topologyAgents(snapshot.agents), tasks, approvals, reports, steps,
+      ...(snapshot.pipeline === undefined ? {} : { pipeline: toTopologyPipeline(snapshot.pipeline) }),
+      ...(snapshot.pipelineRun?.currentStepId === undefined ? {} : { currentStepId: snapshot.pipelineRun.currentStepId }),
+    };
+  }
+
+  private effectiveTaskStatuses(snapshot: RunSnapshot): Map<string, TaskStatus> {
+    const statuses = new Map<string, TaskStatus>();
+    for (const task of snapshot.tasks) {
+      let status = task.status;
+      if (status === 'pending' && task.assigneeId !== undefined) status = 'assigned';
+      if (status === 'completed' && task.completionSource !== 'manual') {
+        const agent = snapshot.agents.find(member => member.agentId === task.assigneeId);
+        if (!agent || !this.isTurnEnded(agent.sessionId, task.claimedTurn)) status = 'running';
+      }
+      statuses.set(task.taskId, status);
+    }
+    return statuses;
+  }
+
+  private effectiveStepStatuses(snapshot: RunSnapshot): Map<string, TaskStatus> {
+    const statuses = new Map<string, TaskStatus>();
+    for (const step of snapshot.steps) {
+      let status = step.status;
+      if (status === 'completed' && step.completionSource !== 'manual') {
+        const agentId = snapshot.pipeline?.agentBindings[step.nodeId];
+        const agent = snapshot.agents.find(member => member.agentId === agentId);
+        if (!agent || !this.isTurnEnded(agent.sessionId, step.claimedTurn)) status = 'running';
+      }
+      statuses.set(step.stepRunId, status);
+    }
+    return statuses;
+  }
+
+  private isTurnEnded(sessionId: string, turn: string | undefined): boolean {
+    if (turn === undefined) return false;
+    return this.turnOutcomes.get(`${sessionId}:${turn}`) === 'completed';
+  }
+
+  private async ensureTurnOutcomes(snapshot: RunSnapshot): Promise<void> {
+    if (!this.options.readTurnOutcome) return;
+    const candidates = this.allSubjects(snapshot).filter(subject => subject.row.status === 'completed' && subject.row.completionSource !== 'manual');
+    for (const subject of candidates) {
+      const turn = subject.row.claimedTurn;
+      const agentId = subjectAssignee(subject, snapshot);
+      const agent = snapshot.agents.find(member => member.agentId === agentId);
+      if (!turn || !agent || this.turnOutcomes.has(`${agent.sessionId}:${turn}`)) continue;
+      const outcome = await this.options.readTurnOutcome(agent.sessionId, turn);
+      if (outcome !== undefined) this.turnOutcomes.set(`${agent.sessionId}:${turn}`, outcome);
+    }
+  }
+
+  private subjectsForTurn(snapshot: RunSnapshot, agentId: string, turn: string): readonly SubjectRef[] {
+    return this.allSubjects(snapshot).filter(subject =>
+      (subject.row.status === 'running' || (this.handleFailure && ['failed', 'blocked'].includes(subject.row.status))) &&
+      subject.row.claimedTurn === turn && subjectAssignee(subject, snapshot) === agentId);
+  }
+
+  private allSubjects(snapshot: RunSnapshot): readonly SubjectRef[] {
+    const tasks: SubjectRef[] = snapshot.tasks.filter(task => this.visibleTask(snapshot, task)).map(task => ({ type: 'task' as const, row: task }));
+    const steps: SubjectRef[] = (snapshot.pipeline === undefined ? [] : snapshot.steps.map(step => {
+      const node = snapshot.pipeline?.nodes.find(item => item.nodeId === step.nodeId);
+      return node ? { type: 'pipeline_step' as const, row: step, node } : undefined;
+    }).filter((item): item is { type: 'pipeline_step'; row: PipelineStepRecord; node: PipelineNode } => item !== undefined));
+    return [...tasks, ...steps];
+  }
+
+  private findSubject(snapshot: RunSnapshot, id: string): SubjectRef | undefined {
+    return this.allSubjects(snapshot).find(subject => (subject.type === 'task' ? subject.row.taskId : subject.row.stepRunId) === id);
+  }
+
+  private visibleTask(snapshot: RunSnapshot, task: TaskRecord): boolean {
+    if (task.planId === undefined) return true;
+    const plan = this.options.ledger.get('plans', task.planId);
+    return plan?.runId === snapshot.run.runId && plan.status === 'approved' && plan.materializeStatus === 'completed';
+  }
+
+  private snapshot(scope: TaskScope): RunSnapshot | undefined {
+    const room = this.options.ledger.get('rooms', scope.roomId);
+    const run = this.options.ledger.get('runs', scope.runId);
+    if (!room || run?.roomId !== room.roomId) return undefined;
+    const pipelineRun = run.mode === 'pipeline' ? this.options.ledger.get('pipeline_runs', run.runId) : undefined;
+    const pipeline = pipelineRun === undefined ? undefined : this.options.ledger.get('pipelines', pipelineRun.pipelineId);
+    return {
+      room, run,
+      agents: this.options.ledger.list('agents').filter(agent => agent.roomId === room.roomId),
+      tasks: this.options.ledger.list('tasks').filter(task => task.roomId === room.roomId && task.runId === run.runId),
+      steps: this.options.ledger.list('pipeline_steps').filter(step => step.runId === run.runId),
+      ...(pipelineRun === undefined ? {} : { pipelineRun }),
+      ...(pipeline === undefined ? {} : { pipeline }),
+      approvals: this.options.ledger.list('approvals').filter(card => card.roomId === room.roomId && card.runId === run.runId),
+      mailbox: this.options.ledger.list('mailbox').filter(row => row.roomId === room.roomId && row.runId === run.runId),
+      reports: this.options.ledger.list('reports').filter(row => row.roomId === room.roomId && row.runId === run.runId),
+    };
+  }
+
+  private scopeFor(input: { roomId: string; runId?: string; sessionId: string }): TaskScope {
+    if (input.runId !== undefined) return { roomId: input.roomId, runId: input.runId };
+    const agent = this.options.ledger.list('agents').find(member => member.roomId === input.roomId && member.sessionId === input.sessionId);
+    const run = this.options.ledger.list('runs').filter(row => row.roomId === input.roomId &&
+      (agent === undefined || row.status === 'running' || row.status === 'waiting_approval'))
+      .sort((left, right) => right.updatedAt - left.updatedAt)[0];
+    return { roomId: input.roomId, runId: run?.runId ?? '' };
+  }
+
+  private cancelPendingApprovals(
+    tx: Parameters<Parameters<RunLedger['transaction']>[0]>[0], scope: TaskScope, taskId: string, reason: string, at: number,
+  ): void {
+    for (const card of tx.list('approvals')) {
+      if (card.roomId !== scope.roomId || card.runId !== scope.runId || card.taskId !== taskId ||
+          card.gateType !== 'node_exit' || card.status !== 'pending') continue;
+      const status = transitionApproval(card.status, { type: 'cancel' });
+      if (!status) continue;
+      tx.put('approvals', { ...card, status, decidedBy: 'orchestrator', decidedAt: at, comment: '临时执行者释放前取消未决审批' });
+      tx.put('audit', {
+        auditId: this.newId(), roomId: scope.roomId, actorId: 'orchestrator', action: 'approval/cancel',
+        targetType: 'approval', targetId: card.approvalId, createdAt: at, detail: { runId: scope.runId, reason },
+      }, 'missing');
+    }
+  }
+
+  private async notify(notice: CoordinatorNotice): Promise<void> {
+    await this.options.notify?.(notice);
+  }
+
+  private serialize<Result>(key: string, work: () => Promise<Result>): Promise<Result> {
+    const previous = this.locks.get(key) ?? Promise.resolve();
+    const next = previous.then(work, work);
+    this.locks.set(key, next.then(() => {}, () => {}));
+    return next;
+  }
+}
+
+function topologyAgents(agents: readonly AgentRecord[]): TopologyAgent[] {
+  return agents.map(agent => ({
+    agentId: agent.agentId, name: agent.name, role: agent.role,
+    ...(agent.parentAgentId === undefined ? {} : { parentAgentId: agent.parentAgentId }),
+    lifecycle: agent.lifecycle, inRoster: agent.inRoster, status: agent.status,
+  }));
+}
+
+function toTopologyPipeline(pipeline: PipelineRecord): TopologyPipeline {
+  return {
+    pipelineId: pipeline.pipelineId,
+    nodes: pipeline.nodes.map(node => ({
+      nodeId: node.nodeId, role: node.role,
+      ...(typeof node.outputContract.objective === 'string' ? { objective: node.outputContract.objective } : {}),
+      inputContract: node.inputContract,
+      outputContract: node.outputContract,
+      completionCriteria: node.completionCriteria,
+      ...(node.reworkTo === undefined ? {} : { reworkTo: node.reworkTo }),
+    })),
+    edges: pipeline.edges.map(edge => ({ from: edge.from, to: edge.to })),
+    agentBindings: { ...pipeline.agentBindings },
+  };
+}

@@ -1,0 +1,314 @@
+import { describe, expect, it } from 'vitest';
+import { TopologyEngine, TopologyError, validatePipeline } from '../../src/topology';
+import type {
+  TopologyAgent, TopologyApproval, TopologyPipeline, TopologyReport, TopologyStep, TopologyTask,
+} from '../../src/topology';
+
+function resident(agentId: string, role = '专员'): TopologyAgent {
+  return { agentId, name: agentId, role, lifecycle: 'resident', inRoster: true, status: 'active' };
+}
+
+function temporary(agentId: string): TopologyAgent {
+  return { agentId, name: agentId, role: '临时执行', lifecycle: 'temporary', inRoster: false, status: 'active' };
+}
+
+function task(taskId: string, overrides: Partial<TopologyTask> = {}): TopologyTask {
+  return { taskId, status: 'assigned', dependsOn: [], writeScope: [], attempt: 1, ...overrides };
+}
+
+function pipeline(nodes: readonly string[], reworkTo: Readonly<Record<string, string>> = {}): TopologyPipeline {
+  return {
+    pipelineId: 'pipeline-1',
+    nodes: nodes.map(nodeId => ({
+      nodeId,
+      role: '执行',
+      objective: `完成 ${nodeId}`,
+      completionCriteria: `${nodeId} 通过验收`,
+      ...(reworkTo[nodeId] === undefined ? {} : { reworkTo: reworkTo[nodeId] }),
+    })),
+    edges: nodes.slice(1).map((nodeId, index) => ({ from: nodes[index] ?? '', to: nodeId })),
+    agentBindings: Object.fromEntries(nodes.map(nodeId => [nodeId, `agent-${nodeId.toLowerCase()}`])),
+  };
+}
+
+describe('自由圆桌策略', () => {
+  it('圆桌点名乙则乙先说，之后从乙后面继续轮转，临时成员不参会', () => {
+    const engine = new TopologyEngine('roundtable');
+    const init = engine.init([resident('jia'), resident('yi'), resident('bing'), temporary('ding')], { maxRounds: 10 });
+    expect(init.participants).toEqual(['jia', 'yi', 'bing']);
+
+    const named = engine.selectNextSpeaker({
+      round: 1,
+      spokenThisRound: [],
+      events: [{ eventSeq: 1, eventType: 'user_input', actor: 'user', target: 'broadcast', mentions: ['yi'] }],
+    });
+    expect(named).toEqual({ agentId: 'yi', reason: 'mentioned', round: 1 });
+
+    const next = engine.selectNextSpeaker({ round: 1, spokenThisRound: ['yi'], lastSpeakerId: 'yi' });
+    expect(next).toMatchObject({ agentId: 'bing', reason: 'rotation' });
+
+    const wrap = engine.selectNextSpeaker({ round: 1, spokenThisRound: ['yi', 'bing'], lastSpeakerId: 'bing' });
+    expect(wrap).toMatchObject({ agentId: 'jia', reason: 'rotation' });
+
+    const temporaryNamed = engine.selectNextSpeaker({
+      round: 1,
+      spokenThisRound: [],
+      events: [{ eventSeq: 2, eventType: 'user_input', actor: 'user', target: 'broadcast', mentions: ['ding'] }],
+    });
+    expect(temporaryNamed.agentId).toBe('jia');
+  });
+
+  it('圆桌举手者可优先安排，但已发言的人不再重复', () => {
+    const engine = new TopologyEngine('roundtable');
+    engine.init([resident('jia'), resident('yi'), resident('bing')]);
+    const handRaise = [{ eventSeq: 1, eventType: 'notice' as const, actor: 'bing', target: 'host', handRaise: true }];
+
+    expect(engine.selectNextSpeaker({ round: 1, spokenThisRound: [], events: handRaise }))
+      .toMatchObject({ agentId: 'bing', reason: 'hand_raise' });
+    expect(engine.selectNextSpeaker({ round: 1, spokenThisRound: ['bing'], events: handRaise }))
+      .toMatchObject({ agentId: 'jia', reason: 'rotation' });
+  });
+
+  it('圆桌到达轮次上限时停下来等用户决定继续或结束', () => {
+    const engine = new TopologyEngine('roundtable');
+    const init = engine.init([resident('jia'), resident('yi')], { maxRounds: 2 });
+    expect(init.maxRounds).toBe(2);
+    expect(engine.selectNextSpeaker({ round: 3 })).toEqual({ agentId: null, reason: 'round_limit', round: 3 });
+    expect(engine.shouldTerminate({ round: 3 })).toBe(false);
+    expect(engine.shouldTerminate({ round: 3, userDecision: 'finish' })).toBe(true);
+    expect(engine.selectNextSpeaker({
+      round: 3,
+      userDecision: 'continue',
+      spokenThisRound: ['jia', 'yi'],
+      lastSpeakerId: 'yi',
+    }).agentId).toBe('jia');
+  });
+
+  it('圆桌每位成员收到同一份三栏快照和新增发言', () => {
+    const engine = new TopologyEngine('roundtable');
+    engine.init([resident('jia'), resident('yi')]);
+    const snapshot = { revision: 2, settled: ['采用方案甲'], disputes: ['接口边界'], stances: { jia: '支持', yi: '保留' } };
+    const facts = {
+      snapshot,
+      events: [
+        { eventSeq: 3, eventType: 'message' as const, actor: 'yi', target: 'broadcast', contentRef: 'session:yi:3' },
+        { eventSeq: 4, eventType: 'user_input' as const, actor: 'user', target: 'broadcast', contentRef: 'session:root:4' },
+      ],
+    };
+    const jia = engine.filterContext('jia', facts);
+    const yi = engine.filterContext('yi', facts);
+    expect(jia.messages).toHaveLength(2);
+    expect(yi.messages).toEqual(jia.messages);
+    expect(yi.snapshot).toEqual(snapshot);
+  });
+});
+
+describe('主管-专员策略', () => {
+  it('写同一路径的两项工作依次执行，只读任务可以并行', () => {
+    const engine = new TopologyEngine('supervisor');
+    engine.init([resident('sup', '主管'), resident('s1'), resident('s2'), resident('s3'), resident('s4')]);
+    const tasks = [
+      task('t1', { assigneeId: 's1', writeScope: ['src/a.ts'] }),
+      task('t2', { assigneeId: 's2', writeScope: ['src/a.ts'] }),
+      task('t3', { assigneeId: 's3', writeScope: [] }),
+      task('t4', { assigneeId: 's4', writeScope: [] }),
+    ];
+    expect(engine.selectRunnableTasks({ tasks })).toEqual(['t1', 't3', 't4']);
+
+    const afterFirst = [
+      task('t1', { assigneeId: 's1', writeScope: ['src/a.ts'], status: 'completed' }),
+      task('t2', { assigneeId: 's2', writeScope: ['src/a.ts'] }),
+      task('t3', { assigneeId: 's3', writeScope: [] }),
+      task('t4', { assigneeId: 's4', writeScope: [] }),
+    ];
+    expect(engine.selectRunnableTasks({ tasks: afterFirst })).toEqual(['t2', 't3', 't4']);
+  });
+
+  it('等待节点审批的常驻执行者暂停接新任务，另一条可运行分支仍能做', () => {
+    const engine = new TopologyEngine('supervisor');
+    engine.init([resident('sup', '主管'), resident('s1'), resident('s2')]);
+    const tasks = [task('t1', { assigneeId: 's1' }), task('t2', { assigneeId: 's2' })];
+    const approvals: TopologyApproval[] = [
+      { approvalId: 'a1', gateType: 'node_exit', subjectId: 's1', status: 'pending' },
+    ];
+
+    expect(engine.selectRunnableTasks({ tasks, approvals })).toEqual(['t2']);
+    expect(engine.selectNextSpeaker({ tasks, approvals })).toMatchObject({ agentId: 's2', reason: 'task', taskId: 't2' });
+    const approved: TopologyApproval[] = [{ ...approvals[0]!, status: 'approved' }];
+    expect(engine.selectRunnableTasks({ tasks, approvals: approved })).toEqual(['t1', 't2']);
+  });
+
+  it('主管只安排依赖已完成且未被审批阻塞的任务', () => {
+    const engine = new TopologyEngine('supervisor');
+    engine.init([resident('sup', '主管'), resident('s1')]);
+    const tasks = [
+      task('done', { assigneeId: 's1', status: 'completed' }),
+      task('child', { assigneeId: 's1', dependsOn: ['done'] }),
+      task('waiting', { assigneeId: 's1', dependsOn: ['child'] }),
+      task('blocked', { assigneeId: 's1', blockedByApprovalIds: ['a9'] }),
+    ];
+    expect(engine.selectRunnableTasks({ tasks })).toEqual(['child']);
+  });
+
+  it('主管全部任务完成才结束，失败任务仍留给后续处置', () => {
+    const engine = new TopologyEngine('supervisor');
+    engine.init([resident('sup', '主管')]);
+    expect(engine.shouldTerminate({ tasks: [task('done', { status: 'completed' }), task('skip', { status: 'skipped' })] }))
+      .toBe(true);
+    expect(engine.shouldTerminate({ tasks: [task('done', { status: 'completed' }), task('bad', { status: 'failed' })] }))
+      .toBe(false);
+  });
+
+  it('主管-专员上下文按成员隔离，只含本任务、上游产物和自己的汇报', () => {
+    const engine = new TopologyEngine('supervisor');
+    engine.init([resident('sup', '主管'), resident('s1'), resident('s2')]);
+    const tasks = [
+      task('upstream', { assigneeId: 's0', status: 'completed', artifactRef: '.multiagent/artifacts/r1/upstream/out.md' }),
+      task('work', { assigneeId: 's1', dependsOn: ['upstream'] }),
+      task('other', { assigneeId: 's2' }),
+    ];
+    const reports: TopologyReport[] = [
+      { reportId: 'r1', fromAgentId: 's1', toAgentId: 'sup', taskId: 'work', summary: '进展正常' },
+      { reportId: 'r2', fromAgentId: 's2', toAgentId: 'sup', taskId: 'other', summary: '另一条分支' },
+    ];
+    const facts = { tasks, reports };
+
+    const s1Plan = engine.filterContext('s1', facts);
+    expect(s1Plan.task?.subjectId).toBe('work');
+    expect(s1Plan.artifacts).toEqual([{ path: '.multiagent/artifacts/r1/upstream/out.md', role: 'upstream' }]);
+    expect(s1Plan.reports).toEqual([]);
+    expect(JSON.stringify(s1Plan)).not.toContain('other');
+
+    const supPlan = engine.filterContext('sup', facts);
+    expect(supPlan.task).toBeUndefined();
+    expect(supPlan.reports?.map(report => report.reportId)).toEqual(['r1', 'r2']);
+  });
+});
+
+describe('顺序流水线策略', () => {
+  it('流水线沿 A→B→C 交接，B 只拿 A 的清单和文件引用及自己的目标', () => {
+    const engine = new TopologyEngine('pipeline');
+    const definition = pipeline(['A', 'B', 'C']);
+    const init = engine.init([resident('agent-a'), resident('agent-b'), resident('agent-c')], { pipeline: definition });
+    expect(init.order).toEqual(['A', 'B', 'C']);
+
+    const steps: TopologyStep[] = [
+      {
+        stepRunId: 'step-a',
+        nodeId: 'A',
+        status: 'completed',
+        attempt: 1,
+        outputRef: '.multiagent/artifacts/run-1/step-a/manifest.json',
+        outputFiles: [{ path: 'src/a.ts', role: 'code' }],
+      },
+      { stepRunId: 'step-b', nodeId: 'B', status: 'assigned', attempt: 1 },
+    ];
+    expect(engine.selectNextSpeaker({ steps })).toMatchObject({ agentId: 'agent-b', reason: 'task', stepRunId: 'step-b' });
+
+    const planB = engine.filterContext('agent-b', { steps, currentStepId: 'step-b' });
+    expect(planB.task?.objective).toBe('完成 B');
+    expect(planB.manifest).toBe('.multiagent/artifacts/run-1/step-a/manifest.json');
+    expect(planB.artifacts).toEqual([{ path: 'src/a.ts', role: 'code' }]);
+    expect(JSON.stringify(planB)).not.toContain('完成 C');
+
+    const planC = engine.filterContext('agent-c', { steps, currentStepId: 'step-b' });
+    expect(planC.task).toBeUndefined();
+    expect(planC.artifacts).toEqual([]);
+  });
+
+  it('流水线只在上一工序完成后推进，终点完成后结束', () => {
+    const engine = new TopologyEngine('pipeline');
+    const definition = pipeline(['A', 'B', 'C']);
+    engine.init([resident('agent-a'), resident('agent-b'), resident('agent-c')], { pipeline: definition });
+
+    const afterA: TopologyStep[] = [
+      { stepRunId: 'step-a', nodeId: 'A', status: 'completed', attempt: 1, outputRef: 'manifest-a.json' },
+    ];
+    expect(engine.selectNextSpeaker({ steps: afterA }).agentId).toBe('agent-b');
+
+    const afterB: TopologyStep[] = [
+      ...afterA,
+      { stepRunId: 'step-b', nodeId: 'B', status: 'completed', attempt: 1, outputRef: 'manifest-b.json' },
+    ];
+    expect(engine.selectNextSpeaker({ steps: afterB }).agentId).toBe('agent-c');
+
+    const afterC: TopologyStep[] = [
+      ...afterB,
+      { stepRunId: 'step-c', nodeId: 'C', status: 'completed', attempt: 1, outputRef: 'manifest-c.json' },
+    ];
+    expect(engine.selectNextSpeaker({ steps: afterC })).toEqual({ agentId: null, reason: 'finished' });
+    expect(engine.shouldTerminate({ steps: afterC })).toBe(true);
+    expect(engine.onMessage({
+      messageId: 'm1', kind: 'node_result', from: 'agent-b', stepRunId: 'step-b', nodeId: 'B', status: 'completed',
+    })).toMatchObject({ next: 'dispatch', nextSubjectId: 'C' });
+  });
+
+  it('流水线拒绝分叉、汇合和非法返工回边', () => {
+    const fork: TopologyPipeline = {
+      ...pipeline(['A', 'B', 'C']),
+      edges: [{ from: 'A', to: 'B' }, { from: 'A', to: 'C' }],
+    };
+    expect(() => validatePipeline(fork)).toThrow(TopologyError);
+
+    const merge: TopologyPipeline = {
+      ...pipeline(['A', 'B', 'C']),
+      edges: [{ from: 'A', to: 'C' }, { from: 'B', to: 'C' }],
+    };
+    expect(() => validatePipeline(merge)).toThrow(TopologyError);
+
+    const forwardRework = pipeline(['A', 'B', 'C'], { B: 'C' });
+    expect(() => validatePipeline(forwardRework)).toThrow(TopologyError);
+    const unknownRework = pipeline(['A', 'B', 'C'], { C: 'X' });
+    expect(() => validatePipeline(unknownRework)).toThrow(TopologyError);
+
+    const legalRework = pipeline(['A', 'B', 'C'], { C: 'A' });
+    expect(validatePipeline(legalRework)).toEqual(['A', 'B', 'C']);
+    expect(() => new TopologyEngine('pipeline').init([resident('agent-a')], { pipeline: fork })).toThrow(TopologyError);
+  });
+});
+
+describe('调度入口与跨模式约束', () => {
+  it('三种模式的上下文只按调用成员生成，辩论仅保留只读配置无法启动', () => {
+    const roundtable = new TopologyEngine('roundtable');
+    roundtable.init([resident('jia'), resident('yi')]);
+    const shared = { events: [{ eventSeq: 1, eventType: 'message' as const, actor: 'jia', target: 'broadcast', contentRef: 'session:1' }] };
+    const jiaPlan = roundtable.filterContext('jia', shared);
+    const yiPlan = roundtable.filterContext('yi', shared);
+    expect(jiaPlan.messages).toEqual(yiPlan.messages);
+
+    const supervisor = new TopologyEngine('supervisor');
+    supervisor.init([resident('sup', '主管'), resident('s1'), resident('s2')]);
+    const supervisorTasks = [task('t1', { assigneeId: 's1' }), task('t2', { assigneeId: 's2' })];
+    expect(supervisor.filterContext('s1', { tasks: supervisorTasks }).task?.subjectId).toBe('t1');
+    expect(supervisor.filterContext('s2', { tasks: supervisorTasks }).task?.subjectId).toBe('t2');
+
+    const pipelineEngine = new TopologyEngine('pipeline');
+    pipelineEngine.init([resident('agent-b'), resident('agent-c')], { pipeline: pipeline(['A', 'B', 'C']) });
+    const stepB: TopologyStep[] = [{ stepRunId: 'step-b', nodeId: 'B', status: 'running', attempt: 1 }];
+    expect(pipelineEngine.filterContext('agent-b', { steps: stepB, currentStepId: 'step-b' }).task?.subjectId).toBe('step-b');
+    expect(pipelineEngine.filterContext('agent-c', { steps: stepB, currentStepId: 'step-b' }).task).toBeUndefined();
+
+    expect(() => new TopologyEngine('debate')).toThrowError(TopologyError);
+    try {
+      new TopologyEngine('debate');
+    } catch (error) {
+      expect((error as TopologyError).code).toBe('topology/debate-read-only');
+    }
+  });
+
+  it('三种策略都能汇总完成与失败结果、产物引用', () => {
+    for (const mode of ['roundtable', 'supervisor', 'pipeline'] as const) {
+      const engine = new TopologyEngine(mode);
+      engine.init([]);
+      const summary = engine.onFinish([
+        { subjectId: 'one', status: 'completed', outputRef: 'manifest-one.json', artifacts: [{ path: 'one.ts' }] },
+        { subjectId: 'two', status: 'failed' },
+      ]);
+      expect(summary.completed).toBe(1);
+      expect(summary.failed).toBe(1);
+      expect(summary.artifacts).toEqual([{ path: 'one.ts' }]);
+      expect(summary.outputRefs).toEqual(['manifest-one.json']);
+      expect(summary.summary).toContain('共 2 项结果');
+    }
+  });
+});

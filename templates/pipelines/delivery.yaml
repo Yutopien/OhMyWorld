@@ -1,0 +1,38 @@
+kind: pipeline
+templateId: delivery
+name: 设计、实现与验证
+version: 1
+definition:
+  nodes:
+    - nodeId: design
+      role: architect
+      inputContract:
+        source: parameters
+        required: [objective]
+      outputContract:
+        objective: 明确设计方案、验收条件及已知风险。
+      completionCriteria: 方案与验收条件已记录并随 manifest 提交。
+      outputSchema:
+        type: object
+        properties:
+          summary: {type: string, minLength: 1}
+        required: [summary]
+    - nodeId: implementation
+      role: developer
+      inputContract:
+        source: previousManifest
+      outputContract:
+        objective: 按设计交付实现和本地验证结果。
+      completionCriteria: 实现与验证结果已提交，manifest 列出交付文件。
+      reworkTo: design
+    - nodeId: verification
+      role: tester
+      inputContract:
+        source: previousManifest
+      outputContract:
+        objective: 对照验收条件验证交付物并记录结果。
+      completionCriteria: 验收结论与证据已提交，失败项有可复现的步骤。
+      reworkTo: implementation
+  edges:
+    - {from: design, to: implementation}
+    - {from: implementation, to: verification}
