@@ -1,7 +1,10 @@
 import { fileURLToPath } from 'node:url';
 import { build } from 'rolldown';
 
+import { readFile } from 'node:fs/promises';
+
 const cwd = fileURLToPath(new URL('.', import.meta.url));
+const { name } = JSON.parse(await readFile(new URL('./package.json', import.meta.url), 'utf8'));
 
 await build({
   cwd,
@@ -15,5 +18,11 @@ await build({
   cwd,
   input: 'ui/index.ts',
   platform: 'browser',
-  output: { file: 'dist/client.js', format: 'iife', exports: 'none' },
+  external: ['react', 'react/jsx-runtime'],
+  transform: { jsx: 'react-jsx' },
+  output: {
+    file: 'dist/client.js', format: 'cjs',
+    banner: `window.__ModuleLoader__.load({ id: ${JSON.stringify(name)}, factory(require) {\nconst module = { exports: {} };\nconst exports = module.exports;`,
+    footer: 'return module.exports;\n} });',
+  },
 });

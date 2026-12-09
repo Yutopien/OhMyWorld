@@ -33,6 +33,8 @@ export interface AgentRuntimeContext<A extends NativeAgent, Scope> {
 /** 运行时从上层读取已保存的房间环境及成员档案，并报告延迟重建失败。 */
 export interface AgentRuntimeAdapters<A extends NativeAgent, Scope> extends AgentSetupAdapters<A, Scope> {
   environment(roomId: string): RuntimeRoomEnvironment | Promise<RuntimeRoomEnvironment>;
+  /** 在安装版 DSH 中显式注入成员作用域的配置服务。 */
+  runSetup?(context: NativeAgentContext<A, Scope>, configure: (scoped: NativeAgentContext<A, Scope>) => Promise<LiveConfiguration>): Promise<LiveConfiguration>;
   readMember(agentId: string): AgentRecord | undefined | Promise<AgentRecord | undefined>;
   onConfigurationError(member: AgentRecord, error: unknown): void;
 }
@@ -237,9 +239,10 @@ export class AgentRuntime<A extends NativeAgent, Scope> {
   ): Promise<A> {
     let configuration: LiveConfiguration | undefined;
     const handle = await open(async (context, agent) => {
-      configuration = await setupAgent(context, agent, structuredClone(member), room, this.adapters, () => {
+      const configure = (scoped: NativeAgentContext<A, Scope>) => setupAgent(scoped, agent, structuredClone(member), room, this.adapters, () => {
         if (this.rebuildRequests.has(agent.id)) this.rebuildWhenIdle(agent);
       });
+      configuration = this.adapters.runSetup ? await this.adapters.runSetup(context, configure) : await configure(context);
     });
     if (configuration === undefined) {
       await handle.dispose();

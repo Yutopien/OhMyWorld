@@ -163,13 +163,16 @@ export class RoomEndpoints {
       const request = parsed.data as RoomHostRequest;
       const room = this.options.ledger.get('rooms', request.roomId);
       const creating = request.operation === 'action' && request.action.type === 'create';
+      const opening = !room && (request.operation === 'changes' || (request.operation === 'query' && request.query.type === 'room'));
       const preview = !room && request.operation === 'query' && ['templates', 'models'].includes(request.query.type);
-      if (!room && !creating && !preview) forbidden();
-      const access = creating || preview ? 'create' : request.operation === 'action' ? 'write' : 'read';
+      if (!room && !creating && !preview && !opening) forbidden();
+      const access = creating || preview || opening ? 'create' : request.operation === 'action' ? 'write' : 'read';
       const session = await this.options.resolveSession(user, request.roomId, access);
       if (session?.sessionId !== request.roomId || (room?.configSnapshot.workingDirectory !== undefined &&
           session.workspace !== room.configSnapshot.workingDirectory)) forbidden();
-      const value = await this.execute(user, session, this.options.ledger.get('rooms', request.roomId), request);
+      const committed = this.options.ledger.get('rooms', request.roomId);
+      if (opening && !committed) fail('room/setup-required', '当前会话尚未配置房间');
+      const value = await this.execute(user, session, committed, request);
       return { ok: true, value: value ?? null };
     } catch (error) {
       if (error instanceof Error && 'code' in error && typeof error.code === 'string' && /^[a-z][a-z0-9_/-]*$/.test(error.code)) {

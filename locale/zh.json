@@ -2,5 +2,25 @@
   "meta": {
     "title": "多智能体房间",
     "description": "在 DSH 中建立多智能体房间：由主控统筹，常驻成员在共享工作区里按圆桌、主管-专员或顺序流水线协作，任务、审批与产物写入独立运行账本，重启后可从已保存的进度继续。"
+  },
+  "room": {
+    "多智能体房间": "多智能体房间",
+    "pending": "待处理",
+    "assigned": "已指派",
+    "running": "运行中",
+    "waiting_approval": "等待审批",
+    "awaiting_reply": "等待回复",
+    "blocked": "已阻塞",
+    "needs_review": "待核验",
+    "completed": "已完成",
+    "failed": "失败",
+    "cancelled": "已取消",
+    "archived": "已归档",
+    "invalidated": "已失效",
+    "ready": "就绪",
+    "skipped": "已跳过",
+    "approved": "已批准",
+    "rejected": "已驳回",
+    "superseded": "已替换"
   }
 }

@@ -1,0 +1,130 @@
+import { useEffect, useRef, useState } from 'react';
+import type { MemberConfigSettings, RoomAction, RoomMemberView, RoomReadView, RoomTrajectoryRef } from '../../src/contracts';
+import type { AgentRecord } from '../../src/types';
+import { roomErrorText, useRoomText } from '../room-client';
+import type { RoomClient } from '../room-client';
+import { memberStatusLabel } from '../room-drawer/MembersTab';
+import { NodeExitGate } from '../room-drawer/NodeGraphTab';
+import { AgentTrajectory } from './AgentTrajectory';
+import { ModelSettings } from './ModelSettings';
+import { PromptEditor } from './PromptEditor';
+import type { PromptLayer } from './PromptEditor';
+import { ToolSettings } from './ToolSettings';
+
+interface MemberSettings extends Pick<AgentRecord, 'provider' | 'model' | 'reasoningEffort' | 'maxTokens' | 'tools' | 'skills' | 'promptProfile' | 'budget'> {
+  prompt: PromptLayer[];
+}
+
+interface AgentDetailDrawerProps {
+  room: RoomReadView;
+  agentId: string;
+  client: RoomClient;
+  readOnly: boolean;
+  onClose: () => void;
+  openTrajectory: (trajectory: RoomTrajectoryRef) => void;
+}
+
+export function AgentDetailDrawer({ room, agentId, client, readOnly, onClose, openTrajectory }: AgentDetailDrawerProps) {
+  const t = useRoomText();
+  const node = room.nodes.find(item => item.agentId === agentId);
+  const member = room.members.find(item => item.agentId === agentId) ?? node;
+  return <aside className="rm-agent-detail" aria-label={t('成员详情')}>
+    <header className="rm-header">
+      <h2>{member?.name ?? t('成员详情')}</h2>
+      <button type="button" onClick={onClose}>{t('关闭成员详情')}</button>
+    </header>
+    {member ? <AgentDetail key={`${room.roomId}/${agentId}`} room={room} client={client}
+      member={member} gate={node ?? { agentId, exitGate: member.exitGate, canSetExitGate: false }}
+      readOnly={readOnly || room.status === 'archived' || room.mode === 'debate' || member.status !== 'active' || !member.inRoster}
+      openTrajectory={openTrajectory} /> : <p>{t('成员不可用')}</p>}
+  </aside>;
+}
+
+interface AgentDetailProps extends Pick<AgentDetailDrawerProps, 'room' | 'client' | 'readOnly' | 'openTrajectory'> {
+  member: RoomMemberView;
+  gate: Pick<RoomReadView['nodes'][number], 'agentId' | 'exitGate' | 'canSetExitGate'>;
+}
+
+function AgentDetail({ room, member, gate, client, readOnly, openTrajectory }: AgentDetailProps) {
+  const t = useRoomText();
+  const { agentId } = member;
+  const [settings, setSettings] = useState<MemberSettings>();
+  const [settingsError, setSettingsError] = useState('');
+  const [error, setError] = useState('');
+  const [pending, setPending] = useState(false);
+  const busy = useRef(false);
+  const [refresh, setRefresh] = useState(0);
+  const [text, setText] = useState('');
+  const nativeRoot = (room.rootAgentId ?? room.roomId) === agentId;
+  const used = member.tokenUsage && Object.values(member.tokenUsage).reduce((total, tokens) => total + tokens, 0);
+
+  useEffect(() => {
+    let active = true;
+    void client.query({ type: 'memberSettings', agentId }).then(value => {
+      if (!active) return;
+      if (!value || typeof value !== 'object' || Array.isArray(value) || !Array.isArray(value.prompt)) {
+        throw new Error(t('成员设置暂不可用'));
+      }
+      setSettings(value as unknown as MemberSettings);
+      setSettingsError('');
+    }).catch((reason: unknown) => {
+      if (active) setSettingsError(roomErrorText(reason));
+    });
+    return () => { active = false; };
+  }, [client, agentId, refresh, room.lastEventSeq, member.status, t]);
+
+  async function apply(action: RoomAction): Promise<boolean> {
+    if (readOnly || busy.current) return false;
+    busy.current = true;
+    setPending(true);
+    setError('');
+    try {
+      await client.action(action);
+      setRefresh(version => version + 1);
+      return true;
+    } catch (reason) {
+      setError(roomErrorText(reason));
+      return false;
+    } finally {
+      busy.current = false;
+      setPending(false);
+    }
+  }
+
+  function save(input: MemberConfigSettings): Promise<boolean> {
+    return apply({ type: 'configureMember', agentId, input });
+  }
+
+  async function send(type: 'chat' | 'steer') {
+    if (text.trim() && await apply({ type, agentId, text })) setText('');
+  }
+
+  const task = room.runs.flatMap(run => [...run.tasks, ...(run.pipelineSteps ?? [])])
+    .find(item => ('taskId' in item ? item.taskId : item.stepRunId) === member.currentTaskId);
+  return <>
+    <p>{member.role} · {t(memberStatusLabel(member))} · {member.provider} / {member.model}</p>
+    {member.currentTaskId && <p>{t('当前任务')} {task ? ('title' in task ? task.title : task.nodeId) : member.currentTaskId}</p>}
+    {used !== undefined && <p>{t('累计 token')} {used.toLocaleString()}</p>}
+    {member.lastActivityAt !== undefined && <p>{t('最后活动')} {new Date(member.lastActivityAt).toLocaleString()}</p>}
+    <AgentTrajectory trajectory={member.trajectory} openTrajectory={openTrajectory} />
+    <NodeExitGate node={gate} client={client} readOnly={readOnly || pending} />
+    {error && <p role="alert">{error}</p>}
+    {!readOnly && <form onSubmit={event => { event.preventDefault(); void send('chat'); }}>
+      <label>{t('发消息给成员')}
+        <textarea rows={2} value={text} required maxLength={65536} disabled={pending} onChange={event => setText(event.target.value)} />
+      </label>
+      <button type="submit" disabled={!text.trim() || pending}>{t('发送到下一轮')}</button>
+      {member.activity === 'running' && <button type="button" disabled={!text.trim() || pending} onClick={() => void send('steer')}>
+        {t('引导当前回合')}
+      </button>}
+    </form>}
+    {settingsError && <p role="alert">{settingsError} <button type="button" onClick={() => setRefresh(version => version + 1)}>{t('重试')}</button></p>}
+    {!settings && !settingsError && <p role="status">{t('正在读取成员设置')}</p>}
+    {settings && <>
+      <PromptEditor prompt={settings.prompt} rolePrompt={settings.promptProfile.rolePrompt} readOnly={readOnly} disabled={pending} save={save} />
+      <ModelSettings current={settings} client={client} nativeRoot={nativeRoot} readOnly={readOnly} disabled={pending} save={save} />
+      <ToolSettings tools={settings.tools} skills={settings.skills} budget={settings.budget} budgetLimit={room.budget.limit}
+        isRoot={nativeRoot} idle={member.activity === 'idle'} readOnly={readOnly} disabled={pending} save={save} />
+    </>}
+  </>;
+}

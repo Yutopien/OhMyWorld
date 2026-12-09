@@ -7,13 +7,13 @@
         storageDomain: true
         storage.backend.json: true
       config:
-        - id: storage
+        - id: multiagent-room-storage-service
           name: '@deepseek-ai/dsh-storage'
-        - id: storage-json
+        - id: multiagent-room-storage-json
           name: '@deepseek-ai/dsh-storage-json'
           config:
             root: !!js dshHomePath('plugin-data', 'multiagent-room')
-        - id: storage-domain
+        - id: multiagent-room-storage-domain
           name: '@deepseek-ai/dsh-storage-domain'
           config:
             backend: json

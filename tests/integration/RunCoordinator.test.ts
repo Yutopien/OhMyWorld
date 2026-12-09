@@ -292,28 +292,49 @@ describe('Task 6.2 运行协调与任务推进', () => {
       ],
       edges: [{ from: 'A', to: 'B' }], agentBindings: { A: 'worker', B: 'reviewer' },
     });
-    await f.coordinator.startPipeline({ roomId, runId, pipelineId: 'pipeline' });
-    const assignment = f.ledger.list('mailbox').find(message => message.kind === 'task_assign' && message.taskId === `${runId}:A`);
+    const { firstStepId, stepRunIds } = await f.coordinator.startPipeline({ roomId, runId, pipelineId: 'pipeline' });
+    const [stepA, stepB] = stepRunIds;
+    if (!stepA || !stepB) throw new Error('顺序流水线未写入两道工序');
+    expect(firstStepId).toBe(stepA);
+    expect(stepRunIds).toEqual([expect.stringMatching(/^[a-f0-9]{32}$/), expect.stringMatching(/^[a-f0-9]{32}$/)]);
+    expect(new Set(stepRunIds).size).toBe(2);
+    const assignment = f.ledger.list('mailbox').find(message => message.kind === 'task_assign' && message.taskId === stepA);
     expect(assignment).toBeDefined();
     const evidence = { kind: 'multiagent-room', messageId: assignment!.messageId, runId: assignment!.runId, from: assignment!.from };
     await f.bus.onInboxReceipt({ kind: 'inserted', sessionId: f.worker.sessionId, evidence });
     await f.bus.onInboxReceipt({ kind: 'claimed', sessionId: f.worker.sessionId, turn: 'turn-a', evidence });
     await f.coordinator.onInboxClaimed({ roomId, runId, sessionId: f.worker.sessionId, turn: 'turn-a' });
-    expect(f.ledger.get('pipeline_steps', `${runId}:A`)?.status).toBe('running');
+    expect(f.ledger.get('pipeline_steps', stepA)?.status).toBe('running');
 
     const completed: Parameters<typeof f.ledger.put<'pipeline_steps'>>[1] = {
-      ...f.ledger.get('pipeline_steps', `${runId}:A`)!, status: 'completed', completionSource: 'node_result',
+      ...f.ledger.get('pipeline_steps', stepA)!, status: 'completed', completionSource: 'node_result',
       outputRef: 'manifest.json', outputDigest: 'digest-a', claimedTurn: 'turn-a',
     };
     await f.ledger.put('pipeline_steps', completed);
     await f.ledger.put('mailbox', {
       messageId: 'result-a', roomId, runId, from: 'worker', to: 'orchestrator', kind: 'node_result', content: 'A 完成',
       status: 'completed', idempotencyKey: 'result-a', attempt: 1, createdAt: now, senderSessionId: f.worker.sessionId,
-      senderTurn: 'turn-a', taskId: `${runId}:A`, taskVersion: 1, payload: { status: 'completed', outputDigest: 'digest-a' },
+      senderTurn: 'turn-a', taskId: stepA, taskVersion: 1, payload: { status: 'completed', outputDigest: 'digest-a' },
     });
     await f.coordinator.onTurnEnd({ roomId, runId, sessionId: f.worker.sessionId, turn: 'turn-a', outcome: 'completed' });
-    const next = f.ledger.list('mailbox').find(message => message.kind === 'task_assign' && message.taskId === `${runId}:B`);
+    const next = f.ledger.list('mailbox').find(message => message.kind === 'task_assign' && message.taskId === stepB);
     expect(next).toMatchObject({ targetId: 'reviewer' });
+    expect(next?.content).toContain('"upstreamManifest":"manifest.json"');
+    expect(next?.content).toContain(`.multiagent/artifacts/${runId}/${stepB}/manifest.json`);
+    const second = f.ledger.get('pipeline_steps', stepB)!;
+    await f.ledger.put('pipeline_steps', { ...second, status: 'completed', completionSource: 'node_result',
+      outputRef: 'manifest-b.json', outputDigest: 'digest-b', claimedTurn: 'turn-b' });
+    await f.ledger.put('mailbox', {
+      messageId: 'result-b', roomId, runId, from: 'reviewer', to: 'orchestrator', kind: 'node_result', content: 'B 完成',
+      status: 'completed', idempotencyKey: 'result-b', attempt: 1, createdAt: now, senderSessionId: f.reviewer.sessionId,
+      senderTurn: 'turn-b', taskId: stepB, taskVersion: 1, payload: { status: 'completed', outputDigest: 'digest-b' },
+    });
+    await f.coordinator.onNodeResultCommitted(scope);
+    expect(f.ledger.get('runs', runId)?.status).toBe('running');
+    await f.coordinator.onTurnEnd({ ...scope, sessionId: f.reviewer.sessionId, turn: 'turn-b', outcome: 'completed' });
+    expect(f.ledger.get('runs', runId)?.status).toBe('completed');
+    expect(f.ledger.get('pipeline_runs', runId)).toMatchObject({ status: 'completed' });
+    expect(f.ledger.get('pipeline_runs', runId)?.currentStepId).toBeUndefined();
   });
 
   it('用户直聊只向主控通知事实，不携带用户正文', async () => {

@@ -1,9 +1,10 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { RoomDeliverySignal, RoomPublishReceipt, RoomPublishRequest } from '../bus';
+import { artifactDirectory, ExecutionGraph } from '../domain';
 import type { TaskManager, TaskScope } from '../domain';
 import { transitionApproval, transitionCheckpoint, transitionRun, transitionTask } from '../state-machines';
 import type { TaskState, TaskStatus } from '../state-machines';
-import type { RunLedger } from '../storage';
+import type { LedgerReader, RunLedger } from '../storage';
 import { TopologyEngine, validatePipeline } from '../topology';
 import type {
   TopologyAgent, TopologyApproval, TopologyContext, TopologyPipeline, TopologyReport, TopologyStep, TopologyTask,
@@ -194,7 +195,9 @@ export class RunCoordinator {
     const pipeline = this.options.ledger.get('pipelines', input.pipelineId);
     if (pipeline?.roomId !== room.roomId) throw new Error('流水线定义不属于当前房间');
     const order = validatePipeline(toTopologyPipeline(pipeline));
-    const stepIds = new Map(order.map(nodeId => [nodeId, `${input.runId}:${nodeId}`]));
+    // 工序 ID 也用于跨平台产物目录。只编码新运行，历史运行继续读取账本原 ID。
+    const stepIds = new Map(order.map(nodeId => [nodeId, createHash('sha256')
+      .update(JSON.stringify([input.runId, nodeId])).digest('hex').slice(0, 32)]));
     const at = this.now();
     await this.options.ledger.transaction(tx => {
       if (!tx.get('runs', input.runId)) {
@@ -209,9 +212,9 @@ export class RunCoordinator {
         runId: input.runId, roomId: room.roomId, pipelineId: pipeline.pipelineId, status: 'running',
         params: input.params ?? {}, ...(first === undefined ? {} : { currentStepId: first }), startedAt: at, updatedAt: at,
       });
-      for (const node of pipeline.nodes) {
+      for (const [nodeId, stepRunId] of stepIds) {
         tx.put('pipeline_steps', {
-          stepRunId: stepIds.get(node.nodeId) ?? `${input.runId}:${node.nodeId}`, runId: input.runId, nodeId: node.nodeId,
+          stepRunId, runId: input.runId, nodeId,
           status: 'pending', attempt: 1, retryCount: 0, reworkCount: 0, lastEventSeq: room.lastEventSeq,
         }, 'missing');
       }
@@ -230,6 +233,7 @@ export class RunCoordinator {
         return { dispatched: [], reviewed: [] };
       }
       await this.ensureTurnOutcomes(snapshot);
+      if (this.pipelineTurnEvidence(snapshot) && await this.finishPipeline(scope)) return { dispatched: [], reviewed: [] };
       await this.releaseFinishedTemporaryAgents(snapshot);
       const dispatched: DispatchReceipt[] = [];
       const reviewed: string[] = [];
@@ -521,11 +525,16 @@ export class RunCoordinator {
       };
     }
     const stepId = subject.row.stepRunId;
+    const objective = typeof subject.node.outputContract.objective === 'string'
+      ? subject.node.outputContract.objective : `执行工序 ${subject.node.nodeId}`;
+    const dependencies = dependencyIds(subject, snapshot);
+    const upstreamManifest = snapshot.steps.find(step => dependencies.includes(step.stepRunId))?.outputRef;
+    const manifest = `${artifactDirectory(scope.runId, stepId, subject.node.nodeId)}/manifest.json`;
     return {
       roomId: scope.roomId, runId: scope.runId, actor: { source: 'system', actorId: 'orchestrator' },
       senderSessionId: root?.sessionId ?? snapshot.room.roomId, to: agentId, kind: 'task_assign',
-      content: typeof subject.node.outputContract.objective === 'string'
-        ? subject.node.outputContract.objective : `执行工序 ${subject.node.nodeId}`,
+      content: `${objective}\n${JSON.stringify({ taskId: stepId, attempt: subject.row.attempt, nodeId: subject.node.nodeId,
+        runId: scope.runId, params: snapshot.pipelineRun?.params ?? {}, manifest, upstreamManifest })}`,
       payload: {
         title: subject.node.nodeId, acceptance: [subject.node.completionCriteria], writeScope: [],
         executionAttempt: subject.row.attempt, stepRunId: stepId,
@@ -999,22 +1008,50 @@ export class RunCoordinator {
     return plan?.runId === snapshot.run.runId && plan.status === 'approved' && plan.materializeStatus === 'completed';
   }
 
-  private snapshot(scope: TaskScope): RunSnapshot | undefined {
-    const room = this.options.ledger.get('rooms', scope.roomId);
-    const run = this.options.ledger.get('runs', scope.runId);
+  private pipelineTurnEvidence(snapshot: RunSnapshot): boolean {
+    const { pipeline, pipelineRun, steps, agents, mailbox, approvals } = snapshot;
+    return pipeline !== undefined && pipelineRun !== undefined && snapshot.room.status === 'active' &&
+      steps.length === pipeline.nodes.length && !approvals.some(approval => approval.status === 'pending') && steps.every(step => {
+        if (step.status === 'skipped') return true;
+        if (step.status !== 'completed') return false;
+        if (step.completionSource === 'manual') return true;
+        const agent = agents.find(item => item.agentId === pipeline.agentBindings[step.nodeId]);
+        return agent !== undefined && this.isTurnEnded(agent.sessionId, step.claimedTurn) &&
+          mailbox.some(row => row.kind === 'node_result' && row.taskId === step.stepRunId && row.attempt === step.attempt &&
+            row.senderSessionId === agent.sessionId && row.senderTurn === step.claimedTurn && row.status === 'completed' &&
+            row.payload?.outputDigest === step.outputDigest);
+      });
+  }
+
+  private finishPipeline(scope: TaskScope): Promise<boolean> {
+    return this.options.ledger.transaction(tx => {
+      const snapshot = this.snapshot(scope, tx);
+      if (!snapshot || !this.pipelineTurnEvidence(snapshot)) return false;
+      const status = transitionRun(snapshot.run.status, { type: 'finish', result: 'completed' });
+      if (!status) return false;
+      const graph = new ExecutionGraph(tx, scope);
+      if (!graph.isSettled()) return false;
+      graph.recordProgress(tx, status, this.now(), undefined, true);
+      return true;
+    });
+  }
+
+  private snapshot(scope: TaskScope, reader: LedgerReader = this.options.ledger): RunSnapshot | undefined {
+    const room = reader.get('rooms', scope.roomId);
+    const run = reader.get('runs', scope.runId);
     if (!room || run?.roomId !== room.roomId) return undefined;
-    const pipelineRun = run.mode === 'pipeline' ? this.options.ledger.get('pipeline_runs', run.runId) : undefined;
-    const pipeline = pipelineRun === undefined ? undefined : this.options.ledger.get('pipelines', pipelineRun.pipelineId);
+    const pipelineRun = run.mode === 'pipeline' ? reader.get('pipeline_runs', run.runId) : undefined;
+    const pipeline = pipelineRun === undefined ? undefined : reader.get('pipelines', pipelineRun.pipelineId);
     return {
       room, run,
-      agents: this.options.ledger.list('agents').filter(agent => agent.roomId === room.roomId),
-      tasks: this.options.ledger.list('tasks').filter(task => task.roomId === room.roomId && task.runId === run.runId),
-      steps: this.options.ledger.list('pipeline_steps').filter(step => step.runId === run.runId),
+      agents: reader.list('agents').filter(agent => agent.roomId === room.roomId),
+      tasks: reader.list('tasks').filter(task => task.roomId === room.roomId && task.runId === run.runId),
+      steps: reader.list('pipeline_steps').filter(step => step.runId === run.runId),
       ...(pipelineRun === undefined ? {} : { pipelineRun }),
       ...(pipeline === undefined ? {} : { pipeline }),
-      approvals: this.options.ledger.list('approvals').filter(card => card.roomId === room.roomId && card.runId === run.runId),
-      mailbox: this.options.ledger.list('mailbox').filter(row => row.roomId === room.roomId && row.runId === run.runId),
-      reports: this.options.ledger.list('reports').filter(row => row.roomId === room.roomId && row.runId === run.runId),
+      approvals: reader.list('approvals').filter(card => card.roomId === room.roomId && card.runId === run.runId),
+      mailbox: reader.list('mailbox').filter(row => row.roomId === room.roomId && row.runId === run.runId),
+      reports: reader.list('reports').filter(row => row.roomId === room.roomId && row.runId === run.runId),
     };
   }
 

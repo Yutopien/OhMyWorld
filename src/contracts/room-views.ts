@@ -25,6 +25,8 @@ export interface RoomTrajectoryRef {
 }
 
 export interface RoomTimelineEventView extends RoomEventView {
+  /** 由 Host 读取原会话或消息后的展示文本，权威来源由 sourceId 标识。 */
+  readonly text?: string;
   readonly mentions?: readonly string[];
   readonly replyTo?: string;
   readonly handRaise?: boolean;
@@ -40,7 +42,7 @@ export type AgentActivity = 'idle' | 'running' | 'waiting_input';
 /** 供常驻成员树或临时执行历史展示的成员摘要。 */
 export type RoomMemberView = Readonly<Pick<AgentRecord,
   'agentId' | 'sessionId' | 'parentAgentId' | 'name' | 'role' | 'lifecycle' | 'inRoster' |
-  'status' | 'currentTaskId' | 'provider' | 'model' | 'exitGate' | 'tokenUsage'
+  'status' | 'currentTaskId' | 'provider' | 'model' | 'exitGate' | 'tokenUsage' | 'budget' | 'budgetAlertState'
 >> & {
   readonly activity?: AgentActivity;
   readonly lastActivityAt?: number;

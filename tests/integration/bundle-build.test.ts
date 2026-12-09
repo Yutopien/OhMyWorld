@@ -15,7 +15,7 @@ const requireFromBundle = createRequire(join(bundleRoot, 'package.json'));
 
 interface ClientRegistration {
   id: string;
-  factory: () => { apply: () => void };
+  factory: (resolveModule: NodeJS.Require) => typeof import('../../ui');
 }
 
 /**
@@ -67,7 +67,23 @@ describe('DSH bundle 构建产物', () => {
       },
     });
     expect(registrations.map(registration => registration.id)).toEqual([manifest.name]);
-    expect(registrations[0]?.factory().apply()).toBeUndefined();
+    const plugin = registrations[0]?.factory(requireFromBundle);
+    expect(plugin?.inject).toContain('sidebarRight');
+    const track = vi.fn(() => () => {});
+    const register = vi.fn((_options: { name: string }) => () => {});
+    const dispose: (() => void)[] = [];
+    plugin?.apply({
+      slots: { inject: (_slot, setup) => setup(), register },
+      locale: { register: track, bind: () => key => key },
+      uiWorkspace: { openSession: vi.fn() }, sidebarRight: { openTab: vi.fn(), openResource: vi.fn() },
+      sidebarRightTabs: { register: track }, effect: setup => { dispose.push(setup()); },
+    });
+    expect(register.mock.calls.map(([slot]) => slot)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: 'sidebar.right.pane.tab' }),
+      expect.objectContaining({ name: 'conversation.composer.dock' }),
+      expect.objectContaining({ name: 'sidebar.session.row.trailing' }),
+    ]));
+    dispose.reverse().forEach(detach => detach());
   });
 
   it('导出中英文展示元数据与图标，且图标为自包含 SVG', () => {

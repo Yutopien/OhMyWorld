@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { lstatSync, readFileSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
@@ -323,9 +324,12 @@ function sameDeclaration(declaration: ResolvedArtifact, reference: ResolvedArtif
 }
 
 /** 返回任务或工序约定的工作区相对产物目录，执行对象编号可用 taskId 或 stepRunId。 */
-export function artifactDirectory(runId: string, subjectId: string): string {
-  if (!validSegment(runId) || !validSegment(subjectId)) throw invalidArtifact('运行或执行对象标识不能作为产物目录');
-  return `.multiagent/artifacts/${runId}/${subjectId}`;
+export function artifactDirectory(runId: string, subjectId: string, nodeId?: string): string {
+  // 已保存的工序仍使用原 ID；早期复合 ID 只在映射目录时编码，清单中的编号保持原样。
+  const segment = nodeId !== undefined && subjectId === `${runId}:${nodeId}`
+    ? `legacy-${createHash('sha256').update(subjectId).digest('hex').slice(0, 32)}` : subjectId;
+  if (!validSegment(runId) || !validSegment(segment)) throw invalidArtifact('运行或执行对象标识不能作为产物目录');
+  return `.multiagent/artifacts/${runId}/${segment}`;
 }
 
 /** 校验普通任务和流水线工序的提交证据，返回可写入账本或传给下游的引用。 */
@@ -336,7 +340,7 @@ export class ArtifactValidator {
   }
 
   validatePipeline(input: ValidatePipelineArtifactsInput): PipelineArtifactValidation {
-    const outputRef = `${artifactDirectory(input.runId, input.stepRunId)}/manifest.json`;
+    const outputRef = `${artifactDirectory(input.runId, input.stepRunId, input.nodeId)}/manifest.json`;
     const workspace = workspacePaths(input.workspace);
     const manifestFile = resolveArtifact(workspace, { path: outputRef });
     if (manifestFile.reference.path !== outputRef) throw invalidArtifact('工序清单须位于本次执行的约定路径');

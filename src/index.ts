@@ -9,7 +9,7 @@ import { PeerTransport, RoomMessageBus } from './bus';
 import type { RoomMessageBusOptions } from './bus';
 import type { RoomOperationsOptions } from './application';
 import { ApprovalManager, BudgetMonitor, CompletionWriter, MemberManager, RoomSetup, TaskManager, TemplateCatalog, TemplateCatalogError,
-  isWorkspaceTemplate, validateTemplateTools } from './domain';
+  artifactDirectory, isWorkspaceTemplate, validateTemplateTools } from './domain';
 import type { BudgetMonitorOptions, MemberRecordReader, WorkspaceTemplate, WorkspaceTemplateStore } from './domain';
 import { bindBudgetEvents, EventHandlers } from './events';
 import type { RoomEventSource } from './events';
@@ -64,10 +64,11 @@ interface RoomNativeSession extends NativeSession {
 }
 type RoomNativeMessage = { id: string; role: 'user'; content: readonly { type: 'text'; text: string }[]; source: object };
 interface RoomAgentFiber extends PromiseLike<unknown> { dispose(): void | Promise<void> }
+interface RoomAgentContext extends NativeAgentContext<RoomNativeAgent, unknown> {
+  plugin(plugin: object, config?: object): RoomAgentFiber;
+}
 interface RoomNativeAgent extends NativeAgent {
-  ctx: NativeAgentContext<RoomNativeAgent, unknown> & {
-    plugin(apply: (context: NativeAgentContext<RoomNativeAgent, unknown>) => Promise<void>): RoomAgentFiber;
-  };
+  ctx: RoomAgentContext;
   session: RoomNativeSession;
   followup(message: RoomNativeMessage): void;
   steer(message: RoomNativeMessage): void;
@@ -123,9 +124,8 @@ export async function apply(ctx: HostContext): Promise<void> {
   const ledger = await opening;
   if (disposed) return;
   try {
-    const binding = ctx.createRoomRecovery?.(ledger);
     await ledger.recover();
-    if (!binding && !ctx.createRoomOperations && ctx.get && ctx.inject) {
+    if (ctx.get && ctx.inject) {
       const start = ctx.inject as unknown as NativeInjection;
       start.call(ctx, [...nativeServiceNames, 'sessionPersistence', 'sessionProjections'], async nativeContext => {
         if (disposed) return;
@@ -136,6 +136,7 @@ export async function apply(ctx: HostContext): Promise<void> {
       if (!disposed) ctx.provide('multiagentRoomLedger', ledger);
       return;
     }
+    const binding = ctx.createRoomRecovery?.(ledger);
     const budget = openBudget(ctx, ledger, binding);
     if (budget) {
       await budget.operations.recoverLifecycleIntents();
@@ -246,6 +247,8 @@ type NativeInjection = (services: string[], apply: (context: HostContext) => voi
 const roomPreset = 'multiagent-room';
 const nativeServiceNames = ['agents', 'sessions', 'workspaceRegistry', 'llm', 'agentPresets', 'sandboxPolicy',
   'workingDirectory', 'sessionTitle', 'tools'] as const;
+const agentSetupServices = ['systemPrompt', 'tools', 'skills'];
+const nativeFileToolNames = ['read', 'read_image', 'write', 'edit', 'apply_patch'];
 const templateStorageSpec = defineDomain({
   name: 'multiagent_room_templates', version: 1, layout: 'single',
   tables: { templates: domainTable(z.strictObject({ workspace: z.string().min(1), template: z.custom<WorkspaceTemplate>(isWorkspaceTemplate) })) },
@@ -297,7 +300,8 @@ async function installedRoomSdk() {
   const load = (name: string): Promise<unknown> => import(pathToFileURL(require.resolve(name, paths.length ? { paths } : undefined)).href);
   const scope = await load('@deepseek-ai/dsh-scope') as { scopeOf(context: RoomNativeAgent['ctx']): unknown };
   const agent = await load('@deepseek-ai/dsh-agent') as { installModelSelection(context: NativeAgentContext<RoomNativeAgent, unknown>): unknown };
-  return { ...scope, ...agent };
+  const fileTools = await load('@deepseek-ai/dsh-tool-fs') as object;
+  return { ...scope, ...agent, fileTools };
 }
 
 const modePrompt: Record<RoomRecord['mode'], string> = {
@@ -378,7 +382,9 @@ function promptTask(ledger: LedgerReader, member: AgentRecord): string {
   const node = pipeline.nodes.find(item => item.nodeId === step.nodeId);
   const previousId = pipeline.edges.find(edge => edge.to === step.nodeId)?.from;
   const previous = previousId && ledger.list('pipeline_steps').find(row => row.runId === step.runId && row.nodeId === previousId);
-  return JSON.stringify({ taskId: subjectId, attempt: step.attempt, node, artifactRef: previous ? previous.outputRef : undefined });
+  const manifestRef = `${artifactDirectory(step.runId, subjectId, step.nodeId)}/manifest.json`;
+  return JSON.stringify({ taskId: subjectId, attempt: step.attempt, node, manifestRef,
+    artifactRef: previous ? previous.outputRef : undefined });
 }
 
 async function attachNativeRoom(ctx: HostContext, native: NativeRoomServices, ledger: RunLedger, disposed: () => boolean) {
@@ -404,11 +410,37 @@ async function attachNativeRoom(ctx: HostContext, native: NativeRoomServices, le
   };
   const configured = new WeakSet<RoomNativeAgent>();
   const rootConfigurations = new Map<RoomNativeAgent, { configuration: LiveConfiguration; fiber: RoomAgentFiber }>();
+  const mountConfiguration = (context: NativeAgentContext<RoomNativeAgent, unknown>,
+    configure: (scoped: NativeAgentContext<RoomNativeAgent, unknown>) => Promise<LiveConfiguration>) => {
+    let configuration: LiveConfiguration | undefined;
+    const fiber = (context as RoomAgentContext).plugin({ inject: agentSetupServices,
+      async apply(scoped: NativeAgentContext<RoomNativeAgent, unknown>) { configuration = await configure(scoped); },
+    });
+    const ready = async () => {
+      try {
+        await fiber;
+        if (!configuration) throw new Error('未能装配会话的提示词与权限');
+        return configuration;
+      } catch (error) {
+        await fiber.dispose();
+        throw error;
+      }
+    };
+    return { fiber, ready };
+  };
   const adapters: AgentRuntimeAdapters<RoomNativeAgent, unknown> = {
     scopeOf: agent => sdk.scopeOf(agent.ctx),
+    runSetup: (context, setup) => mountConfiguration(context, setup).ready(),
     async composePreset(context) {
       sdk.installModelSelection(context);
       await native.agentPresets.mount(context, roomPreset);
+    },
+    async configureFileTools(context, member) {
+      const allowed = (name: string) => !member.tools.deny?.includes(name) && member.tools.allow?.includes(name);
+      const config = { read: member.tools.allow === undefined ? !member.tools.deny?.includes('read') : Boolean(allowed('read')),
+        readImage: Boolean(allowed('read_image')), write: Boolean(allowed('write')), edit: Boolean(allowed('edit')),
+        applyPatch: Boolean(allowed('apply_patch')) };
+      if (Object.values(config).some(Boolean)) await (context as RoomAgentContext).plugin(sdk.fileTools, config);
     },
     setSandbox(agent, mode) {
       if (native.sandboxPolicy.resolve({ session: agent.session }).mode !== mode) agent.session.append('sandbox/mode', { mode });
@@ -430,21 +462,12 @@ async function attachNativeRoom(ctx: HostContext, native: NativeRoomServices, le
     if (!agent || agent.status !== 'idle') throw Object.assign(new Error('请等待根会话空闲后配置房间'), { code: 'room/config-conflict' });
     if (configured.has(agent)) return;
     // 根 Session 已有 DSH preset。独立的 Cordis 子作用域负责房间配置的安装和清理。
-    let configuration: LiveConfiguration | undefined;
-    const fiber = agent.ctx.plugin(async context => {
-      configuration = await setupAgent(context, agent, member, roomEnvironment(room), {
-        ...adapters, composePreset: async () => {}, installGuard: () => {},
-      }, () => {});
-    });
-    try {
-      await fiber;
-      if (!configuration) throw new Error('未能装配根会话的提示词与权限');
-      configured.add(agent);
-      rootConfigurations.set(agent, { configuration, fiber });
-    } catch (error) {
-      await fiber.dispose();
-      throw error;
-    }
+    const { fiber, ready } = mountConfiguration(agent.ctx, context => setupAgent(context, agent, member, roomEnvironment(room), {
+      ...adapters, composePreset: async () => {}, installGuard: () => {},
+    }, () => {}));
+    const configuration = await ready();
+    configured.add(agent);
+    rootConfigurations.set(agent, { configuration, fiber });
   };
   const defineRoot = source.on('agent/created', async payload => {
     const agentId = objectRow(objectRow(payload)?.agent)?.id;
@@ -455,7 +478,7 @@ async function attachNativeRoom(ctx: HostContext, native: NativeRoomServices, le
     }
   });
   const validateToolCatalog = (tools: AgentRecord['tools']) => {
-    const definitions = new Set(native.tools.definitions().map(tool => tool.name));
+    const definitions = new Set([...nativeFileToolNames, ...native.tools.definitions().map(tool => tool.name)]);
     const unknown = tools.allow?.find(name => !definitions.has(name));
     if (unknown) throw Object.assign(new Error(`DSH 工具目录中没有 ${unknown}`), { code: 'room/invalid-config' });
   };

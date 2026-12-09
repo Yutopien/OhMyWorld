@@ -157,11 +157,15 @@ describe('R-05 恢复只读房间快照', () => {
     expect(f.ledger.get('pipeline_steps', 'run:B')).toMatchObject({ status: 'assigned', attempt: 1 });
     expect(f.ledger.get('pipeline_steps', 'run:C')).toMatchObject({ status: 'blocked', attempt: 1 });
     expect(assignments()).toMatchObject([{
-      taskId: 'run:B', targetId: reviewer, content: '复核房间产物',
+      taskId: 'run:B', targetId: reviewer, content: expect.stringMatching(/^复核房间产物\n/),
       payload: { acceptance: ['按房间标准记录验收结果'], executionAttempt: 1 },
     }]);
 
     const assignment = assignments()[0]!;
+    expect(JSON.parse(assignment.content.slice(assignment.content.indexOf('\n') + 1))).toMatchObject({
+      taskId: 'run:B', nodeId: 'B', upstreamManifest: completedStep.outputRef,
+      manifest: expect.stringMatching(/^\.multiagent\/artifacts\/run\/legacy-[a-f0-9]{32}\/manifest\.json$/),
+    });
     const sessionId = `${reviewer}-session`;
     const evidence = { kind: 'multiagent-room', messageId: assignment.messageId, runId, from: assignment.from };
     await f.bus.onInboxReceipt({ kind: 'inserted', sessionId, evidence });

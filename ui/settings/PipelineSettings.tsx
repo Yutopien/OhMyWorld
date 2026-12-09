@@ -1,0 +1,302 @@
+import { useState } from 'react';
+import type { RoomMemberView, RoomReadView, RoomTrajectoryRef } from '../../src/contracts';
+import type { JsonObject, JsonValue, PipelineDefinition, PipelineNode, PipelineRecord } from '../../src/types';
+import { AgentTrajectory } from '../agent-detail/AgentTrajectory';
+import { ModelFields, modelDraft, modelFromDraft, useModelCatalog } from '../agent-detail/ModelSettings';
+import type { ModelDraft } from '../agent-detail/ModelSettings';
+import { ToolFields, forbiddenTool, toolDraft, toolsFromDraft } from '../agent-detail/ToolSettings';
+import type { ToolDraft } from '../agent-detail/ToolSettings';
+import { roomErrorText, useRoomText } from '../room-client';
+import type { RoomClient } from '../room-client';
+import { ArtifactReference, taskStatusLabel } from '../room-drawer/TaskBoardTab';
+
+const runStatuses = { pending: '待启动', running: '运行中', waiting_approval: '等待审批', needs_review: '待核验',
+  completed: '已完成', failed: '失败', cancelled: '已终止', archived: '已归档' } as const;
+
+interface PipelineSettingsProps {
+  room: RoomReadView;
+  client: RoomClient;
+  readOnly: boolean;
+  openTrajectory: (trajectory: RoomTrajectoryRef) => void;
+}
+
+interface StepDraft {
+  key: number;
+  nodeId: string;
+  role: string;
+  agentId: string;
+  inputContract: string;
+  outputContract: string;
+  outputSchema: string;
+  completionCriteria: string;
+  model: ModelDraft;
+  useTools: boolean;
+  tools: ToolDraft;
+  reworkKey: number | undefined;
+  maxReworks: string;
+}
+
+type Translate = ReturnType<typeof useRoomText>;
+type Catalog = ReturnType<typeof useModelCatalog>;
+
+export function isJsonObject(value: unknown): value is JsonObject {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+export function readJsonObject(text: string, error: string): JsonObject {
+  let value: unknown;
+  try { value = JSON.parse(text); } catch { throw new Error(error); }
+  if (!isJsonObject(value)) throw new Error(error);
+  return value;
+}
+
+export function jsonText(value: JsonValue): string { return JSON.stringify(value, null, 2); }
+
+function orderedNodes(definition: Pick<PipelineDefinition, 'nodes' | 'edges'>): PipelineNode[] {
+  const next = new Map(definition.edges.map(edge => [edge.from, edge.to]));
+  const targets = new Set(definition.edges.map(edge => edge.to));
+  const byId = new Map(definition.nodes.map(node => [node.nodeId, node]));
+  const chain: PipelineNode[] = [];
+  let node = definition.nodes.find(row => !targets.has(row.nodeId));
+  while (node && chain.length < definition.nodes.length) {
+    chain.push(node);
+    node = byId.get(next.get(node.nodeId) ?? '');
+  }
+  return chain.length === definition.nodes.length ? chain : definition.nodes;
+}
+
+function freshStep(key: number, nodeId: string): StepDraft {
+  return { key, nodeId, role: '', agentId: '', inputContract: '{}', outputContract: '{}', outputSchema: '',
+    completionCriteria: '', model: modelDraft(), useTools: false, tools: toolDraft(), reworkKey: undefined, maxReworks: '' };
+}
+
+function editSteps(pipeline?: Readonly<PipelineRecord>): StepDraft[] {
+  if (!pipeline) return [];
+  const nodes = orderedNodes(pipeline);
+  const keys = new Map(nodes.map((node, index) => [node.nodeId, index]));
+  return nodes.map((node, index) => ({
+    key: index, nodeId: node.nodeId, role: node.role, agentId: pipeline.agentBindings[node.nodeId] ?? '',
+    inputContract: jsonText(node.inputContract), outputContract: jsonText(node.outputContract),
+    outputSchema: node.outputSchema ? jsonText(node.outputSchema) : '', completionCriteria: node.completionCriteria,
+    model: modelDraft(node.model), useTools: node.tools !== undefined, tools: toolDraft(node.tools),
+    reworkKey: node.reworkTo === undefined ? undefined : keys.get(node.reworkTo), maxReworks: node.maxReworks?.toString() ?? '',
+  }));
+}
+
+function definitionFromSteps(steps: readonly StepDraft[], members: readonly RoomMemberView[], catalog: Catalog, t: Translate): PipelineDefinition {
+  if (!steps.length) throw new Error(t('请添加至少一道工序'));
+  const nodes: PipelineNode[] = [];
+  const bindings: [string, string][] = [];
+  const positions = new Map<number, string>();
+  const usedIds = new Set<string>();
+  for (const step of steps) {
+    const nodeId = step.nodeId.trim();
+    const role = step.role.trim();
+    const completionCriteria = step.completionCriteria.trim();
+    if (!nodeId || !role || !completionCriteria) throw new Error(t('请填写工序编号、角色和完成判定'));
+    const member = members.find(item => item.agentId === step.agentId);
+    if (!member || member.role !== role) throw new Error(`${nodeId} · ${t('请选择角色匹配的常驻执行成员')}`);
+    if (usedIds.has(nodeId)) throw new Error(`${nodeId} · ${t('工序编号必须唯一')}`);
+    const reworkTo = step.reworkKey === undefined ? undefined : positions.get(step.reworkKey);
+    if (step.reworkKey !== undefined && !reworkTo) throw new Error(`${nodeId} · ${t('返工目标必须是更早的工序')}`);
+    const model = modelFromDraft(step.model, catalog.models);
+    if (step.model.key && !model) throw new Error(`${nodeId} · ${t('模型或模型参数不可用')}`);
+    const badTool = step.useTools && forbiddenTool(step.tools, false);
+    if (badTool) throw new Error(`${nodeId} · ${t('房间禁止的原生工具')} ${badTool}`);
+    const maxReworks = step.maxReworks === '' ? undefined : Number(step.maxReworks);
+    if (maxReworks !== undefined && (!Number.isInteger(maxReworks) || maxReworks < 1 || maxReworks > 5)) {
+      throw new Error(`${nodeId} · ${t('最大返工次数必须在 1–5 之间')}`);
+    }
+    const contractError = `${nodeId} · ${t('工序契约必须是 JSON 对象')}`;
+    nodes.push({ nodeId, role, completionCriteria,
+      inputContract: readJsonObject(step.inputContract, contractError), outputContract: readJsonObject(step.outputContract, contractError),
+      ...(step.outputSchema.trim() ? { outputSchema: readJsonObject(step.outputSchema, contractError) } : {}),
+      ...(step.useTools ? { tools: toolsFromDraft(step.tools) } : {}), ...(model ? { model } : {}),
+      ...(reworkTo ? { reworkTo } : {}), ...(maxReworks === undefined ? {} : { maxReworks }) });
+    positions.set(step.key, nodeId);
+    usedIds.add(nodeId);
+    bindings.push([nodeId, member.agentId]);
+  }
+  return { nodes, edges: nodes.slice(1).map((node, index) => ({ from: nodes[index]!.nodeId, to: node.nodeId })),
+    agentBindings: Object.fromEntries(bindings) };
+}
+
+interface StepFieldsProps {
+  value: StepDraft;
+  priorSteps: readonly StepDraft[];
+  members: readonly RoomMemberView[];
+  catalog: Catalog;
+  disabled: boolean;
+  onChange: (change: Partial<StepDraft>) => void;
+}
+
+function StepFields({ value, priorSteps, members, catalog, disabled, onChange }: StepFieldsProps) {
+  const t = useRoomText();
+  const hasMember = members.some(member => member.agentId === value.agentId);
+  const hasReworkTarget = priorSteps.some(step => step.key === value.reworkKey);
+  return <>
+    <label>{t('工序编号')} <input value={value.nodeId} required onChange={event => onChange({ nodeId: event.target.value })} /></label>
+    <label>{t('绑定成员')}
+      <select value={value.agentId} required onChange={event => {
+        const agentId = event.target.value;
+        const role = members.find(item => item.agentId === agentId)?.role ?? value.role;
+        onChange({ agentId, role });
+      }}>
+        <option value="">{t('选择常驻成员')}</option>
+        {members.map(member => <option key={member.agentId} value={member.agentId}>{member.name} · {member.role}</option>)}
+        {value.agentId && !hasMember && <option value={value.agentId} disabled>{value.agentId} · {t('成员不可用')}</option>}
+      </select>
+    </label>
+    <label>{t('角色')} <input value={value.role} required onChange={event => onChange({ role: event.target.value })} /></label>
+    <label>{t('输入契约（JSON）')} <textarea rows={3} value={value.inputContract} required onChange={event => onChange({ inputContract: event.target.value })} /></label>
+    <label>{t('输出契约（JSON）')} <textarea rows={3} value={value.outputContract} required onChange={event => onChange({ outputContract: event.target.value })} /></label>
+    <label>{t('产物 Schema（JSON，可选）')} <textarea rows={3} value={value.outputSchema} onChange={event => onChange({ outputSchema: event.target.value })} /></label>
+    <label>{t('完成判定')} <textarea rows={2} value={value.completionCriteria} required onChange={event => onChange({ completionCriteria: event.target.value })} /></label>
+    <ModelFields catalog={catalog} value={value.model} optional disabled={disabled} onChange={model => onChange({ model })} />
+    <label><input type="checkbox" checked={value.useTools} onChange={event => onChange({ useTools: event.target.checked })} /> {t('配置工序工具')}</label>
+    {value.useTools && <ToolFields value={value.tools} disabled={disabled} onChange={tools => onChange({ tools })} />}
+    <label>{t('返工目标')}
+      <select value={value.reworkKey ?? ''} onChange={event => onChange({ reworkKey: event.target.value ? Number(event.target.value) : undefined })}>
+        <option value="">{t('从当前工序返工')}</option>
+        {!hasReworkTarget && value.reworkKey !== undefined && <option value={value.reworkKey} disabled>{t('返工目标必须是更早的工序')}</option>}
+        {priorSteps.map(step => <option value={step.key} key={step.key}>{step.nodeId}</option>)}
+      </select>
+    </label>
+    <label>{t('最大返工次数')} <input type="number" min={1} max={5} step={1} value={value.maxReworks}
+      onChange={event => onChange({ maxReworks: event.target.value })} /></label>
+  </>;
+}
+
+function PipelineEditor({ pipeline, room, client, readOnly, onSaved }: Omit<PipelineSettingsProps, 'openTrajectory'> & {
+  pipeline: Readonly<PipelineRecord> | undefined;
+  onSaved: (pipelineId?: string) => void;
+}) {
+  const t = useRoomText();
+  const catalog = useModelCatalog(client);
+  const [steps, setSteps] = useState(() => editSteps(pipeline));
+  const [params, setParams] = useState('{}');
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [pending, setPending] = useState(false);
+  const members = room.members.filter(member => member.lifecycle === 'resident' && member.inRoster && member.status === 'active');
+  const dirty = JSON.stringify(steps) !== JSON.stringify(editSteps(pipeline));
+  const requiredParams = orderedNodes(pipeline ?? { nodes: [], edges: [] })[0]?.inputContract.required;
+  const requiredNames = Array.isArray(requiredParams) ? requiredParams.filter((name): name is string => typeof name === 'string') : [];
+
+  function move(index: number, direction: -1 | 1) {
+    setSteps(current => {
+      const copy = [...current];
+      const other = index + direction;
+      [copy[index], copy[other]] = [copy[other]!, copy[index]!];
+      return copy;
+    });
+  }
+
+  async function submit(type: 'save' | 'start') {
+    if (readOnly || pending) return;
+    setPending(true);
+    setError('');
+    setNotice('');
+    try {
+      if (type === 'save') {
+        const definition = definitionFromSteps(steps, members, catalog, t);
+        const saved = await client.action({ type: 'savePipeline', definition });
+        const result = isJsonObject(saved) && isJsonObject(saved.pipeline) ? saved.pipeline : undefined;
+        onSaved(typeof result?.pipelineId === 'string' ? result.pipelineId : undefined);
+      } else if (pipeline && !dirty) {
+        const input = readJsonObject(params, t('启动参数必须是 JSON 对象'));
+        const missing = requiredNames.filter(name => !Object.hasOwn(input, name));
+        if (missing.length) throw new Error(`${t('缺少启动参数')} ${missing.join(', ')}`);
+        const started = await client.action({ type: 'startPipeline', pipelineId: pipeline.pipelineId, params: input });
+        setNotice(`${t('已启动流水线')}${isJsonObject(started) && typeof started.runId === 'string' ? ` · ${started.runId}` : ''}`);
+      }
+    } catch (reason) {
+      setError(roomErrorText(reason));
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return <>
+    {error && <p role="alert">{error}</p>}
+    {notice && <p role="status">{notice}</p>}
+    {steps.length > 0 && <p>{steps.map(step => step.nodeId || '…').join(' → ')}</p>}
+    <form noValidate onSubmit={event => { event.preventDefault(); void submit('save'); }}>
+      <fieldset disabled={pending || readOnly}>
+        {steps.map((step, index) => <details key={step.key} open={steps.length === 1 || undefined}>
+          <summary>{t('工序')} {step.nodeId || index + 1}{step.role && ` · ${step.role}`}</summary>
+          <StepFields value={step} priorSteps={steps.slice(0, index)} disabled={pending || readOnly} members={members} catalog={catalog}
+            onChange={change => setSteps(current => current.map(row => row.key === step.key ? { ...row, ...change } : row))} />
+          {!readOnly && <>
+            <button type="button" disabled={index === 0} onClick={() => move(index, -1)}>{t('上移工序')}</button>
+            <button type="button" disabled={index === steps.length - 1} onClick={() => move(index, 1)}>{t('下移工序')}</button>
+            <button type="button" onClick={() => setSteps(current => current.filter(row => row.key !== step.key)
+              .map(row => row.reworkKey === step.key ? { ...row, reworkKey: undefined } : row))}>{t('移除工序')}</button>
+          </>}
+        </details>)}
+        {!readOnly && <>
+          <button type="button" onClick={() => setSteps(current => {
+            let next = Math.max(-1, ...current.map(row => row.key)) + 1;
+            while (current.some(row => row.nodeId === `step-${next + 1}`)) next++;
+            return [...current, freshStep(next, `step-${next + 1}`)];
+          })}>{t('添加工序')}</button>
+          <button type="submit" disabled={!dirty || !steps.length}>{t('保存流水线定义')}</button>
+        </>}
+      </fieldset>
+    </form>
+    {pipeline && !readOnly && <form onSubmit={event => { event.preventDefault(); void submit('start'); }}>
+      <label>{t('启动参数（JSON）')} <textarea rows={4} value={params} onChange={event => setParams(event.target.value)} disabled={pending} required /></label>
+      {!!requiredNames.length && <p>{t('必填参数')} {requiredNames.join(', ')}</p>}
+      {dirty && <p>{t('保存工序更改后即可启动')}</p>}
+      <button type="submit" disabled={pending || dirty}>{t('启动流水线')}</button>
+    </form>}
+  </>;
+}
+
+export function PipelineSettings({ room, client, readOnly, openTrajectory }: PipelineSettingsProps) {
+  const t = useRoomText();
+  const [selection, setSelection] = useState<string>();
+  const [notice, setNotice] = useState('');
+  const pipeline = selection === '' ? undefined : (room.pipelines.find(row => row.pipelineId === selection) ?? room.pipelines.at(-1));
+  const runs = room.runs.filter(run => run.mode === 'pipeline').sort((a, b) => (b.startedAt ?? b.updatedAt) - (a.startedAt ?? a.updatedAt));
+  return <section className="rm-pipeline-settings">
+    <h3>{t('流水线定义')}</h3>
+    <label>{t('房间流水线版本')}
+      <select value={pipeline?.pipelineId ?? ''} onChange={event => setSelection(event.target.value)} disabled={!room.pipelines.length}>
+        <option value="" disabled={readOnly}>{t('新建流水线定义')}</option>
+        {room.pipelines.map((row, index) => <option value={row.pipelineId} key={row.pipelineId}>
+          {index + 1} · {orderedNodes(row).map(node => node.nodeId).join(' → ')}
+        </option>)}
+      </select>
+    </label>
+    {notice && <p role="status">{notice}</p>}
+    {!pipeline && readOnly ? <p>{t('还没有流水线定义')}</p> :
+      <PipelineEditor key={pipeline?.pipelineId ?? 'new'} room={room} client={client} pipeline={pipeline} readOnly={readOnly}
+        onSaved={id => { setSelection(id); setNotice(t('已保存新的流水线定义')); }} />}
+    <h3>{t('流水线运行历史')}</h3>
+    {!runs.length && <p>{t('还没有流水线运行')}</p>}
+    {runs.map(run => <details key={run.runId}>
+      <summary>{t(runStatuses[run.status])} · {run.runId}{run.startedAt !== undefined && ` · ${new Date(run.startedAt).toLocaleString()}`}</summary>
+      {run.pipelineRun && <>
+        <p>{t('流水线定义')} <code>{run.pipelineRun.pipelineId}</code></p>
+        <pre className="rm-settings-text" aria-label={t('启动参数（JSON）')}>{jsonText(run.pipelineRun.params)}</pre>
+      </>}
+      <ol>
+        {run.pipelineSteps?.map(step => <li key={step.stepRunId}>
+          <h4>{step.nodeId} · {t(taskStatusLabel(step.status))}{step.waitingForApproval && ` · ${t('等待审批')}`}</h4>
+          <p>{t('执行次数')} {step.attempt} · {t('重试次数')} {step.retryCount} · {t('返工次数')} {step.reworkCount}</p>
+          {step.assignee && <p>{step.assignee.name}</p>}
+          {step.definition?.reworkTo && <p>{t('返工目标')} {step.definition.reworkTo}</p>}
+          {step.reviewReason && <p>{step.reviewReason}</p>}
+          {!!step.artifacts.length && <ul aria-label={t('工序产物')}>
+            {step.artifacts.map(artifact => <li key={JSON.stringify([artifact.execution.attempt, artifact.kind, artifact.ref])}>
+              {t('执行次数')} {artifact.execution.attempt} · {artifact.kind === 'manifest' ? 'manifest.json' : artifact.role ?? t('产物')}{' '}
+              <ArtifactReference path={artifact.ref} />
+            </li>)}
+          </ul>}
+          {step.trajectory && <AgentTrajectory trajectory={step.trajectory} openTrajectory={openTrajectory} />}
+        </li>)}
+      </ol>
+    </details>)}
+  </section>;
+}

@@ -55,6 +55,17 @@ describe('普通任务产物校验', () => {
     expectCode(() => artifactDirectory('run-1', '..'), 'node/artifact-invalid');
   });
 
+  it('旧工序编号保留在清单身份中，同时使用跨平台目录', () => {
+    const legacy = { ...run, stepRunId: `${run.runId}:${run.nodeId}` };
+    const directory = artifactDirectory(legacy.runId, legacy.stepRunId, legacy.nodeId);
+    expect(directory).toMatch(/^\.multiagent\/artifacts\/run-1\/legacy-[a-f0-9]{32}$/);
+    const outputRef = `${directory}/manifest.json`;
+    put(report.path);
+    put(outputRef, JSON.stringify({ ...legacy, summary: '继续旧工序', artifacts: [report], createdAt: 1_800_000_000_000 }));
+    expect(pipeline(legacy)).toEqual({ outputRef, artifacts: [report] });
+    expectCode(() => artifactDirectory(legacy.runId, legacy.stepRunId, 'other'), 'node/artifact-invalid');
+  });
+
   it('返回可读取的工作区相对路径', () => {
     put(report.path);
     const result = validator.validateTask({ workspace, artifacts: [{ ...report, path: join(workspace, report.path) }] });

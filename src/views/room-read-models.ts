@@ -215,17 +215,20 @@ function executionView(execution: Execution, approvals: readonly ApprovalRecord[
 }
 
 function memberView(member: AgentRecord): RoomMemberView {
-  const { agentId, sessionId, parentAgentId, name, role, lifecycle, inRoster, status, currentTaskId, provider, model, exitGate, tokenUsage } = member;
+  const { agentId, sessionId, parentAgentId, name, role, lifecycle, inRoster, status, currentTaskId,
+    provider, model, exitGate, tokenUsage, budget, budgetAlertState } = member;
   return { agentId, sessionId, name, role, lifecycle, inRoster, status, provider, model, exitGate,
     trajectory: { agentId, sessionId }, ...(parentAgentId === undefined ? {} : { parentAgentId }),
-    ...(currentTaskId === undefined ? {} : { currentTaskId }), ...(tokenUsage === undefined ? {} : { tokenUsage }) };
+    ...(currentTaskId === undefined ? {} : { currentTaskId }), ...(tokenUsage === undefined ? {} : { tokenUsage }),
+    ...(budget === undefined ? {} : { budget }), ...(budgetAlertState === undefined ? {} : { budgetAlertState }) };
 }
 
 function isNativeUserInput(event: RoomTimelineEvent): boolean {
   return event.sourceTable === 'session' && (event.eventType === 'user/message' || event.eventType === 'user_input');
 }
 
-function projectTimeline(events: readonly RoomTimelineEvent[], data: RoomSnapshot, rootAgentId?: string): RoomTimelineEventView[] {
+async function projectTimeline(events: readonly RoomTimelineEvent[], data: RoomSnapshot, rootAgentId: string | undefined,
+  readSession: SessionEventReader | undefined): Promise<RoomTimelineEventView[]> {
   const ledger = eventLedger(data);
   const members = new Map(data.agents.map(row => [row.agentId, row]));
   const sessions = new Map(data.agents.map(row => [row.sessionId, row]));
@@ -253,13 +256,42 @@ function projectTimeline(events: readonly RoomTimelineEvent[], data: RoomSnapsho
       ...(trajectory === undefined ? {} : { trajectory }),
       ...(original !== undefined || event.target === 'broadcast' ? { broadcast: true } : {}),
     };
-    if (agentId !== undefined && (memberVisibility?.[agentId] === false || (onlyRoot && agentId !== rootAgentId))) continue;
+    if (original === undefined && !isNativeUserInput(event) && agentId !== undefined &&
+        (memberVisibility?.[agentId] === false || (onlyRoot && agentId !== rootAgentId))) continue;
     if (original === undefined) timeline.push(entry);
     else if (!relatedNative.has(original) || (agentId === rootAgentId && event.originalMessageId === undefined)) {
       relatedNative.set(original, { ...entry, actor: 'user', originalMessageId: original });
     }
   }
-  return [...timeline, ...relatedNative.values()].sort((a, b) => a.eventSeq - b.eventSeq);
+  const sorted = [...timeline, ...relatedNative.values()].sort((a, b) => a.eventSeq - b.eventSeq);
+  const sources = new Map<string, NonNullable<Awaited<ReturnType<SessionEventReader>>>[number]>();
+  if (readSession) await Promise.all([...sessions.keys()].map(async sessionId => {
+    for (const [index, source] of ((await readSession(sessionId)) ?? []).entries()) {
+      if (source.type === 'user/message' || source.type === 'assistant/message') {
+        sources.set(`${sessionId}:${source.seq ?? index + 1}`, source);
+      }
+    }
+  }));
+  return sorted.map(event => {
+    const message = event.sourceTable === 'mailbox' ? ledger.get('mailbox', event.sourceId) : undefined;
+    const source = sources.get(event.sourceId);
+    const text = message && message.kind !== 'task_report' ? message.content
+      : readNativeMessageText(source?.data, source?.type);
+    return text ? { ...event, text } : event;
+  });
+}
+
+function readNativeMessageText(input: unknown, type: string | undefined): string | undefined {
+  if (typeof input !== 'object' || input === null) return undefined;
+  const message = type === 'assistant/message' && 'message' in input ? input.message : input;
+  if (typeof message !== 'object' || message === null || !('content' in message)) return undefined;
+  if ('source' in message && typeof message.source === 'object' && message.source !== null &&
+      'kind' in message.source && (message.source.kind === 'multiagent-room' || message.source.kind === 'agent-message')) return undefined;
+  if (typeof message.content === 'string') return message.content;
+  if (!Array.isArray(message.content)) return undefined;
+  return message.content.flatMap((block: unknown) =>
+    typeof block === 'object' && block !== null && 'type' in block && block.type === 'text' &&
+      'text' in block && typeof block.text === 'string' ? [block.text] : []).join('\n');
 }
 
 function taskTree(tasks: readonly RoomTaskDetailView[]): RoomTaskTreeView[] {
@@ -550,7 +582,7 @@ export class RoomReadModels {
     const pendingRecoveryCount = suspendedMessageCount + recovery.reduce((total, run) => total + run.canContinue.length +
       run.needsReview.length + (run.status === 'needs_review' && run.canContinue.length === 0 && run.needsReview.length === 0 ? 1 : 0), 0);
     return { ...data.room, ...(rootAgentId === undefined ? {} : { rootAgentId }), members: [...members.values()].filter(visibleRoster),
-      runs: projectRuns(data, executions, members), timeline: projectTimeline(events, data, rootAgentId),
+      runs: projectRuns(data, executions, members), timeline: await projectTimeline(events, data, rootAgentId, readSession),
       nodes: projectNodes(data, executions, graphMembers), edges, approvals, reports, recovery, pipelines: data.pipelines,
       pendingApprovalCount: approvals.filter(card => card.status === 'pending').length, suspendedMessageCount, pendingRecoveryCount };
   }
@@ -560,7 +592,8 @@ export class RoomReadModels {
     if (!data) return [];
     const rootAgentId = data.agents.find(member => member.sessionId === roomId && !member.parentAgentId)?.agentId ??
       data.agents.find(member => visibleRoster(member) && !member.parentAgentId)?.agentId;
-    return projectTimeline(await this.readEvents(data, this.requestSessionReader()), data, rootAgentId);
+    const readSession = this.requestSessionReader();
+    return projectTimeline(await this.readEvents(data, readSession), data, rootAgentId, readSession);
   }
 
   listApprovals(roomId: string, filter: RoomApprovalFilter = {}): readonly RoomApprovalView[] {

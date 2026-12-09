@@ -49,6 +49,7 @@ export interface RuntimeRoomEnvironment {
 export interface AgentSetupAdapters<A extends NativeAgent, Scope> {
   scopeOf(agent: A): Scope;
   composePreset(context: NativeAgentContext<A, Scope>, agent: A, roomId: string): Promise<void>;
+  configureFileTools?(context: NativeAgentContext<A, Scope>, member: AgentRecord): Promise<void>;
   setSandbox(agent: A, mode: RuntimeSandbox): void;
   restrictableTools(context: NativeAgentContext<A, Scope>, agent: A): ReadonlySet<string>;
   installGuard(context: NativeAgentContext<A, Scope>, agent: A, member: AgentRecord): void | Promise<void>;
@@ -82,6 +83,7 @@ export async function setupAgent<A extends NativeAgent, Scope>(
 ): Promise<LiveConfiguration> {
   await adapters.composePreset(context, agent, member.roomId);
   adapters.setSandbox(agent, room.sandbox);
+  await adapters.configureFileTools?.(context, member);
   const known = adapters.restrictableTools(context, agent);
   const allow = member.tools.allow;
   const deny = new Set([...NATIVE_MESSAGE_TOOLS, ...(member.tools.deny ?? [])]);

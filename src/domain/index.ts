@@ -36,6 +36,8 @@ export type {
 } from './CompletionWriter';
 /** 前向返工和失败重试的请求、执行对象及回执。 */
 export type { ExecutionAttemptInput, ExecutionAttemptReceipt, ExecutionSubject, ReworkInput } from './TaskManager';
+/** 核对同一运行中的执行记录、审批证据，并更新主账及流水线镜像。 */
+export { ExecutionGraph } from './TaskManager';
 
 /** 提交和审批计划，发布完整任务树，并处理节点交接审批。 */
 export { ApprovalError, ApprovalManager } from './ApprovalManager';

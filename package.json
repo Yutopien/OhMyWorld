@@ -17,19 +17,46 @@
     "./templates/*": "./templates/*",
     "./icon": "./icon.svg"
   },
-  "files": ["dist", "cordis.patch.yml", "locale", "templates", "icon.svg"],
+  "files": [
+    "dist",
+    "cordis.patch.yml",
+    "locale",
+    "templates",
+    "icon.svg"
+  ],
   "dsh": {
-    "bundle": { "patch": "./cordis.patch.yml" },
-    "client": { "platform": "web", "immediately": true, "inject": [] }
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-model-selection",
+        "@deepseek-ai/dsh-client-ui-session",
+        "@deepseek-ai/dsh-client-ui-sidebar-right",
+        "@deepseek-ai/dsh-client-ui-workspace"
+      ]
+    }
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "node build.config.mjs",
-    "test:task": "node scripts/test-task.mjs"
+    "test:task": "node scripts/test-task.mjs",
+    "test:release": "node scripts/test-release.mjs"
   },
   "devDependencies": {
     "@deepseek-ai/dsh-storage-json": "0.2.2-rc.5",
+    "@playwright/test": "1.58.2",
+    "@testing-library/react": "16.3.2",
     "@types/node": "24.10.1",
+    "@types/react": "19.2.17",
+    "@types/react-dom": "19.2.3",
+    "jsdom": "28.1.0",
+    "react": "19.2.7",
+    "react-dom": "19.2.7",
     "rolldown": "1.4.0",
     "typescript": "5.9.3",
     "vitest": "4.1.11",

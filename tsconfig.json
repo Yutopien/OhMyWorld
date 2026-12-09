@@ -11,7 +11,8 @@
     "verbatimModuleSyntax": true,
     "isolatedModules": true,
     "resolveJsonModule": true,
+    "jsx": "react-jsx",
     "noEmit": true
   },
-  "include": ["src", "ui", "tests", "vitest.config.ts"]
+  "include": ["src", "ui", "tests", "vitest.config.ts", "playwright.config.ts"]
 }

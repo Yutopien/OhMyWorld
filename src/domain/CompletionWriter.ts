@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import {
   closeSync, copyFileSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, writeFileSync,
 } from 'node:fs';
-import { basename, dirname, resolve } from 'node:path';
+import { basename, dirname, resolve, toNamespacedPath } from 'node:path';
 import { z } from 'zod';
 import { transitionApproval, transitionCheckpoint, transitionRun, transitionTask } from '../state-machines';
 import type { TaskTransition } from '../state-machines';
@@ -114,7 +114,8 @@ const outputIndex = z.strictObject({ artifacts: z.array(z.strictObject({ source:
 });
 
 function historyDirectory(subject: ExecutionSubject): string {
-  return `${artifactDirectory(subject.row.runId, subject.id)}/history/${subject.type}/${subject.row.attempt}`;
+  const nodeId = subject.type === 'pipeline_step' ? subject.row.nodeId : undefined;
+  return `${artifactDirectory(subject.row.runId, subject.id, nodeId)}/history/${subject.type}/${subject.row.attempt}`;
 }
 
 function readWorkspaceJson(path: string): unknown {
@@ -422,7 +423,8 @@ export class CompletionWriter {
     const parent = dirname(destination);
     mkdirSync(parent, { recursive: true });
     if (realpathSync.native(parent) !== parent) throw invalidOutput('产物历史目录不能经过链接');
-    const staging = mkdtempSync(resolve(parent, '.pending-'));
+    // Windows 的 mkdtemp 需要扩展路径以支持深层工作区，账本仍记录相对路径。
+    const staging = mkdtempSync(toNamespacedPath(resolve(parent, '.pending-')));
     try {
       for (const file of files) {
         const path = resolve(staging, file.path.slice(directory.length + 1));
@@ -435,7 +437,7 @@ export class CompletionWriter {
         }
       }
       try {
-        renameSync(staging, destination);
+        renameSync(staging, toNamespacedPath(destination));
       } catch (cause) {
         // 结果未知时同一组文件可重用，不能覆盖已保存的历史证据。
         const entries = this.validator.validateTask({ workspace: root, artifacts: files.map(({ path }) => ({ path })) }).artifacts;
