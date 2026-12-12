@@ -26,6 +26,7 @@ export interface AgentRuntimeContext<A extends NativeAgent, Scope> {
   sessionPersistence: { stat(sessionId: string): Promise<unknown | undefined> };
   workspaceRegistry: {
     readonly archivedSessionIds: readonly string[];
+    list?(): readonly { readonly sessionIds: readonly string[]; attachSession(sessionId: string): Promise<void> }[];
     archiveSession(sessionId: string): Promise<unknown>;
   };
   llm: { listModels(provider: string): Promise<readonly { id: string }[]> };
@@ -84,7 +85,7 @@ export class AgentRuntime<A extends NativeAgent, Scope> {
     }
     await this.validateModel(member);
     const room = await this.adapters.environment(member.roomId);
-    return this.publish(member, room, setup => this.ctx.agents.create({
+    const agent = await this.publish(member, room, setup => this.ctx.agents.create({
       sessionId: member.sessionId,
       meta: { cwd: room.workingDirectory, ...(parent === undefined ? {} : { parentSession: parent.sessionId }) },
       agentOptions: modelOptions(member),
@@ -93,6 +94,17 @@ export class AgentRuntime<A extends NativeAgent, Scope> {
         return setup(context, agent);
       },
     }));
+    // parentSession 记录谱系，原生工作区导航单独维护会话归属。
+    if (parent && member.lifecycle !== 'temporary') {
+      try {
+        const workspace = this.ctx.workspaceRegistry.list?.().find(item => item.sessionIds.includes(member.roomId));
+        await workspace?.attachSession(member.sessionId);
+      } catch (error) {
+        // 导航故障不应让已创建的成员失联。
+        this.adapters.onConfigurationError(member, error);
+      }
+    }
+    return agent;
   }
 
   async discardCreation(member: AgentRecord): Promise<void> {

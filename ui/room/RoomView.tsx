@@ -9,7 +9,7 @@ import type { RoomClient } from '../room-client';
 import { ModeSettings, RoomAdvancedSettingsFields, readRoomAdvancedSettings } from '../settings';
 import { MemberFilter } from './MemberFilter';
 import { RoomChat } from './RoomChat';
-import { RoomTimeline } from './RoomTimeline';
+import { RoomTimeline, useRoomEventFilter } from './RoomTimeline';
 import type { RoomMessageRenderer } from './RoomTimeline';
 import { rememberRoundtableView } from './view-preference';
 import { isRoomCreateTemplate, RoomTemplateSkillPreview } from './RoomTemplateSkillPreview';
@@ -200,7 +200,7 @@ function RoomBody({ room, client, openTrajectory, embedded, renderMessage }: {
 }) {
   const t = useRoomText();
   const [panel, setPanel] = useState<'timeline' | 'drawer' | 'settings'>('timeline');
-  const [showRoomEvents, setShowRoomEvents] = useState(false);
+  const eventFilter = useRoomEventFilter();
   const [agentId, setAgentId] = useState<string>();
   const [failure, setFailure] = useState<string>();
   const [message, setMessage] = useState('');
@@ -281,9 +281,8 @@ function RoomBody({ room, client, openTrajectory, embedded, renderMessage }: {
     {panel !== 'timeline' && roundtableDecision}
     {panel === 'timeline' && <>
       <MemberFilter room={room} readOnly={readOnly} change={change} />
-      <label><input type="checkbox" checked={showRoomEvents}
-        onChange={event => setShowRoomEvents(event.currentTarget.checked)} />{t('显示房间事件')}</label>
-      <RoomTimeline room={room} openTrajectory={openTrajectory} showRoomEvents={showRoomEvents} renderMessage={renderMessage} />
+      {eventFilter.controls}
+      <RoomTimeline room={room} openTrajectory={openTrajectory} eventKinds={eventFilter.kinds} renderMessage={renderMessage} />
       {!readOnly && room.rootAgentId && <form className="rm-compose" onSubmit={event => void send(event)}>
         {roundtableDecision}
         <label>{t('房间消息')}<textarea rows={2} value={message} disabled={submitting || room.roundtableWaiting}
@@ -373,6 +372,24 @@ const styles = `
 .rm-root [role=alert] {color:var(--dsw-alias-state-error-primary);}
 .rm-header,.rm-actions,.rm-line-meta,.room-drawer-tabs {display:flex; gap:6px; flex-wrap:wrap; align-items:center; margin-block:8px;}
 .rm-header {align-items:baseline; justify-content:space-between;}
+.rm-root:not(.rm-conversation) {font-size:14px; line-height:1.5;}
+.rm-root nav.rm-actions {padding:4px; gap:4px; border-radius:10px; background:var(--dsw-alias-bg-layer-2);}
+.rm-root nav.rm-actions button,.rm-root .room-drawer-tabs button {flex:1 0 auto; background:transparent; border-color:transparent; color:var(--dsw-alias-label-secondary);}
+.rm-root nav.rm-actions button[aria-pressed=true] {background:var(--dsw-alias-bg-layer-1); color:inherit; box-shadow:0 1px 3px #0002; font-weight:600;}
+.rm-root .room-drawer-tabs {gap:2px; border-bottom:1px solid var(--dsw-alias-border-l1);}
+.rm-root .room-drawer-tabs button[aria-selected=true] {border-radius:0; border-bottom:2px solid currentColor; color:inherit; font-weight:600;}
+.rm-root .room-drawer-members ul {list-style:none; padding:0; margin-block:12px;}
+.rm-root .room-drawer-members li > ul {margin-inline-start:10px; padding-inline-start:14px; border-inline-start:1px solid var(--dsw-alias-border-l2);}
+.room-drawer-members li + li {margin-block-start:10px;}
+.room-drawer-members .room-drawer-card {border:1px solid var(--dsw-alias-border-l1); border-radius:12px; padding:12px;}
+.rm-root .room-drawer-members h4 {margin:0;}
+.rm-root .room-drawer-members h4 button {border:0; padding:0; font-size:15px; font-weight:600;}
+.rm-root .room-drawer-members h4 button:hover {text-decoration:underline;}
+.rm-root .room-drawer-members h4 + p {font-size:13px; color:var(--dsw-alias-label-secondary);}
+.room-drawer-members .rm-actions {margin:10px 0 0; font-size:13px;}
+.rm-root .room-drawer-members .rm-actions button:not(:first-child) {border-color:transparent; color:var(--dsw-alias-label-secondary);}
+.rm-root .rm-compose button[type=submit] {justify-self:end; padding-inline:18px;}
+.rm-root :is(button,summary):focus-visible {outline:2px solid currentColor; outline-offset:2px;}
 .rm-line-meta time {margin-inline-start:auto; white-space:nowrap;}
 .rm-line-meta time,.rm-muted {color:var(--dsw-alias-label-secondary);}
 .rm-root .rm-skill-options {list-style:none; padding:0; margin:0; max-block-size:15rem; overflow:auto;}

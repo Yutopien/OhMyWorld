@@ -181,6 +181,22 @@ function fixture(transform: (assembly: Assembly) => Assembly = assembly => assem
 const role = (sections: Assembly['sections']) => sections.find(section => section.name === 'multiagent.l2.role')?.text;
 
 describe('成员运行时', () => {
+  it('仅加入根会话所在工作区，导航写入失败仍保留可用成员', async () => {
+    const f = fixture();
+    const unrelated = vi.fn();
+    const failure = new Error('工作区不可写');
+    const attachSession = vi.fn().mockRejectedValue(failure);
+    Object.assign(f.ctx.workspaceRegistry, { list: () => [
+      { sessionIds: ['other'], attachSession: unrelated }, { sessionIds: ['root'], attachSession },
+    ] });
+    const record = member();
+    const agent = await f.runtime.create(record, f.root);
+    expect(attachSession).toHaveBeenCalledWith(record.sessionId);
+    expect(unrelated).not.toHaveBeenCalled();
+    expect(f.error).toHaveBeenCalledWith(record, failure);
+    expect(f.live.get(record.agentId)).toBe(agent);
+  });
+
   it('独立创建沿用根工作区和房间 sandbox，原生回放只记录会话血缘', async () => {
     const f = fixture();
     const record = member();

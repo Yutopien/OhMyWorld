@@ -363,6 +363,36 @@ test('creates a room from the native preset and opens it from native navigation'
   await host(page, { operation: 'action', roomId: id, action: { type: 'chat', agentId: memberId, text: message } });
   await expect.poll(() => dsh.requests.find(request => input(request) === message)?.messages.map(text).join('\n'))
     .toContain(skillName);
+
+  const second = await addMember(page, id, '记录成员', '整理讨论记录。');
+  const check = 'E2E_SECOND_MEMBER';
+  await host(page, { operation: 'action', roomId: id, action: { type: 'chat', agentId: second.agentId, text: check } });
+  await expect.poll(() => dsh.requests.some(request => input(request) === check)).toBe(true);
+  await page.reload();
+  await reopenRoom(page, title);
+  const members = await drawer(page, '成员');
+  const children = members.locator('.room-drawer-members > ul > li > ul > li');
+  await expect(children).toHaveCount(2);
+  for (const name of ['技能验收成员', second.name]) {
+    const child = children.filter({ has: page.getByRole('button', { name, exact: true }) });
+    await expect(child.getByRole('button', { name: '打开会话', exact: true })).toBeVisible();
+  }
+  const ungrouped = page.locator('[data-row-key="workspace:"]');
+  for (const sessionId of [id, second.sessionId, (await queryRoom(page, id)).members.find(member => member.agentId === memberId)!.sessionId]) {
+    await expect(page.locator(`[data-row-key="session:${sessionId}"]`)).toBeVisible();
+  }
+  // 隔离配置只有一个工作区，所有会话均已归组时 DSH 隐藏「未分组」。
+  await expect(ungrouped).toHaveCount(0);
+  if (process.env.ROOM_NAV_SCREENSHOT) await page.screenshot({ path: process.env.ROOM_NAV_SCREENSHOT });
+  await expect(page.locator('[data-row-key^="session:"]')).toHaveCount(3);
+  await room(page).getByRole('button', { name: '房间设置', exact: true }).click();
+  const participation = room(page).locator('input[name="hostParticipates"]');
+  await expect(participation).not.toBeChecked();
+  for (const enabled of [true, false]) {
+    await participation.setChecked(enabled);
+    await room(page).getByRole('button', { name: '保存模式设置', exact: true }).click();
+    await expect.poll(async () => (await queryRoom(page, id)).configSnapshot.hostParticipates).toBe(enabled);
+  }
 });
 
 test('delivers a roundtable mention and preserves the broadcast text', async ({ page, dsh }) => {
@@ -487,6 +517,7 @@ test('runs a supervisor plan and gates the handoff between resident members', as
   dsh.script = async request => {
     if (!submitted && input(request) === supervisorPrompt) {
       submitted = true;
+      expect(request.tools?.map(tool => tool.function.name)).toContain('room_finish_turn');
       return scriptedTool(request, 'plan_submit', { summary: 'E2E 完整交接计划', tasks: [
         { localId: 'prepare', ...taskDraft(approvalTask, 'E2E_PREPARE_WORK', first.agentId) },
         { localId: 'receive', ...taskDraft(downstreamTask, 'E2E_RECEIVE_WORK', second.agentId, ['prepare']) },

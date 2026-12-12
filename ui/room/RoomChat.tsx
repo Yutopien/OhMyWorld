@@ -4,7 +4,7 @@ import type { RoomAction, RoomReadView, RoomTimelineEventView, RoomTrajectoryRef
 import { roomErrorText, useRoomText } from '../room-client';
 import type { RoomClient } from '../room-client';
 import { MemberFilter } from './MemberFilter';
-import { visibleRoomEvents } from './RoomTimeline';
+import { useRoomEventFilter, visibleRoomEvents } from './RoomTimeline';
 import type { RoomMessageRenderer } from './RoomTimeline';
 
 /** 圆桌房间的聊天主界面：按时间展示所有成员发言，不要求用户再翻时间线。 */
@@ -13,7 +13,7 @@ export function RoomChat({ room, client, openTrajectory, renderMessage, badge }:
   renderMessage?: RoomMessageRenderer | undefined; badge?: ReactNode;
 }) {
   const t = useRoomText();
-  const [showRoomEvents, setShowRoomEvents] = useState(false);
+  const { controls, kinds } = useRoomEventFilter();
   const [message, setMessage] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [deciding, setDeciding] = useState(false);
@@ -23,8 +23,7 @@ export function RoomChat({ room, client, openTrajectory, renderMessage, badge }:
   const readOnly = room.status === 'archived' || room.mode === 'debate';
   const members = useMemo(() => new Map([...room.nodes, ...room.members].map(member => [member.agentId, member])),
     [room.nodes, room.members]);
-  const shown = useMemo(() => visibleRoomEvents(room, showRoomEvents), [room, showRoomEvents]);
-  const visible = useMemo(() => shown.filter(event => event.text?.trim() || event.sourceTable !== 'session'), [shown]);
+  const visible = useMemo(() => visibleRoomEvents(room, kinds), [room, kinds]);
 
   // 新消息到达时贴到底部；用户主动上翻查看历史时不强行拉回。
   useEffect(() => {
@@ -76,8 +75,7 @@ export function RoomChat({ room, client, openTrajectory, renderMessage, badge }:
       <span className="rm-chat-badge">{badge}</span>
       {room.status === 'archived' && <button type="button" onClick={() => void change({ type: 'restoreRoom' })}>{t('恢复房间')}</button>}
       <MemberFilter room={room} readOnly={readOnly} change={change} />
-      <label className="rm-chat-toggle"><input type="checkbox" checked={showRoomEvents}
-        onChange={event => setShowRoomEvents(event.currentTarget.checked)} />{t('显示房间事件')}</label>
+      {controls}
     </div>
     {failure && <p role="alert">{failure}</p>}
     {visible.length === 0 && <p className="rm-muted">{t('还没有房间消息')}</p>}

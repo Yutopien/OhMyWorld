@@ -327,7 +327,7 @@ function roomEnvironment(room: RoomRecord): RuntimeRoomEnvironment {
   if (!workingDirectory || (sandbox !== 'read-only' && sandbox !== 'workspace-write' && sandbox !== 'danger-full-access')) {
     throw new Error('房间缺少已核验的工作区或 sandbox 策略');
   }
-  return { workingDirectory, sandbox, modePrompt: modePrompt[room.mode] };
+  return { workingDirectory, sandbox, mode: room.mode, modePrompt: modePrompt[room.mode] };
 }
 
 function nativeMessage(text: string, source: object = { kind: 'user' }, messageId: string = randomUUID()): RoomNativeMessage {
