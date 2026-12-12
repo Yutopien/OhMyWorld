@@ -110,7 +110,7 @@ describe('DSH bundle 构建产物', () => {
     expect(Buffer.byteLength(icon)).toBeLessThan(256 * 1024);
   });
 
-  it('bundle 组装独立房间账本，房间预设同时挂载 JSONL 持久化和检查点策略', () => {
+  it('bundle 组装独立房间账本，并挂载原生会话持久化、压缩和技能组件', () => {
     expect(manifest.files).toEqual(expect.arrayContaining(['dist', 'cordis.patch.yml', 'locale', 'templates']));
     const patch = parseDocument(readFileSync(join(bundleRoot, manifest.dsh.bundle.patch), 'utf8'), {
       customTags: [{ tag: 'tag:yaml.org,2002:js', resolve: (value: string) => value }],
@@ -139,6 +139,8 @@ describe('DSH bundle 构建产物', () => {
           config: {
             id: 'multiagent-room',
             plugins: [
+              { id: 'skill-filesystem', name: '@deepseek-ai/dsh-skill-filesystem' },
+              { id: 'tool-skill', name: '@deepseek-ai/dsh-tool-skill' },
               {
                 name: 'cordis:group',
                 group: true,

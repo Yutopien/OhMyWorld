@@ -5,6 +5,7 @@ import {
 } from '../state-machines';
 import type { TaskState, TaskStatus } from '../state-machines';
 import type { LedgerExpectedVersion, LedgerReader, LedgerTransaction, RunLedger } from '../storage';
+import { ROOM_ADVANCED_DEFAULTS } from '../types';
 import type {
   AgentRecord, ApprovalRecord, CheckpointRecord, JsonValue, PipelineNode, PipelineRecord, PipelineRunRecord,
   PipelineStepRecord, RoomRecord, RunRecord, TaskRecord,
@@ -262,13 +263,17 @@ export class TaskManager {
     return rootTask ? collect([rootTask]) : [];
   }
 
-  /** 建立任务，有负责人时在同一次提交中追加首派消息。 */
-  async createTask(scope: TaskScope, actor: TaskActor, input: CreateTaskInput): Promise<TaskWriteReceipt> {
+  /** 建立任务并追加首派消息，用户显式选择的临时角色技能可在同一事务中固化。 */
+  async createTask(scope: TaskScope, actor: TaskActor, input: CreateTaskInput,
+    temporaryRoleSkills?: readonly string[],
+  ): Promise<TaskWriteReceipt> {
     const parsed = createInput.safeParse(input);
     if (!parsed.success) throw new TaskError('task/invalid-input', '任务字段无效');
     const request = parsed.data;
     const targetScope = { ...scope };
     const caller = { ...actor };
+    const roleSkills = caller.source === 'user' && request.execution === 'temporary-agent' &&
+      request.temporaryRoleTemplateId !== undefined && temporaryRoleSkills !== undefined ? [...temporaryRoleSkills] : undefined;
     return this.deps.ledger.transaction(tx => {
       const current = context(tx, targetScope);
       requireWritable(current);
@@ -290,6 +295,7 @@ export class TaskManager {
       }
       const task = taskRecord(targetScope, request, this.newId(), author.id,
         caller.source === 'user' ? current.root.agentId : author.id, this.now(), request.assigneeId !== undefined);
+      if (roleSkills !== undefined) task.temporaryRoleSkills = roleSkills;
       const row = (id: string) => id === task.taskId ? task : findTask(tx, targetScope, id);
       assertAcyclic(task.taskId, id => { const record = row(id); return record && parentLink(record.parentTaskId); });
       assertAcyclic(task.taskId, id => row(id)?.dependsOn);
@@ -573,8 +579,9 @@ export class TaskManager {
     const { row } = target;
     const retry = kind === 'retry';
     const count = retry ? row.retryCount : row.reworkCount;
-    const limit = retry ? graph.room.configSnapshot.retryLimit ?? 3
-      : (target.type === 'pipeline_step' ? target.node.maxReworks : undefined) ?? graph.room.configSnapshot.reworkLimit ?? 2;
+    const limit = retry ? graph.room.configSnapshot.retryLimit ?? ROOM_ADVANCED_DEFAULTS.retryLimit
+      : (target.type === 'pipeline_step' ? target.node.maxReworks : undefined) ??
+        graph.room.configSnapshot.reworkLimit ?? ROOM_ADVANCED_DEFAULTS.reworkLimit;
     const proposed = transitionTask(state, { type: 'start_new_attempt', previousAttempt: row.attempt, attempt: row.attempt + 1 });
     if (!proposed) throw new TaskError(retry ? 'task/retry-conflict' : 'task/rework-conflict', '当前状态不能开始新的执行');
     if (count >= limit) {

@@ -4,10 +4,13 @@ import { join } from 'node:path';
 import { DomainFacility } from '@deepseek-ai/dsh-storage-domain';
 import { JsonStorageBackend } from '@deepseek-ai/dsh-storage-json';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { RunCoordinator, RoomOperations, RoundtableConsensus, UserInputFanout } from '../../src/application';
+import { RunCoordinator, RoomOperations, RoundtableConsensus, RoundtableDiscussion, RoundtableScheduling, UserInputFanout } from '../../src/application';
 import { RoomMessageBus } from '../../src/bus';
 import { ApprovalManager, CompletionWriter, TaskManager } from '../../src/domain';
 import { EventHandlers } from '../../src/events';
+import type { RoomEventSource } from '../../src/events';
+import { readCompletedTurnTexts, readTurnInputSources } from '../../src/runtime';
+import type { ConsensusGenerator } from '../../src/application';
 import { RunLedger } from '../../src/storage';
 import type { AgentRecord, RoomRecord, RunRecord, TaskRecord } from '../../src/types';
 
@@ -80,12 +83,27 @@ async function fixture(options: { workerExitGate?: AgentRecord['exitGate']; mode
   const tempArchives: AgentRecord[] = [];
   const temporary = {
     create: vi.fn(async (record: AgentRecord) => { tempCreates.push(record); }),
-    dispatch: vi.fn(async () => ({ messageId: `temporary-dispatch-${tempCreates.length}` })),
     archive: vi.fn(async (record: AgentRecord) => { tempArchives.push(record); }),
   };
   const notices: string[] = [];
+  const sessionEvents = new Map<string, unknown[]>();
+  const followup = vi.fn<(message: unknown) => void>();
+  const nativeRoot = { id: root.agentId, session: { id: root.sessionId }, status: 'idle' as const,
+    followup, inbox: { nextStep: [], nextTurn: [], clear: vi.fn() }, model: { select: vi.fn() },
+    cancel: vi.fn(), whenIdle: async () => {},
+  };
+  const temporaryFollowup = vi.fn<(message: unknown) => void>();
+  const workerFollowup = vi.fn<(message: unknown) => void>();
+  let workerOnline = false;
   const runtime = {
-    forDelivery: async () => ({ kind: 'creating' as const }),
+    forDelivery: async (agent: AgentRecord) => {
+      if (agent.agentId === root.agentId) return { kind: 'ready' as const, agent: nativeRoot };
+      if (agent.lifecycle === 'temporary' || (workerOnline && agent.agentId === worker.agentId)) {
+        return { kind: 'ready' as const, agent: { ...nativeRoot, id: agent.agentId, session: { id: agent.sessionId },
+          followup: agent.lifecycle === 'temporary' ? temporaryFollowup : workerFollowup } };
+      }
+      return { kind: 'creating' as const };
+    },
   };
   const bus = new RoomMessageBus({
     ledger, runtime, authorize: () => true, systemBinding: request => request.to,
@@ -104,12 +122,18 @@ async function fixture(options: { workerExitGate?: AgentRecord['exitGate']; mode
   cleanups.push(async () => { await bus.close(); });
   const coordinator = new RunCoordinator({
     ledger, tasks, bus, temporary, notify: notice => { notices.push(`${notice.kind}:${notice.subjectId ?? ''}`); },
+    readTurnInputSources: (sessionId, turn) => readTurnInputSources(sessionEvents.get(sessionId) ?? [], turn),
     now: () => clock, newId,
   });
-  const operations = new RoomOperations({ ledger, completions, coordinator, publish: request => bus.publish(request), now: () => clock });
+  const operations = new RoomOperations({ ledger, completions, coordinator, publish: request => bus.publish(request),
+    model: { tasks, messages: { ledger, bus } }, now: () => clock });
+  const events = new EventHandlers({ bus, coordinator, locate: sessionId =>
+    ledger.list('agents').some(agent => agent.sessionId === sessionId) ? { roomId } : undefined });
   return {
-    workspace, ledger, room, run, root, worker, reviewer, tasks, approvals, completions, approvalWriter, bus, coordinator, operations,
-    temporary, notices, tempCreates, tempArchives,
+    workspace, ledger, room, run, root, worker, reviewer, tasks, approvals, completions, approvalWriter, bus, coordinator, operations, events,
+    temporary, notices, tempCreates, tempArchives, sessionEvents, followup, temporaryFollowup, workerFollowup,
+    bringWorkerOnline() { workerOnline = true; },
+    completionNotices() { return ledger.list('mailbox').filter(message => message.kind === 'system_notice'); },
     advance(ms: number) { clock += ms; },
     seedTask(row: TaskRecord) { return ledger.put('tasks', row); },
     async seedTaskAndClaim(row: TaskRecord, turn = 'turn-a') {
@@ -174,12 +198,17 @@ describe('Task 6.2 运行协调与任务推进', () => {
 
     await f.coordinator.onTurnEnd({ roomId, runId, sessionId: f.worker.sessionId, turn: 'wrong-turn', outcome: 'completed' });
     expect(f.dispatchRequests().filter(message => message.taskId === 'B')).toHaveLength(0);
+    expect(f.completionNotices()).toEqual([]);
 
     await f.coordinator.onTurnEnd({ roomId, runId, sessionId: f.worker.sessionId, turn: 'turn-a', outcome: 'completed' });
     expect(f.dispatchRequests().filter(message => message.taskId === 'B')).toHaveLength(1);
     await f.coordinator.onTurnEnd({ roomId, runId, sessionId: f.worker.sessionId, turn: 'turn-a', outcome: 'completed' });
     await f.coordinator.onNodeResultCommitted(scope);
+    await f.bus.flush();
     expect(f.dispatchRequests().filter(message => message.taskId === 'B')).toHaveLength(1);
+    expect(f.completionNotices()).toMatchObject([{ to: f.root.agentId, senderTurn: 'turn-a',
+      content: expect.stringContaining('任务「A」的完成结果') }]);
+    expect(f.followup).toHaveBeenCalledOnce();
   });
 
   it('结果先落库时收轮与结果回调的先后顺序不影响唯一一次派发', async () => {
@@ -213,6 +242,7 @@ describe('Task 6.2 运行协调与任务推进', () => {
     expect(f.ledger.get('tasks', 'A')).toMatchObject({ status: 'needs_review', reviewReason: 'turn_aborted' });
     expect(f.dispatchRequests().filter(message => message.taskId === 'B')).toHaveLength(0);
     expect(f.notices).toContain('turn_failed:A');
+    expect(f.completionNotices()).toEqual([]);
   });
 
   it('节点审批未通过时下游保持阻塞，批准后只派发一次', async () => {
@@ -225,6 +255,7 @@ describe('Task 6.2 运行协调与任务推进', () => {
     expect(card).toBeDefined();
     await f.coordinator.onTurnEnd({ roomId, runId, sessionId: f.worker.sessionId, turn: 'turn-a', outcome: 'completed' });
     expect(f.dispatchRequests().filter(message => message.taskId === 'B')).toHaveLength(0);
+    expect(f.completionNotices()).toMatchObject([{ to: f.root.agentId, content: expect.stringContaining('已提交') }]);
 
     await f.approvals.decide(scope, user, { approvalId: card!.approvalId, decision: 'approve' });
     await f.coordinator.onApprovalDecided(scope);
@@ -280,6 +311,7 @@ describe('Task 6.2 运行协调与任务推进', () => {
     await f.operations.completeManually(scope, 'user', { taskId: 'A', completionNote: '已核验产物', artifactsConfirmed: true });
     expect(f.ledger.get('tasks', 'A')).toMatchObject({ status: 'completed', completionSource: 'manual' });
     expect(f.dispatchRequests().filter(message => message.taskId === 'B')).toHaveLength(1);
+    expect(f.completionNotices()).toEqual([]);
   });
 
   it('顺序流水线按 A→B 交接，前序结果与匹配收轮齐备后才派下一工序', async () => {
@@ -335,6 +367,12 @@ describe('Task 6.2 运行协调与任务推进', () => {
     expect(f.ledger.get('runs', runId)?.status).toBe('completed');
     expect(f.ledger.get('pipeline_runs', runId)).toMatchObject({ status: 'completed' });
     expect(f.ledger.get('pipeline_runs', runId)?.currentStepId).toBeUndefined();
+    await f.bus.flush();
+    expect(f.completionNotices()).toMatchObject([
+      { to: f.root.agentId, correlationId: 'result-a', content: expect.stringContaining('工序「A」的完成结果') },
+      { to: f.root.agentId, correlationId: 'result-b', content: expect.stringContaining('工序「B」的完成结果') },
+    ]);
+    expect(f.followup).toHaveBeenCalledTimes(2);
   });
 
   it('用户直聊只向主控通知事实，不携带用户正文', async () => {
@@ -346,30 +384,177 @@ describe('Task 6.2 运行协调与任务推进', () => {
     expect(notice?.content).not.toContain('用户正文');
   });
 
-  it('临时执行者只创建绑定一次，跨 attempt 复用并在终局释放', async () => {
+  it('专员建临时子任务后，由同一总线派发、领取、回问、答复和汇报', async () => {
     const f = await fixture();
-    const tempTask = task('T', { status: 'pending', execution: 'temporary-agent', temporaryRolePrompt: '临时角色' });
+    f.bringWorkerOnline();
+    await f.seedTask(task('parent', { status: 'running', claimedTurn: 'create-turn' }));
+    const call = (agent: AgentRecord, turn: string, callId: string) => ({ agentId: agent.agentId, sessionId: agent.sessionId, turn, callId });
+    const { taskId } = await f.operations.createModelTask(call(f.worker, 'create-turn', 'create'), {
+      title: '核对数据', objective: '核对样本', parentTaskId: 'parent', execution: 'temporary-agent', temporaryRolePrompt: '校验员',
+      acceptance: [], writeScope: [], dependsOn: [], priority: 'normal',
+    });
+    const assigned = f.ledger.get('tasks', taskId)!;
+    const agent = f.ledger.get('agents', assigned.assigneeId!)!;
+    const assignment = f.assignment(taskId)!;
+    expect(assigned).toMatchObject({ status: 'assigned', temporaryParentAgentId: f.worker.agentId });
+    expect(agent).toMatchObject({ lifecycle: 'temporary', inRoster: false, currentTaskId: taskId, parentAgentId: f.worker.agentId,
+      skills: [], tools: { deny: ['bash', 'write'], allowTemporaryOverride: false },
+    });
+    expect(assignment).toMatchObject({ kind: 'task_assign', from: f.worker.agentId, senderSessionId: f.worker.sessionId,
+      to: agent.agentId, taskId, taskVersion: 1, deliveryMode: 'barrier' });
+    await f.bus.flush();
+    expect(f.temporaryFollowup).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      source: { kind: 'multiagent-room', messageId: assignment.messageId, runId, from: f.worker.agentId },
+      content: [{ type: 'text', text: '核对样本' }],
+    }));
+    const assignmentEvidence = f.temporaryFollowup.mock.calls[0]?.[0] as object;
+    await f.events.handle({ type: 'agent/inbox/inserted', sessionId: agent.sessionId, message: assignmentEvidence });
+    expect(f.ledger.get('tasks', taskId)?.status).toBe('assigned');
+    await f.events.handle({ type: 'agent/inbox/claimed', sessionId: agent.sessionId,
+      message: { ...assignmentEvidence, turn: 'work-turn', messageId: assignment.messageId } });
+    expect(f.ledger.get('tasks', taskId)).toMatchObject({ status: 'running', claimedTurn: 'work-turn' });
+
+    const workCall = call(agent, 'work-turn', 'question');
+    await expect(f.operations.sendModelMessage(workCall, { to: f.root.agentId, kind: 'question', content: '跨层询问' }))
+      .rejects.toMatchObject({ code: 'room/forbidden-target' });
+    const { receipt: question, conclude } = await f.operations.sendModelMessage(workCall, {
+      to: 'supervisor', kind: 'question', content: '请确认验收口径',
+    });
+    expect(conclude).toBe(true);
+    await f.events.handle({ type: 'turn/end', sessionId: agent.sessionId, turn: 'work-turn', outcome: 'completed' });
+    await f.bus.flush();
+    const questionEvidence = f.workerFollowup.mock.calls[0]?.[0];
+    expect(questionEvidence).toMatchObject({ source: { messageId: question.messageId } });
+    await f.events.handle({ type: 'agent/inbox/inserted', sessionId: f.worker.sessionId, message: questionEvidence });
+    await f.coordinator.onDeliverySignal({ kind: 'inserted', message: f.ledger.get('mailbox', question.messageId)! });
+    expect(f.ledger.get('tasks', taskId)).toMatchObject({ status: 'awaiting_reply', pendingQuestionIds: [question.messageId] });
+
+    const { receipt: reply } = await f.operations.sendModelMessage(call(f.worker, 'reply', 'reply'), {
+      to: agent.name, kind: 'notice', content: '口径已确认', correlationId: question.messageId,
+    });
+    await f.bus.flush();
+    const replyEvidence = f.temporaryFollowup.mock.lastCall?.[0] as object;
+    expect(replyEvidence).toMatchObject({ source: { messageId: reply.messageId } });
+    await f.events.handle({ type: 'agent/inbox/claimed', sessionId: agent.sessionId,
+      message: { ...replyEvidence, turn: 'continue-turn', messageId: reply.messageId } });
+    expect(f.ledger.get('tasks', taskId)).toMatchObject({ status: 'running', claimedTurn: 'continue-turn' });
+
+    const { receipt: report } = await f.operations.sendModelMessage(call(agent, 'continue-turn', 'report'), {
+      to: 'supervisor', kind: 'task_report', taskId, content: '样本已核对', payload: { summary: '核对完毕' },
+    });
+    expect(f.ledger.get('mailbox', report.messageId)?.content).toBe('样本已核对');
+    expect(f.ledger.get('reports', report.messageId)).toMatchObject({ reportId: report.messageId, taskId,
+      fromAgentId: agent.agentId, toAgentId: f.worker.agentId, summary: '核对完毕' });
+  });
+
+  it('临时执行者使用任务选定角色的技能，跨 attempt 复用并在终局释放', async () => {
+    const f = await fixture();
+    const tempTask = task('T', { status: 'pending', execution: 'temporary-agent', temporaryRoleTemplateId: 'architect',
+      temporaryRolePrompt: '临时角色', temporaryRoleSkills: ['office'],
+    });
     delete tempTask.assigneeId;
     await f.ledger.put('tasks', tempTask);
-    await f.coordinator.reconcile(scope);
+    const [first, replay] = await Promise.all([f.coordinator.reconcile(scope), f.coordinator.reconcile(scope)]);
     const bound = f.ledger.get('tasks', 'T');
     expect(bound).toMatchObject({ status: 'assigned', execution: 'temporary-agent' });
     expect(bound?.assigneeId).toBeDefined();
     expect(f.temporary.create).toHaveBeenCalledTimes(1);
     const agentId = bound!.assigneeId!;
-
-    await f.coordinator.reconcile(scope);
-    expect(f.temporary.create).toHaveBeenCalledTimes(1);
+    const temporary = f.ledger.get('agents', agentId)!;
+    const { sessionId } = temporary;
+    expect(temporary).toMatchObject({ skills: ['office'], tools: { deny: ['bash', 'write'], allowTemporaryOverride: false } });
+    const assignment = f.assignment('T')!;
+    expect(first.dispatched).toEqual([{ subjectId: 'T', agentId, messageId: assignment.messageId }]);
+    expect(replay).toEqual(first);
+    expect(f.dispatchRequests()).toHaveLength(1);
+    await f.bus.flush();
+    const evidence = f.temporaryFollowup.mock.calls[0]?.[0];
+    await f.bus.onInboxReceipt({ kind: 'claimed', sessionId, turn: 'first-attempt', evidence });
 
     await f.ledger.put('tasks', { ...bound!, status: 'ready', attempt: 2 });
-    await f.coordinator.reconcile(scope);
+    const retry = await f.coordinator.reconcile(scope);
     expect(f.temporary.create).toHaveBeenCalledTimes(1);
     expect(f.ledger.get('tasks', 'T')?.assigneeId).toBe(agentId);
+    expect(f.ledger.get('agents', agentId)?.sessionId).toBe(sessionId);
+    expect(retry.dispatched[0]?.messageId).not.toBe(assignment.messageId);
+    expect(f.dispatchRequests().map(message => message.payload?.executionAttempt)).toEqual([1, 2]);
 
     await f.ledger.put('tasks', { ...f.ledger.get('tasks', 'T')!, status: 'completed', completionSource: 'node_result' });
     expect(await f.coordinator.releaseTemporary(scope, 'T')).toBe(true);
     expect(f.temporary.archive).toHaveBeenCalledTimes(1);
     expect(f.ledger.get('agents', agentId)?.status).toBe('archived');
+  });
+
+  it.each(['create', 'publish', 'missing', 'archived'] as const)('临时执行者不可用（%s）时转待核验', async failure => {
+    const f = await fixture();
+    const row = task('T', { status: 'pending', execution: 'temporary-agent', temporaryRolePrompt: '临时角色' });
+    delete row.assigneeId;
+    if (failure === 'create') f.temporary.create.mockRejectedValueOnce(new Error('原生创建失败'));
+    if (failure === 'publish') vi.spyOn(f.bus, 'publish').mockRejectedValueOnce(new Error('消息入队失败'));
+    if (failure === 'missing' || failure === 'archived') {
+      row.assigneeId = 'previous-agent';
+      if (failure === 'archived') await f.ledger.put('agents', member(row.assigneeId, {
+        lifecycle: 'temporary', inRoster: false, status: 'archived', currentTaskId: row.taskId,
+      }));
+    }
+    await f.seedTask(row);
+    expect(await f.coordinator.reconcile(scope)).toEqual({ dispatched: [], reviewed: ['T'] });
+    expect(f.ledger.get('tasks', 'T')).toMatchObject({ status: 'needs_review', reviewReason: 'assignee_unavailable' });
+    expect(f.dispatchRequests()).toHaveLength(0);
+    expect(f.notices).toContain('assignee_unavailable:T');
+    if (row.assigneeId !== undefined) {
+      expect(f.temporary.create).not.toHaveBeenCalled();
+      expect(f.ledger.get('tasks', 'T')?.assigneeId).toBe(row.assigneeId);
+    }
+    if (failure === 'create') {
+      const attempts = f.ledger.list('agents').filter(agent => agent.lifecycle === 'temporary');
+      expect(attempts).toHaveLength(1);
+      expect(attempts[0]?.status).toBe('archived');
+      expect(attempts[0]?.currentTaskId).toBeUndefined();
+    }
+  });
+
+  it('审批通过并发布完整计划后，临时执行者继承房间快照中角色的技能', async () => {
+    const f = await fixture();
+    await f.ledger.update('rooms', roomId, room => ({ ...room,
+      configSnapshot: { ...room.configSnapshot, executionMode: 'approval-required', members: [{
+        localId: 'verification', name: '校验员', role: 'researcher',
+        promptProfile: { templateId: 'researcher', rolePrompt: '校验员' }, skills: ['office-docx'],
+      }] },
+    }));
+    const plan = await f.approvals.submitPlan(scope, { source: 'model', agentId: f.root.agentId, senderTurn: 'plan-turn' }, {
+      summary: '核对样本', tasks: [{ localId: 'verify', title: '样本复核', objective: '核对样本', execution: 'temporary-agent',
+        temporaryRoleTemplateId: 'researcher', acceptance: [], writeScope: [], dependsOn: [], priority: 'normal' }],
+    });
+    expect((await f.coordinator.reconcile(scope)).dispatched).toEqual([]);
+    expect(f.temporary.create).not.toHaveBeenCalled();
+    expect(f.ledger.list('tasks')).toHaveLength(0);
+    const approval = f.approvals.listApprovals(scope).find(card => card.gateType === 'plan_approval' && card.subjectId === plan.planId);
+    if (!approval) throw new Error('计划缺少审批记录');
+    await f.approvals.decide(scope, user, { approvalId: approval.approvalId, decision: 'approve' });
+    await f.coordinator.onApprovalDecided(scope);
+    const [published] = f.ledger.list('tasks');
+    expect(published).toMatchObject({ planId: plan.planId, temporaryParentAgentId: f.root.agentId, status: 'assigned' });
+    expect(f.temporary.create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      parentAgentId: f.root.agentId, skills: ['office-docx'], tools: { deny: ['bash', 'write'], allowTemporaryOverride: false },
+    }), f.root);
+    expect(f.dispatchRequests()).toMatchObject([{ taskId: published?.taskId, from: f.root.agentId, targetId: published?.assigneeId }]);
+  });
+
+  it('圆桌广播只投给常驻成员，临时执行者不能借广播发言', async () => {
+    const f = await fixture({ mode: 'roundtable' });
+    const agent = member('temporary', { lifecycle: 'temporary', inRoster: false, currentTaskId: 'T' });
+    await f.ledger.put('agents', agent);
+    await f.seedTask(task('T', { execution: 'temporary-agent', assigneeId: agent.agentId }));
+    const publish = (sender: AgentRecord) => f.bus.publish({
+      roomId, runId, actor: { source: 'model', agent: sender }, senderSessionId: sender.sessionId, senderTurn: 'broadcast-turn',
+      to: 'broadcast', kind: 'notice', content: '房间通知', idempotencyKey: 'broadcast',
+    });
+    await expect(publish(agent)).rejects.toMatchObject({ code: 'room/forbidden-target' });
+    const receipt = await publish(f.root);
+    expect(receipt.messageIds.map(id => f.ledger.get('mailbox', id)?.targetId).sort())
+      .toEqual([f.reviewer.agentId, f.worker.agentId].sort());
+    expect(f.temporaryFollowup).not.toHaveBeenCalled();
   });
 
   it('释放临时执行者前取消未决审批', async () => {
@@ -416,6 +601,167 @@ describe('Task 6.2 圆桌广播与共识快照', () => {
     return { ledger, root, alpha, beta };
   }
 
+  async function schedulingFixture(maxRounds = 10) {
+    const f = await roundtableFixture();
+    const root = member(roomId, { sessionId: roomId });
+    delete root.parentAgentId;
+    const charlie = member('charlie');
+    await f.ledger.transaction(tx => {
+      tx.update('agents', f.root.agentId, row => ({ ...row, status: 'archived', inRoster: false }));
+      tx.put('agents', root);
+      for (const [index, actor] of [f.beta, f.alpha, charlie].entries()) {
+        tx.put('agents', { ...actor, parentAgentId: roomId });
+        tx.put('audit', { auditId: `join-${index}`, roomId, actorId: 'user', action: 'create', targetType: 'agent',
+          targetId: actor.agentId, detail: {}, createdAt: now + index });
+      }
+      tx.put('agents', member('temp', { lifecycle: 'temporary', inRoster: false }));
+      tx.put('agents', member('archived', { status: 'archived', inRoster: false }));
+      tx.update('rooms', roomId, row => ({ ...row, configSnapshot: { ...row.configSnapshot, maxRounds } }));
+    });
+    type InboxMessage = { source: Record<string, unknown>; content: [{ text: string }] };
+    const deliveries: { sessionId: string; content: string; source: Record<string, unknown>; native?: InboxMessage }[] = [];
+    const fanout = new UserInputFanout({ ledger: f.ledger, deliver: (actor, input) => {
+      deliveries.push({ sessionId: actor.sessionId, content: input.content, source: input.source });
+    } });
+    const errors = vi.fn();
+    const onChange = vi.fn();
+    const turnEvents = new Map<string, unknown[]>();
+    const readInputs = (sessionId: string, turn: string) => readTurnInputSources(turnEvents.get(sessionId) ?? [], turn);
+    const bus: RoomMessageBus = new RoomMessageBus({ ledger: f.ledger,
+      authorize: (input): boolean => input.actor.source !== 'model' || scheduling.acceptsDiscussionMessages(input.roomId),
+      allowDelivery: (message): boolean => scheduling.allowDelivery(message),
+      systemBinding: () => undefined, dispatchCommitted: () => false, canReadReport: () => false,
+      buildContext: row => row.content, readSenderTurn: () => undefined, onError: errors,
+      runtime: { forDelivery: async actor => ({ kind: 'ready', agent: {
+        id: actor.agentId, session: { id: actor.sessionId }, status: 'idle',
+        inbox: { nextStep: [], nextTurn: [], clear: () => {} }, model: { select: () => {} },
+        cancel: () => {}, whenIdle: async () => {},
+        followup: (message: InboxMessage) => {
+          deliveries.push({ sessionId: actor.sessionId, source: message.source, content: message.content[0].text, native: message });
+        },
+      } }) },
+    });
+    cleanups.push(() => bus.close());
+    const scheduling = new RoundtableScheduling({ ledger: f.ledger, bus, fanout, onChange, onError: errors, readTurnInputSources: readInputs });
+    const unsubscribe = f.ledger.subscribe(changes => {
+      if (changes.some(change => change.table === 'agents' || change.table === 'mailbox')) scheduling.onRoomChanged(roomId);
+    });
+    cleanups.push(async () => { unsubscribe(); scheduling.close(); });
+    const tasks = new TaskManager({ ledger: f.ledger, appendAssignment: bus.append.bind(bus) });
+    const coordinator = new RunCoordinator({ ledger: f.ledger, tasks, bus, roundtableScheduling: scheduling, readTurnInputSources: readInputs });
+    const events = new EventHandlers({ bus, coordinator, locate: () => ({ roomId }), onError: errors,
+      onInboxDiscarded: (id, sessionId, evidence) => scheduling.onInboxDiscarded(id, sessionId, evidence) });
+    const end = async (sessionId: string, turn: number, source?: Record<string, unknown>, outcome: 'completed' | 'aborted' = 'completed') => {
+      turnEvents.set(sessionId, [...(turnEvents.get(sessionId) ?? []), { type: 'turn/start', data: { turn } },
+        ...(source ? [{ type: 'user/message', data: { source } }] : []), { type: 'turn/end', data: { turn, reason: { kind: outcome } } }]);
+      await events.handle({ type: 'turn/end', sessionId, turn, outcome });
+    };
+    const send = (id: string, text = '请交换意见') => scheduling.onUserInput(roomId, { originalMessageId: id, text });
+    const broadcasts = () => deliveries.filter(item => item.source.broadcast === true);
+    const completeBroadcast = async (index: number, turn: number, outcome?: 'completed' | 'aborted') => {
+      const item = broadcasts()[index]!;
+      await end(item.sessionId, turn, item.source, outcome);
+    };
+    return { ...f, root, charlie, scheduling, bus, events, end, send, broadcasts, completeBroadcast, deliveries, errors, onChange };
+  }
+
+  it('生产调度优先安排用户点名者，之后按加入顺序接续且不会被私聊或重复收轮推进', async () => {
+    const f = await schedulingFixture();
+    f.send('topic', '@alpha 请先发言');
+    f.send('topic', '重复的原生通知');
+    expect(f.broadcasts().map(item => item.sessionId)).toEqual([f.alpha.sessionId]);
+    await f.end(f.alpha.sessionId, 1, { kind: 'user' });
+    expect(f.broadcasts()).toHaveLength(1);
+    await f.completeBroadcast(0, 2);
+    expect(f.broadcasts().map(item => item.sessionId)).toEqual([f.alpha.sessionId, f.charlie.sessionId]);
+    await f.completeBroadcast(0, 2);
+    expect(f.broadcasts()).toHaveLength(2);
+    await f.completeBroadcast(1, 3);
+    await f.completeBroadcast(2, 4);
+    expect(f.broadcasts().map(item => item.sessionId)).toEqual([f.alpha.sessionId, f.charlie.sessionId, f.beta.sessionId]);
+    expect(f.broadcasts().every(item => item.content === '【广播】@alpha 请先发言' && item.source.originalMessageId === 'topic')).toBe(true);
+    expect(f.ledger.list('mailbox').every(row => row.kind === 'system_notice')).toBe(true);
+    expect(f.errors).not.toHaveBeenCalled();
+  });
+
+  it('把已提交的举手和有回执关联的定向回复交给同一调度策略', async () => {
+    const f = await schedulingFixture();
+    const hand = await f.bus.publish({ roomId, actor: { source: 'model', agent: f.charlie }, senderSessionId: f.charlie.sessionId,
+      senderTurn: '1', kind: 'notice', to: roomId, payload: { handRaise: true }, content: '我想发言', idempotencyKey: 'raise' });
+    f.send('topic');
+    expect(f.broadcasts().map(item => item.sessionId)).toEqual([f.charlie.sessionId]);
+    const reply = await f.bus.publish({ roomId, actor: { source: 'model', agent: f.root }, senderSessionId: f.root.sessionId,
+      senderTurn: '1', kind: 'question', to: f.charlie.agentId, correlationId: hand.messageId,
+      content: '请说说你的依据', idempotencyKey: 'reply' });
+    await f.end(f.root.sessionId, 1);
+    expect(f.ledger.get('mailbox', reply.messageId)?.status).toBe('queued');
+    await f.completeBroadcast(0, 2);
+    await vi.waitFor(() => expect(f.deliveries.some(item => item.source.messageId === reply.messageId)).toBe(true));
+    expect(f.broadcasts()).toHaveLength(1);
+    const input = f.deliveries.find(item => item.source.messageId === reply.messageId)!;
+    await f.events.handle({ type: 'agent/inbox/claimed', sessionId: input.sessionId,
+      message: { ...input.native, turn: 3, messageId: reply.messageId } });
+    await f.end(input.sessionId, 3, input.source);
+    expect(f.broadcasts().map(item => item.sessionId)).toEqual([f.charlie.sessionId, f.beta.sessionId]);
+    await f.completeBroadcast(1, 4);
+    await f.completeBroadcast(2, 5);
+    f.send('next');
+    expect(f.broadcasts().at(-1)?.sessionId).toBe(f.charlie.sessionId);
+    expect(f.errors).not.toHaveBeenCalled();
+  });
+
+  it('轮次上限暂停广播和定向消息，只有用户决定能继续或结束', async () => {
+    const f = await schedulingFixture(1);
+    f.send('first');
+    f.send('second');
+    expect(f.broadcasts()[0]?.sessionId).toBe(f.beta.sessionId);
+    await f.completeBroadcast(0, 1);
+    await f.completeBroadcast(1, 2);
+    await f.completeBroadcast(2, 3);
+    expect(f.scheduling.waitingForDecision(roomId)).toBe(true);
+    expect(f.broadcasts()).toHaveLength(3);
+    expect(f.onChange).toHaveBeenCalledExactlyOnceWith(roomId);
+    expect(await f.scheduling.decide(roomId, 'user', 'continue')).toBe(true);
+    expect(f.broadcasts()[3]?.source.originalMessageId).toBe('second');
+    expect(await f.scheduling.decide(roomId, 'user', 'finish')).toBe(false);
+    await f.completeBroadcast(3, 4);
+    await f.completeBroadcast(4, 5);
+    await f.completeBroadcast(5, 6);
+    expect(f.scheduling.waitingForDecision(roomId)).toBe(true);
+    const notice = await f.bus.publish({ roomId, actor: { source: 'model', agent: f.root }, senderSessionId: f.root.sessionId,
+      senderTurn: '1', kind: 'notice', to: f.alpha.agentId, content: '还有一个问题', idempotencyKey: 'waiting' });
+    f.send('unsent');
+    await f.bus.flush();
+    expect(f.ledger.get('mailbox', notice.messageId)?.status).toBe('queued');
+    expect(await f.scheduling.decide(roomId, 'user', 'finish')).toBe(true);
+    expect(f.scheduling.waitingForDecision(roomId)).toBe(false);
+    expect(f.ledger.get('mailbox', notice.messageId)?.status).toBe('discarded');
+    expect(f.ledger.list('audit')).toContainEqual(expect.objectContaining({ action: 'roundtable/finish', actorId: 'user' }));
+    await expect(f.bus.publish({ roomId, actor: { source: 'model', agent: f.root }, senderSessionId: f.root.sessionId,
+      senderTurn: '2', kind: 'notice', to: f.alpha.agentId, content: '迟到的点名', idempotencyKey: 'late' }))
+      .rejects.toMatchObject({ code: 'room/forbidden-target' });
+    f.send('new');
+    expect(f.scheduling.acceptsDiscussionMessages(roomId)).toBe(true);
+    expect(f.broadcasts().slice(6).map(item => item.source.originalMessageId)).toEqual(['new']);
+  });
+
+  it('异常收轮、原生清队列和名册移除会释放席位，终止后旧事件不能恢复待发输入', async () => {
+    const f = await schedulingFixture(1);
+    f.send('topic');
+    await f.completeBroadcast(0, 1, 'aborted');
+    const discarded = f.broadcasts()[1]!;
+    await f.events.handle({ type: 'agent/inbox/discarded', sessionId: discarded.sessionId, message: { source: discarded.source } });
+    expect(f.broadcasts().map(item => item.sessionId)).toEqual([f.beta.sessionId, f.alpha.sessionId, f.charlie.sessionId]);
+    f.send('second');
+    await f.ledger.update('agents', f.charlie.agentId, row => ({ ...row, status: 'archived', inRoster: false }));
+    expect(f.broadcasts()[3]?.sessionId).toBe(f.alpha.sessionId);
+    expect(f.scheduling.waitingForDecision(roomId)).toBe(false);
+    f.scheduling.stop(roomId);
+    await f.completeBroadcast(3, 2);
+    expect(f.broadcasts()).toHaveLength(4);
+    expect(f.errors).not.toHaveBeenCalled();
+  });
+
   it('用户广播逐成员注入原生消息，业务 mailbox 不出现用户发言', async () => {
     const f = await roundtableFixture();
     const delivered: { member: string; content: string; original: string }[] = [];
@@ -432,7 +778,179 @@ describe('Task 6.2 圆桌广播与共识快照', () => {
     expect(f.ledger.list('mailbox')).toEqual([]);
   });
 
-  it('摘要失败沿用旧快照并提醒，下一轮用累积发言重试并给所有成员同一份快照', async () => {
+  it('圆桌只为房间广播和主持人点名送出完成回执，每个回合只投递一次', async () => {
+    const f = await fixture({ mode: 'roundtable' });
+    const listeners = new Map<string, Parameters<RoomEventSource['on']>[1]>();
+    const onActivityChanged = vi.fn();
+    const detach = new EventHandlers({ bus: f.bus, coordinator: f.coordinator, onActivityChanged,
+      locate: sessionId => [f.root, f.worker, f.reviewer].some(agent => agent.sessionId === sessionId) ? { roomId } : undefined,
+    }).attach({ on(event, fn) { listeners.set(event, fn); return () => { listeners.delete(event); }; } });
+    const broadcast = { kind: 'multiagent-room', roomId, broadcast: true, originalMessageId: 'user-1' };
+    const end = (turn: number, kind = 'completed') => ({ type: 'turn/end', data: { turn, reason: { kind } } });
+    const events = (turn: number, source: object, kind?: string) => [
+      { type: 'turn/start', data: { turn } }, { type: 'user/message', data: { source } }, end(turn, kind),
+    ];
+    f.sessionEvents.set(f.worker.sessionId, [
+      ...events(1, broadcast), ...events(2, { kind: 'user' }), ...events(3, broadcast, 'aborted'),
+    ]);
+    const workerSession = { id: f.worker.sessionId };
+    const emit = listeners.get('session/event')!;
+    emit(workerSession, end(1));
+    emit(workerSession, end(1));
+    emit(workerSession, end(2));
+    emit(workerSession, end(3, 'aborted'));
+    emit({ id: f.root.sessionId }, end(1));
+    await vi.waitFor(() => expect(f.followup).toHaveBeenCalledOnce());
+    await f.bus.flush();
+    const [notice] = f.completionNotices();
+    expect(f.completionNotices()).toHaveLength(1);
+    expect(notice).toMatchObject({ to: f.root.agentId, senderSessionId: f.worker.sessionId, senderTurn: '1',
+      content: '【圆桌回合完成】worker已完成本轮发言。' });
+    expect(f.followup).toHaveBeenCalledWith(expect.objectContaining({
+      source: { kind: 'multiagent-room', messageId: notice?.messageId, from: 'orchestrator' },
+    }));
+
+    const mention = await f.bus.publish({ roomId, actor: { source: 'model', agent: f.root }, senderSessionId: f.root.sessionId,
+      senderTurn: '2', to: f.reviewer.agentId, kind: 'notice', content: '请发言', idempotencyKey: 'call-reviewer' });
+    const source = { kind: 'multiagent-room', from: f.root.agentId, messageId: mention.messageId };
+    f.sessionEvents.set(f.reviewer.sessionId, events(1, source));
+    emit({ id: f.reviewer.sessionId }, end(1));
+    await vi.waitFor(() => expect(f.followup).toHaveBeenCalledTimes(2));
+    expect(f.completionNotices()).toHaveLength(2);
+
+    listeners.get('agent/status')!({ agent: { session: { id: 'outside-room' } }, status: 'idle' });
+    listeners.get('agent/status')!({ agent: { session: workerSession }, status: 'idle' });
+    expect(onActivityChanged).toHaveBeenCalledExactlyOnceWith(roomId);
+    detach();
+    expect(listeners.size).toBe(0);
+  });
+
+  const summary = { revision: 99, settled: ['方案 A'], disputes: ['性能取舍'], stances: { alpha: '支持' } };
+
+  async function discussionFixture(generate: ConsensusGenerator) {
+    const f = await fixture({ mode: 'roundtable' });
+    const third = member('third');
+    const temporary = member('temporary', { lifecycle: 'temporary', inRoster: false });
+    await f.ledger.put('agents', third);
+    await f.ledger.put('agents', temporary);
+    let noticeId = 0;
+    const start = () => {
+      const consensus = new RoundtableConsensus({ generate, async notify(notice) {
+        await f.bus.publish({ roomId, actor: { source: 'system', actorId: 'orchestrator' }, senderSessionId: f.root.sessionId,
+          to: f.root.agentId, kind: 'system_notice', content: notice.content, idempotencyKey: `consensus-failed-${++noticeId}` });
+      } });
+      const discussion = new RoundtableDiscussion({ ledger: f.ledger, consensus,
+        async readUtterances(id) { return readCompletedTurnTexts(f.sessionEvents.get(id) ?? []); },
+      });
+      const coordinator = new RunCoordinator({ ledger: f.ledger, tasks: f.tasks, bus: f.bus, roundtable: discussion });
+      const events = new EventHandlers({ bus: f.bus, coordinator, locate: () => ({ roomId }) });
+      cleanups.push(async () => discussion.close());
+      return { discussion, events, consensus };
+    };
+    let endedAt = now;
+    const record = (speaker: AgentRecord, turn: number, text: string, options: { direct?: boolean; mixed?: boolean; abort?: boolean } = {}) => {
+      const events = f.sessionEvents.get(speaker.sessionId) ?? [];
+      events.push({ type: 'turn/start', data: { turn } }, {
+        type: 'user/message', data: { source: options.direct ? { kind: 'user' } : {
+          kind: 'multiagent-room', roomId, broadcast: true, originalMessageId: 'topic',
+        } },
+      }, ...(options.mixed ? [{ type: 'user/message', data: { source: { kind: 'user' } } }] : []),
+      { type: 'assistant/message', data: { turn, message: { content: [{ type: 'reasoning', text: '内部推理' }, { type: 'text', text }] } } },
+      { type: 'turn/end', time: ++endedAt,
+        data: { turn, reason: { kind: options.abort ? 'aborted' : 'completed' } } });
+      f.sessionEvents.set(speaker.sessionId, events);
+    };
+    const round = start();
+    const emit = (speaker: AgentRecord, turn: number) => round.events.handle({ type: 'turn/end', sessionId: speaker.sessionId, turn, outcome: 'completed' });
+    const speak = async (speaker: AgentRecord, turn: number, text: string) => { record(speaker, turn, text); await emit(speaker, turn); };
+    return { ...f, ...round, third, temporary, start, record, emit, speak };
+  }
+
+  it('四人圆桌等三个成员发言齐全，只给下一次请求注入同一份三栏', async () => {
+    const generate = vi.fn<ConsensusGenerator>(async () => summary);
+    const f = await discussionFixture(generate);
+    await f.speak(f.root, 1, '主持串场');
+    await f.speak(f.temporary, 1, '临时成员');
+    f.record(f.worker, 1, '私聊', { direct: true });
+    await f.emit(f.worker, 1);
+    f.record(f.worker, 2, '中断发言', { abort: true });
+    await f.emit(f.worker, 2);
+    f.record(f.worker, 3, '私聊与广播同时进入回合', { mixed: true });
+    await f.emit(f.worker, 3);
+    await f.speak(f.worker, 4, '方案 A');
+    await f.emit(f.worker, 4);
+    await f.speak(f.third, 1, '可落地');
+    expect(generate).not.toHaveBeenCalled();
+    expect(f.discussion.prompt(f.root)).toBe('');
+    await f.speak(f.reviewer, 1, '关注性能');
+    await vi.waitFor(() => expect(f.consensus.snapshot(roomId)?.revision).toBe(1));
+    expect(generate).toHaveBeenCalledTimes(1);
+    expect(generate.mock.calls[0]?.[0].utterances).toEqual(['worker：方案 A', 'third：可落地', 'reviewer：关注性能']);
+    const prompts = [f.root, f.worker, f.third, f.reviewer].map(agent => f.discussion.prompt(agent));
+    expect(new Set(prompts).size).toBe(1);
+    expect(JSON.parse(prompts[0]!)).toEqual({ roundtable: { consensus: { ...summary, revision: 1 } } });
+    expect(f.discussion.prompt(f.temporary)).toBe('');
+    expect(f.ledger.list('mailbox')).toEqual([]);
+  });
+
+  it('生成期间忙碌也照常收轮，失败保留旧版并通过总线通知主持人', async () => {
+    let reject: (error: Error) => void = () => {};
+    const generate = vi.fn<ConsensusGenerator>(async () => summary);
+    generate.mockImplementationOnce(async () => summary).mockImplementationOnce(() => new Promise((_, fail) => { reject = fail; }));
+    const f = await discussionFixture(generate);
+    const speakRound = async (turn: number) => {
+      for (const speaker of [f.worker, f.reviewer, f.third]) await f.speak(speaker, turn, `发言 ${turn}`);
+    };
+    await speakRound(1);
+    await vi.waitFor(() => expect(f.consensus.snapshot(roomId)?.revision).toBe(1));
+    const previous = f.discussion.prompt(f.root);
+    await speakRound(2);
+    await vi.waitFor(() => expect(generate).toHaveBeenCalledTimes(2));
+    await speakRound(3);
+    expect(generate).toHaveBeenCalledTimes(2);
+    expect(f.discussion.prompt(f.root)).toBe(previous);
+    reject(new Error('模型超时'));
+    await vi.waitFor(() => expect(f.consensus.snapshot(roomId)?.revision).toBe(2));
+    expect(generate).toHaveBeenCalledTimes(3);
+    expect(generate.mock.calls[2]?.[0]).toMatchObject({ previous: { revision: 1 }, utterances: [
+      'worker：发言 2', 'reviewer：发言 2', 'third：发言 2', 'worker：发言 3', 'reviewer：发言 3', 'third：发言 3',
+    ] });
+    expect(f.completionNotices()).toMatchObject([{ to: f.root.agentId, kind: 'system_notice', content: expect.stringContaining('下一轮将重试') }]);
+  });
+
+  it('重新装配后按原生历史重建，归档与终止丢弃已取消的生成', async () => {
+    const generate = vi.fn<ConsensusGenerator>(async () => summary);
+    const f = await discussionFixture(generate);
+    f.record(f.third, 1, '历史第三位');
+    f.record(f.worker, 1, '历史第一位');
+    f.record(f.reviewer, 1, '历史第二位');
+    await f.emit(f.reviewer, 1);
+    await vi.waitFor(() => expect(f.consensus.snapshot(roomId)?.revision).toBe(1));
+    f.discussion.close();
+    const restarted = f.start();
+    expect(restarted.discussion.prompt(f.root)).toBe('');
+    f.record(f.worker, 2, '重启后的未完整轮');
+    await restarted.events.handle({ type: 'turn/end', sessionId: f.worker.sessionId, turn: 2, outcome: 'completed' });
+    await vi.waitFor(() => expect(restarted.consensus.snapshot(roomId)?.revision).toBe(1));
+    expect(generate.mock.calls[1]?.[0].utterances).toEqual(['third：历史第三位', 'worker：历史第一位', 'reviewer：历史第二位']);
+
+    let release: (result: typeof summary) => void = () => {};
+    generate.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    await f.ledger.update('agents', f.third.agentId, row => ({ ...row, status: 'archived', inRoster: false }));
+    f.record(f.reviewer, 2, '名册调整后最后一位');
+    await restarted.events.handle({ type: 'turn/end', sessionId: f.reviewer.sessionId, turn: 2, outcome: 'completed' });
+    await vi.waitFor(() => expect(generate).toHaveBeenCalledTimes(3));
+    restarted.discussion.stop(roomId);
+    expect(generate.mock.calls[2]?.[2].aborted).toBe(true);
+    release(summary);
+    await vi.waitFor(() => expect(restarted.discussion.prompt(f.root)).toContain('"revision":1'));
+    await f.ledger.update('rooms', roomId, row => ({ ...row, status: 'archived', archivedAt: now, archivedBy: 'user' }));
+    await restarted.events.handle({ type: 'turn/end', sessionId: f.reviewer.sessionId, turn: 2, outcome: 'completed' });
+    expect(generate).toHaveBeenCalledTimes(3);
+    expect(restarted.discussion.prompt(f.root)).toBe('');
+  });
+
+  it('首次摘要失败不阻塞，下一次用累积发言生成第一版', async () => {
     const f = await roundtableFixture();
     const attempts: { previous?: { revision: number }; utterances: readonly string[] }[] = [];
     let fail = true;

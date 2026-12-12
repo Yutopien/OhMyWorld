@@ -14,3 +14,23 @@ export { RoundtableStrategy, DEFAULT_ROUND_LIMIT } from './strategies/roundtable
 export { SupervisorStrategy } from './strategies/supervisor';
 /** 顺序流水线单链校验、工序交接与返工回边。 */
 export { PipelineStrategy, validatePipeline } from './strategies/pipeline';
+
+import type { PipelineRecord } from '../types';
+import type { TopologyPipeline } from './TopologyEngine';
+
+/** 将房间账本中的流水线定义转换为调度与投递共用的只读事实。 */
+export function toTopologyPipeline(pipeline: PipelineRecord): TopologyPipeline {
+  return {
+    pipelineId: pipeline.pipelineId,
+    nodes: pipeline.nodes.map(node => ({
+      nodeId: node.nodeId, role: node.role,
+      ...(typeof node.outputContract.objective === 'string' ? { objective: node.outputContract.objective } : {}),
+      inputContract: node.inputContract,
+      outputContract: node.outputContract,
+      completionCriteria: node.completionCriteria,
+      ...(node.reworkTo === undefined ? {} : { reworkTo: node.reworkTo }),
+    })),
+    edges: pipeline.edges.map(edge => ({ from: edge.from, to: edge.to })),
+    agentBindings: { ...pipeline.agentBindings },
+  };
+}

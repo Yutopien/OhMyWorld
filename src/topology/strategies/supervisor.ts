@@ -1,3 +1,4 @@
+import { deliveryMessages } from '../TopologyEngine';
 import type {
   ArtifactReference, DeliveryPlan, DeliveryTask, MessageOutcome, SpeakerDecision, TopologyAgent, TopologyConfig,
   TopologyContext, TopologyFacts, TopologyIncomingMessage, TopologyInitResult, TopologyResult, TopologyResultSummary,
@@ -105,26 +106,23 @@ export class SupervisorStrategy implements TopologyStrategy {
           visited.add(dependencyId);
           const dependency = byId.get(dependencyId);
           if (!dependency) continue;
-          if (dependency.artifactRef) artifacts.push({ path: dependency.artifactRef, role: 'upstream' });
+          if (dependency.status === 'completed' && dependency.artifactRef) {
+            artifacts.push({ path: dependency.artifactRef, role: 'upstream' });
+          }
           collect(dependency);
         }
       };
       collect(current);
     }
 
-    const messages = (facts.events ?? [])
-      .filter(event => event.target === agentId && (event.eventType === 'message' || event.eventType === 'system'))
-      .map(event => ({
-        eventSeq: event.eventSeq,
-        kind: event.eventType === 'system' ? 'system_notice' as const : 'message' as const,
-        ...(event.contentRef === undefined ? {} : { contentRef: event.contentRef }),
-      }));
+    const messages = deliveryMessages(agentId, facts.events ?? []);
 
     const reports = (facts.reports ?? []).filter(report => report.toAgentId === agentId);
     const task: DeliveryTask | undefined = current === undefined ? undefined : {
       subjectId: current.taskId,
       title: current.title ?? current.taskId,
       objective: current.objective ?? '',
+      ...(current.taskVersion === undefined ? {} : { taskVersion: current.taskVersion }),
       status: current.status,
       attempt: current.attempt,
       writeScope: current.writeScope,

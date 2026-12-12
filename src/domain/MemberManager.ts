@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { RoomMemberView } from '../contracts';
-import { tableSchemas } from '../types';
+import { ROOM_ADVANCED_DEFAULTS, tableSchemas } from '../types';
 import type { AgentRecord, AuditRecord, BudgetConfig, JsonObject, ModelReference, RoomRecord } from '../types';
 
 /** 身份由调用入口传入，不能由模型参数指定。 */
@@ -40,6 +40,8 @@ export interface UpdateMemberConfigInput {
 export interface ResolvedMemberRole {
   readonly role: string;
   readonly rolePrompt: string;
+  /** 角色模板的默认技能，以显式成员配置为准。 */
+  readonly skills?: readonly string[];
 }
 
 export type MemberConfigPolicy = 'next-turn' | 'idle-rebuild';
@@ -161,6 +163,7 @@ function modelForCreation(input: CreateMemberInput, fallback: ModelReference): M
 }
 
 function checkBudget(room: RoomRecord, budget?: BudgetConfig): void {
+  if (room.budget.limit === 0) return;
   const usage = room.tokenUsage;
   const used = usage ? usage.uncachedInputTokens + usage.cacheReadTokens + usage.cacheWriteTokens + usage.outputTokens : 0;
   const remaining = room.budget.limit - used;
@@ -247,7 +250,7 @@ export class MemberManager {
       const member = validateRecord({
         ...model, roomId, agentId, sessionId: agentId, name, role: resolved.role ?? name,
         parentAgentId: parent.agentId, lifecycle: 'resident', inRoster: true, status: 'creating',
-        promptProfile: resolved.promptProfile, tools, skills: [...request.skills ?? []], exitGate: 'none',
+        promptProfile: resolved.promptProfile, tools, skills: [...(request.skills ?? resolved.skills ?? [])], exitGate: 'none',
         ...(budget === undefined ? {} : { budget }),
       });
       await this.deps.validateModel(model);
@@ -362,7 +365,7 @@ export class MemberManager {
       (member.inRoster || (member.lifecycle === 'temporary' && member.status !== 'orphaned')))) {
       throw new MemberError('duplicate-name', '房间内已有同名成员');
     }
-    if (depthOf(parent, root, members) + 1 > (room.configSnapshot.maxDepth ?? 2)) {
+    if (depthOf(parent, root, members) + 1 > (room.configSnapshot.maxDepth ?? ROOM_ADVANCED_DEFAULTS.maxDepth)) {
       throw new MemberError('depth-limit', '成员超出房间允许的最大深度');
     }
     if (room.configSnapshot.maxMembers !== undefined &&
@@ -387,6 +390,7 @@ export class MemberManager {
   private async resolveRole(room: RoomRecord, templateId: string | undefined, prompt: string | undefined): Promise<{
     role?: string;
     promptProfile: AgentRecord['promptProfile'];
+    skills?: readonly string[];
   }> {
     if (templateId !== undefined && !templateId.trim()) throw new MemberError('invalid-role', '角色模板标识不能为空');
     const template = templateId === undefined ? undefined : await this.deps.resolveRole(room, templateId);
@@ -395,6 +399,7 @@ export class MemberManager {
     if (!rolePrompt?.trim()) throw new MemberError('invalid-role', '须选择角色模板或填写角色提示词');
     return {
       ...(template ? { role: template.role } : {}),
+      ...(template?.skills === undefined ? {} : { skills: template.skills }),
       promptProfile: { rolePrompt, ...(templateId === undefined ? {} : { templateId }) },
     };
   }

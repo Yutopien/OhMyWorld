@@ -6,12 +6,14 @@ import { createServer } from 'node:http';
 import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { expect, test as base, type Locator, type Page } from '@playwright/test';
-import type { RoomHostRequest, RoomHostResult } from '../../src/contracts/room-actions';
+import type { RoomHostRequest, RoomHostResult, RoomSkillOption } from '../../src/contracts';
 import type { RoomReadView } from '../../src/contracts/room-views';
 
 const provider = 'room-release';
 const model = 'room-release-model';
 const modelName = 'DSH Release Test';
+const summaryModel = 'room-release-summary';
+const summaryModelName = 'DSH Roundtable Summary';
 const hostPath = '/api/multiagent-room';
 const broadcast = 'E2E_ROUNDTABLE\n请核对原句：甲，乙。';
 const mention = 'E2E_MENTION';
@@ -36,6 +38,7 @@ interface ModelMessage {
 }
 
 interface ModelRequest {
+  model: string;
   messages: ModelMessage[];
   tools?: { function: { name: string } }[];
 }
@@ -108,7 +111,7 @@ class DshWeb {
       if ('hold' in answer) return;
       const id = `dsh-release-${this.requests.indexOf(request)}`;
       const chunk = (delta: object, finishReason: string | null, usage?: object) => ({
-        id, object: 'chat.completion.chunk', created: 1, model,
+        id, object: 'chat.completion.chunk', created: 1, model: request.model,
         choices: usage ? [] : [{ index: 0, delta, finish_reason: finishReason }], ...(usage && { usage }),
       });
       const completion = 'tool' in answer ? {
@@ -155,7 +158,7 @@ class DshWeb {
       { id: 'llm-deepseek-account', disabled: true },
       { id: 'llm-pi-ai', config: { providers: { [provider]: {
         api: 'openai-completions', apiKeyEnv: 'DSH_RELEASE_MODEL_KEY', displayName: modelName,
-        baseURL: `http://127.0.0.1:${address.port}/v1`, models: [{ id: model, name: modelName }],
+        baseURL: `http://127.0.0.1:${address.port}/v1`, models: [{ id: model, name: modelName }, { id: summaryModel, name: summaryModelName }],
       } } } },
     ]));
     const testEnv = { ...this.runtime.env, DSH_HOME: this.releaseHome, DSH_AGENTS_HOME: join(this.releaseHome, 'agents'),
@@ -261,6 +264,7 @@ async function createRoom(page: Page, web: DshWeb, title: string, mode: Mode, op
   await form.getByLabel('房间总预算').fill(String(options.budget ?? 1_000_000));
   if (options.autonomous) await form.getByLabel('执行模式').selectOption('autonomous');
   await form.getByLabel('主控模型').selectOption({ label: `${provider} / ${modelName}` });
+  if (mode === 'roundtable') await form.getByLabel('摘要模型').selectOption({ label: `${provider} / ${summaryModelName}` });
   const creating = page.waitForResponse(response => response.url().endsWith(hostPath) && response.request().method() === 'POST' &&
     response.request().postDataJSON()?.action?.type === 'create');
   await form.getByRole('button', { name: '创建房间' }).click();
@@ -320,37 +324,157 @@ async function reopenRoom(page: Page, title: string) {
 
 test('creates a room from the native preset and opens it from native navigation', async ({ page, dsh }) => {
   const title = '发布验收：原生导航';
-  await createRoom(page, dsh, title, 'roundtable');
+  const skillName = 'room-release-skill';
+  const skillDir = join(dsh.workspace, '.agents', 'skills', skillName);
+  await mkdir(skillDir, { recursive: true });
+  await writeFile(join(skillDir, 'SKILL.md'), [
+    '---', `name: ${skillName}`, 'description: 记录发布验收数据', '---', '', '保留验收记录。',
+  ].join('\n'));
+  const id = await createRoom(page, dsh, title, 'roundtable');
+  const catalog = await host<RoomSkillOption[]>(page, { operation: 'query', roomId: id, query: { type: 'skills' } });
+  expect(catalog).toContainEqual(expect.objectContaining({
+    name: skillName, description: '记录发布验收数据', modelInvocable: true, installed: true,
+  }));
   // DSH publishes a titled, reopenable workspace row after the first native turn.
   await sendRoom(page, 'E2E_NAVIGATION_FIRST_TURN');
   await expect.poll(() => dsh.requests.some(request => input(request) === 'E2E_NAVIGATION_FIRST_TURN')).toBe(true);
+  const rootRequest = dsh.requests.find(request => input(request) === 'E2E_NAVIGATION_FIRST_TURN');
+  expect(rootRequest?.messages.map(text).join('\n')).not.toContain(skillName);
   const badge = page.getByRole('treeitem').getByTestId('multiagent-room-nav');
-  await expect(badge).toHaveText(/自由圆桌.*1.*运行中/);
+  await expect(badge).toHaveText(/自由圆桌.*1.*空闲/);
   await page.reload();
   await reopenRoom(page, title);
   await expect(room(page).getByLabel('房间消息', { exact: true })).toBeVisible();
+
+  const panel = await drawer(page, '成员');
+  await panel.getByRole('button', { name: '新建成员', exact: true }).click();
+  await panel.getByLabel('名称', { exact: true }).fill('技能验收成员');
+  await panel.getByLabel('角色提示词', { exact: true }).fill('整理验收记录。');
+  await panel.getByLabel('允许的工具（每行一项）').fill('skill');
+  const option = panel.getByRole('checkbox', { name: skillName, exact: true });
+  await expect(option).not.toBeChecked();
+  await option.check();
+  await panel.getByRole('button', { name: '创建成员', exact: true }).click();
+  await expect.poll(async () => (await queryRoom(page, id)).members.find(member => member.name === '技能验收成员')?.status).toBe('active');
+  const memberId = (await queryRoom(page, id)).members.find(member => member.name === '技能验收成员')!.agentId;
+  expect(await host(page, { operation: 'query', roomId: id, query: { type: 'memberSettings', agentId: memberId } }))
+    .toMatchObject({ skills: [skillName], tools: { deny: expect.arrayContaining(['bash', 'write']) } });
+  const message = 'E2E_CHECK_MEMBER_SKILL';
+  await host(page, { operation: 'action', roomId: id, action: { type: 'chat', agentId: memberId, text: message } });
+  await expect.poll(() => dsh.requests.find(request => input(request) === message)?.messages.map(text).join('\n'))
+    .toContain(skillName);
 });
 
 test('delivers a roundtable mention and preserves the broadcast text', async ({ page, dsh }) => {
   const id = await createRoom(page, dsh, '发布验收：圆桌', 'roundtable');
   const recipient = await addMember(page, id, '圆桌成员', 'E2E_ROUND_MEMBER');
+  await host(page, { operation: 'action', roomId: id, action: { type: 'settings', maxRounds: 3 } });
+  const firstTurn = 'E2E_ROUNDTABLE_FIRST_TURN';
+  const memberReply = 'E2E_MEMBER_ACK';
+  const rootReply = 'E2E_BROADCAST_ACK';
+  const memberMarkdown = `${memberReply}\n\n| 项目 | 结果 |\n| --- | --- |\n| 圆桌验收 | **通过** |`;
+  const completion = `【圆桌回合完成】${recipient.name}已完成本轮发言。`;
+  const settled = '验收定案：原句保留';
+  const nextTopic = '@圆桌成员 E2E_CHECK_ROUNDTABLE_PREFIX';
+  const allowMention = new AbortController();
+  const waitForBroadcastSummary = once(allowMention.signal, 'abort');
+  const total = (usage?: RoomReadView['tokenUsage']) => Object.values(usage ?? {}).reduce((sum, value) => sum + value, 0);
+  const summaryUsage = async () => {
+    const view = await queryRoom(page, id);
+    return total(view.tokenUsage) - view.members.reduce((sum, member) => sum + total(member.tokenUsage), 0);
+  };
   let mentioned = false;
-  dsh.script = request => {
-    if (input(request) === broadcast && !mentioned) {
+  dsh.script = async request => {
+    const prompt = input(request);
+    if (request.model === summaryModel) {
+      const decision = prompt.includes(memberReply) ? settled : '先交换意见';
+      return { text: JSON.stringify({ settled: [decision], disputes: [], stances: {} }), tokens: 4200 };
+    }
+    if (prompt.includes(completion)) return { text: '主持人已收到成员完成回报' };
+    if (prompt.includes(firstTurn)) return { text: 'E2E_FIRST_TURN_ACK' };
+    if (prompt === nextTopic || prompt === `【广播】${nextTopic}`) return { text: 'E2E_PREFIX_ACK' };
+    if (prompt === broadcast && !mentioned) {
       mentioned = true;
+      await waitForBroadcastSummary;
       return scriptedTool(request, 'room_message', { kind: 'notice', to: recipient.name, content: mention });
     }
-    if (input(request).includes(mention)) return { text: 'E2E_MEMBER_ACK' };
-    return { text: 'E2E_BROADCAST_ACK' };
+    if (prompt.includes(mention) || prompt === `【广播】${broadcast}`) return { text: memberMarkdown };
+    return { text: rootReply };
   };
-  await sendRoom(page, broadcast);
+  // Native DSH shows the View tabs after the first conversation turn.
+  await sendRoom(page, firstTurn);
+  const conversation = page.locator(`[data-conversation-session="${id}"]`);
+  const tabs = page.locator('[data-conversation-tabs]');
+  const roundtableTab = tabs.getByRole('tab', { name: '多智能体房间', exact: true });
+  const chatTab = tabs.getByRole('tab', { name: /^(对话|聊天|Chat)$/ });
+  await expect(chatTab).toBeVisible();
+  await roundtableTab.click();
+  const discussion = conversation.getByTestId('multiagent-roundtable-view');
+  await expect(discussion.getByRole('region', { name: '房间时间线' })).toBeVisible();
+  await expect(conversation.locator('[data-composer-seat]')).toBeHidden();
+  await discussion.getByLabel('房间消息', { exact: true }).fill(broadcast);
+  await discussion.getByRole('button', { name: '发送', exact: true }).click();
   await expect.poll(() => dsh.requests.some(request => input(request) === `【广播】${broadcast}`)).toBe(true);
+  // 等广播这一轮的摘要落账，再让主持人点名形成下一轮。
+  await expect.poll(summaryUsage).toBeGreaterThanOrEqual(4208);
+  allowMention.abort();
   await expect.poll(() => dsh.requests.some(request => input(request).includes(mention))).toBe(true);
-  await expect(room(page).getByText('请核对原句：甲，乙。', { exact: false }).first()).toBeVisible();
-  await expect(room(page).getByText(mention, { exact: false }).first()).toBeVisible();
+  const broadcastItem = discussion.getByRole('listitem').filter({ hasText: '请核对原句：甲，乙。' });
+  await expect(broadcastItem).toHaveCount(1);
+  await expect(broadcastItem.getByText('广播', { exact: true })).toBeVisible();
+  const memberItem = discussion.getByRole('listitem').filter({ hasText: memberReply }).first();
+  await expect(memberItem.locator('.rm-line-meta strong')).toHaveText(recipient.name);
+  const table = memberItem.getByRole('table');
+  await expect(table.getByRole('columnheader', { name: '结果' })).toBeVisible();
+  await expect(table.getByRole('cell', { name: '通过', exact: true })).toBeVisible();
+  await expect.poll(() => dsh.requests.some(request => input(request).includes(completion))).toBe(true);
+  const summaryRequests = () => dsh.requests.filter(request => request.model === summaryModel);
+  await expect.poll(() => summaryRequests().some(request => input(request).includes(memberReply))).toBe(true);
+  const memberSummary = summaryRequests().find(request => input(request).includes(memberReply))!;
+  expect(memberSummary.tools ?? []).toEqual([]);
+  expect(memberSummary.messages.filter(message => message.role !== 'system')).toHaveLength(1);
+  expect(input(memberSummary)).not.toContain(rootReply);
+  await expect(discussion.getByLabel('房间消息', { exact: true })).toBeDisabled();
+  await discussion.getByRole('button', { name: '继续讨论', exact: true }).click();
+  await expect(discussion.getByLabel('房间消息', { exact: true })).toBeEnabled();
+  await host(page, { operation: 'action', roomId: id, action: { type: 'settings', maxRounds: 1 } });
+  await discussion.getByLabel('房间消息', { exact: true }).fill(nextTopic);
+  await discussion.getByRole('button', { name: '发送', exact: true }).click();
+  for (const prompt of [nextTopic, `【广播】${nextTopic}`]) {
+    await expect.poll(() => dsh.requests.some(request => request.model === model && input(request) === prompt &&
+      request.messages.some(message => text(message).includes(settled)))).toBe(true);
+  }
+  await expect.poll(() => summaryRequests().some(request => input(request).includes('E2E_PREFIX_ACK'))).toBe(true);
+  await expect.poll(summaryUsage).toBeGreaterThanOrEqual(2 * 4208);
+  await discussion.getByRole('button', { name: '结束讨论', exact: true }).click();
+  await expect(discussion.getByLabel('房间消息', { exact: true })).toBeEnabled();
+  await expect(page.getByRole('treeitem').filter({ hasText: '发布验收：圆桌' }).getByTestId('multiagent-room-nav')).toHaveText(/空闲/);
+  const events = discussion.getByRole('checkbox', { name: '显示房间事件' });
+  await expect(discussion.getByText(mention, { exact: true })).toHaveCount(0);
+  await events.check();
+  await expect(discussion.getByText(mention, { exact: true })).toBeVisible();
   const timeline = (await queryRoom(page, id)).timeline;
   expect(timeline.filter(event => event.text === broadcast)).toHaveLength(1);
   expect(timeline.some(event => event.text === mention && event.target === recipient.agentId)).toBe(true);
+
+  await chatTab.click();
+  await expect(discussion).toHaveCount(0);
+  await expect(conversation.locator('[data-composer-seat]')).toBeVisible();
+  await expect(conversation.getByText(rootReply, { exact: true })).toBeVisible();
+  await expect(conversation.getByText(memberReply, { exact: true })).toHaveCount(0);
+
+  await roundtableTab.click();
+  await memberItem.getByRole('button', { name: '原生轨迹', exact: true }).click();
+  await expect(page.locator(`[data-conversation-session="${recipient.sessionId}"]`)
+    .getByText(memberReply, { exact: true }).first()).toBeVisible();
+  await dsh.stop();
+  await dsh.start();
+  await page.setViewportSize({ width: 1024, height: 768 });
+  await page.goto(dsh.url);
+  await reopenRoom(page, '发布验收：圆桌');
+  await roundtableTab.click();
+  await expect(discussion.getByText(memberReply, { exact: true }).first()).toBeVisible();
+  await expect(discussion.getByLabel('房间消息', { exact: true })).toBeVisible();
 });
 
 test('runs a supervisor plan and gates the handoff between resident members', async ({ page, dsh }) => {

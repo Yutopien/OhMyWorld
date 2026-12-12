@@ -23,7 +23,7 @@
 
 - **R-01 人工标记完成**：仅限 `needs_review` 状态的任务/工序；通过统一完成写入服务更新 `status=completed`、`completionSource=manual`、`completionNote` 并补写检查点，**严禁伪造 `node_result`、严禁触发 `node_exit` 审批、严禁调用 `exec.concludeTurn()`**[cite: 1]。
 - **R-02 / C9 权限隔离**：AI 模型工具（`room_message.task_assign`、`task_create`、`plan_submit`）的 `assigneeId` 必须是调用者直接创建的子代理（`parentAgentId`）；用户 UI 操作不受此限，可指派任意常驻成员[cite: 1]。
-- **R-03 归档与失联判定**：目标为 `archived` 或 `inRoster=false` 时直接返回 `room/unknown-target` 且不调用 `resume()`；调度派发前发现 assignee 不可用时，将任务/工序标为 `needs_review`（`assignee_unavailable`），严禁自动改派或静默跳过[cite: 1]。
+- **R-03 归档与失联判定**：目标为 `archived`、已移出常驻名单（`inRoster=false` 的常驻成员）或已释放的临时 Agent 时直接返回 `room/unknown-target` 且不调用 `resume()`；活跃临时 Agent（`lifecycle=temporary`、`status=active`，且 `currentTaskId` 绑定非终态任务）按 C18 允许其创建者与它互发指定消息，不因 `inRoster=false` 被拒。调度派发前发现 assignee 不可用时，将任务/工序标为 `needs_review`（`assignee_unavailable`），严禁自动改派或静默跳过[cite: 1]。
 - **R-04 预算警报循环**：`alert` 分支超限进入 `budgetAlertState=pending_ack`，在用户确认前按配置周期（默认 10 分钟）反复提醒，确认后置 `acknowledged` 停止提醒[cite: 1]。
 - **R-06 汇报投影**：`task_report` 写入 `mailbox` 时必须在同一逻辑事务写 `reports` 投影（`reportId = messageId`），正文与 `reworkRequest` 权威数据仅保存在 `mailbox` 中[cite: 1]。
 - **R-07 审批驳回不可逆**：`rejected` 为已决策终态，永久保留，严禁改为 `superseded`；返工后重提节点审批必须生成新 `approvalId`[cite: 1]。

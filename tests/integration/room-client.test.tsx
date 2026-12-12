@@ -77,7 +77,7 @@ describe('Web 房间使用受控 Host 契约', () => {
     expect(await screen.findByTestId('multiagent-room-create')).toBeTruthy();
   });
 
-  it('建房默认使用原生主控模型选择与推理强度', async () => {
+  it.each([0, 500])('用原生主控模型建房，房间预算为 %i', async limit => {
     const nativeModel = { provider: 'test', model: 'native', reasoningEffort: 'high' };
     const actions: RoomAction[] = [];
     const client = new RoomClient('room', async (_url, init) => {
@@ -94,10 +94,91 @@ describe('Web 房间使用受控 Host 契约', () => {
     const selector = await screen.findByLabelText<HTMLSelectElement>('主控模型');
     await within(selector).findByRole('option', { name: 'test / native' });
     expect(selector.selectedOptions[0]?.textContent).toContain('test / native');
-    fireEvent.change(screen.getByLabelText('房间总预算'), { target: { value: '500' } });
+    const budget = screen.getByLabelText<HTMLInputElement>('房间总预算');
+    expect(budget.value).toBe('0');
+    if (limit > 0) fireEvent.change(budget, { target: { value: String(limit) } });
     fireEvent.click(screen.getByRole('button', { name: '创建房间' }));
     await waitFor(() => expect(actions).toEqual([{ type: 'create', settings: { mode: 'roundtable', model: nativeModel,
-      budget: { limit: 500, policy: 'alert' } } }]));
+      budget: { limit, policy: 'alert' } } }]));
+  });
+
+  it('建房可填写五项高级设置，并和模式设置一起发给 Host', async () => {
+    const model = { provider: 'test', model: 'native' };
+    const actions: RoomAction[] = [];
+    const client = new RoomClient('room', async (_url, init) => {
+      const request = JSON.parse(String(init?.body)) as RoomHostRequest;
+      if (request.operation === 'changes') return new Response(JSON.stringify({ ok: false,
+        error: { code: 'room/setup-required', message: '当前会话尚未配置房间' } }));
+      if (request.operation === 'action') actions.push(request.action);
+      return new Response(JSON.stringify({ ok: true, value: request.operation === 'query' && request.query.type === 'models' ? [model] : [] }));
+    });
+    render(<RoomView client={client} nativeModel={model} openTrajectory={vi.fn()} />);
+    const selector = await screen.findByLabelText('主控模型');
+    await within(selector).findByRole('option', { name: 'test / native' });
+    fireEvent.change(screen.getByLabelText('协作模式'), { target: { value: 'supervisor' } });
+    fireEvent.change(screen.getByLabelText('执行模式'), { target: { value: 'autonomous' } });
+    const depth = screen.getByLabelText<HTMLInputElement>('成员层级上限');
+    expect(depth.value).toBe('2');
+    const form = screen.getByTestId('multiagent-room-create');
+    fireEvent.change(depth, { target: { value: '6' } });
+    fireEvent.submit(form);
+    expect(screen.getByRole('alert').textContent).toBe('高级设置超出允许范围，请检查输入');
+    expect(actions).toEqual([]);
+    for (const [label, value] of [['成员层级上限', '4'], ['常驻成员上限（含主控，留空不限）', '7'],
+      ['失败重试上限', '5'], ['返工上限', '1'], ['节点超时（分钟）', '45']] as const) {
+      fireEvent.change(screen.getByLabelText(label), { target: { value } });
+    }
+    fireEvent.click(screen.getByRole('button', { name: '创建房间' }));
+    await waitFor(() => expect(actions).toEqual([{ type: 'create', settings: { mode: 'supervisor', model,
+      budget: { limit: 0, policy: 'alert' },
+      config: { executionMode: 'autonomous', maxDepth: 4, maxMembers: 7, retryLimit: 5, reworkLimit: 1, timeoutMinutes: 45 },
+    } }]));
+  });
+
+  it('已建房间显示生效值，只保存改动的高级设置，并可清空人数上限', async () => {
+    const fixture = transport(room({ configSnapshot: { configVersion: 1, maxDepth: 4, maxMembers: 9, timeoutMinutes: 60 } }));
+    render(<RoomView client={fixture.client} openTrajectory={vi.fn()} />);
+    fireEvent.click(await screen.findByRole('button', { name: '房间设置' }));
+    const group = within(screen.getByRole('group', { name: '高级设置' }));
+    const members = group.getByLabelText<HTMLInputElement>('常驻成员上限（含主控，留空不限）');
+    expect(members.value).toBe('9');
+    expect(group.getByLabelText<HTMLInputElement>('成员层级上限').value).toBe('4');
+    expect(group.getByLabelText<HTMLInputElement>('返工上限').value).toBe('2');
+    expect(group.getByLabelText<HTMLInputElement>('失败重试上限').value).toBe('3');
+    expect(group.getByLabelText<HTMLInputElement>('节点超时（分钟）').value).toBe('60');
+    const save = group.getByRole('button', { name: '保存高级设置' });
+    fireEvent.click(save);
+    expect(fixture.recorded).toEqual([]);
+    fireEvent.change(members, { target: { value: '' } });
+    fireEvent.change(group.getByLabelText('节点超时（分钟）'), { target: { value: '20' } });
+    fireEvent.click(save);
+    await screen.findByText('已保存高级设置');
+    expect(fixture.recorded).toEqual([{ type: 'settings', maxMembers: null, timeoutMinutes: 20 }]);
+  });
+
+  it.each([room({ status: 'archived' }), room({ mode: 'debate' })])('只读房间展示高级设置但禁用写入', async readOnly => {
+    const fixture = transport(readOnly);
+    render(<RoomView client={fixture.client} openTrajectory={vi.fn()} />);
+    fireEvent.click(await screen.findByRole('button', { name: '房间设置' }));
+    const group = screen.getByRole<HTMLFieldSetElement>('group', { name: '高级设置' });
+    expect(group.disabled).toBe(true);
+    expect(within(group).queryByRole('button', { name: '保存高级设置' })).toBeNull();
+    expect(fixture.recorded).toEqual([]);
+  });
+
+  it.each([['继续讨论', 'continue'], ['结束讨论', 'finish']] as const)('达到圆桌轮次上限时用户可%s', async (label, decision) => {
+    const fixture = transport(room({ roundtableWaiting: true }), view => ({ ...view, roundtableWaiting: false }));
+    render(<RoomView client={fixture.client} openTrajectory={vi.fn()} surface="roundtable" />);
+    const composer = await screen.findByRole('button', { name: '发送' });
+    const form = composer.closest('form')!;
+    expect(screen.getByTestId('multiagent-room-nav').textContent).toContain('等待轮次决定');
+    expect(within(form).getByLabelText<HTMLTextAreaElement>('房间消息').disabled).toBe(true);
+    fireEvent.click(within(form).getByRole('button', { name: label }));
+    expect(within(form).getByRole<HTMLButtonElement>('button', { name: '继续讨论' }).disabled).toBe(true);
+    expect(within(form).getByRole<HTMLButtonElement>('button', { name: '结束讨论' }).disabled).toBe(true);
+    await waitFor(() => expect(fixture.recorded).toEqual([{ type: 'roundtableDecision', decision }]));
+    await waitFor(() => expect(screen.getByLabelText<HTMLTextAreaElement>('房间消息').disabled).toBe(false));
+    expect(screen.queryByRole('button', { name: '结束讨论' })).toBeNull();
   });
 
   it('保留广播原话，成员筛选通过房间设置记忆', async () => {
@@ -186,7 +267,7 @@ describe('Web 房间使用受控 Host 契约', () => {
     expect(within(banner).getByText('125 / 100 tokens')).toBeTruthy();
     fireEvent.click(within(banner).getByRole('button', { name: '提高预算' }));
     const newLimit = within(banner).getByRole('spinbutton', { name: '新预算' });
-    expect(newLimit.getAttribute('min')).toBe('126');
+    expect(newLimit.getAttribute('min')).toBe('0');
     fireEvent.change(newLimit, { target: { value: '200' } });
     fireEvent.click(within(banner).getByRole('button', { name: '保存预算' }));
     await waitFor(() => expect(fixture.recorded).toEqual([{ type: 'raiseBudget', limit: 200 }]));
@@ -194,6 +275,21 @@ describe('Web 房间使用受控 Host 契约', () => {
     expect(fixture.recorded).toHaveLength(1);
     fireEvent.click(within(banner).getByRole('button', { name: '确认终止' }));
     await waitFor(() => expect(fixture.recorded).toEqual([{ type: 'raiseBudget', limit: 200 }, { type: 'stopForBudget' }]));
+  });
+
+  it('房间预算告警可设为不限，仍保留成员告警', async () => {
+    const fixture = transport(room({ budgetAlertState: 'pending_ack', members: [root, {
+      ...worker, budget: { limit: 20, policy: 'alert' }, budgetAlertState: 'pending_ack',
+    }] }), (state, action) => action.type === 'raiseBudget' && action.limit === 0
+      ? { ...state, budget: { ...state.budget, limit: 0 } } : state);
+    render(<RoomView client={fixture.client} openTrajectory={vi.fn()} />);
+    const banner = await screen.findByRole('region', { name: '房间总预算 预算告警' });
+    fireEvent.click(within(banner).getByRole('button', { name: '提高预算' }));
+    fireEvent.change(within(banner).getByRole('spinbutton', { name: '新预算' }), { target: { value: '0' } });
+    fireEvent.click(within(banner).getByRole('button', { name: '保存预算' }));
+    await waitFor(() => expect(screen.queryByRole('region', { name: '房间总预算 预算告警' })).toBeNull());
+    expect(screen.getByRole('region', { name: '成员乙 预算告警' })).toBeTruthy();
+    expect(fixture.recorded).toEqual([{ type: 'raiseBudget', limit: 0 }]);
   });
 
   it('归档房间可打开详情，恢复后只启用操作入口', async () => {
@@ -207,6 +303,117 @@ describe('Web 房间使用受控 Host 契约', () => {
     expect(screen.queryByRole('button', { name: '新建成员' })).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: '恢复房间' }));
     expect(await screen.findByRole('button', { name: '新建成员' })).toBeTruthy();
+    expect(fixture.recorded).toEqual([{ type: 'restoreRoom' }]);
+  });
+
+  it('房间设置需要确认才终止全部，并明确保留已送达的消息', async () => {
+    const fixture = transport(room());
+    render(<RoomView client={fixture.client} openTrajectory={vi.fn()} />);
+    fireEvent.click(await screen.findByRole('button', { name: '房间设置' }));
+    const settings = within(screen.getByRole('region', { name: '房间管理' }));
+    fireEvent.click(settings.getByRole('button', { name: '终止全部' }));
+    expect(settings.getByText('会终止房间内的运行，保留已经送达的待处理消息。')).toBeTruthy();
+    expect(fixture.recorded).toEqual([]);
+    fireEvent.click(settings.getByRole('button', { name: '取消' }));
+    expect(settings.queryByRole('button', { name: '确认终止全部' })).toBeNull();
+    expect(fixture.recorded).toEqual([]);
+    fireEvent.click(settings.getByRole('button', { name: '终止全部' }));
+    fireEvent.click(settings.getByRole('button', { name: '确认终止全部' }));
+    expect(await screen.findByText('房间运行已终止')).toBeTruthy();
+    expect(fixture.recorded).toEqual([{ type: 'terminateAll' }]);
+  });
+
+  it('清队列只提交给所选成员，同一请求进行中不能重发，失败可重试', async () => {
+    const actions: RoomAction[] = [];
+    let rejectFirst: (() => void) | undefined;
+    const client = new RoomClient('room', async (_path, init) => {
+      const request = JSON.parse(String(init?.body)) as RoomHostRequest;
+      const ok = (value: unknown) => Response.json({ ok: true, value });
+      if (request.operation === 'changes') return ok({ cursor: { generation: 'host', version: 1 }, changed: false });
+      if (request.operation === 'query') return ok(request.query.type === 'room' ? room() : []);
+      actions.push(request.action);
+      if (actions.length === 1) {
+        await new Promise<void>(resolve => { rejectFirst = resolve; });
+        return Response.json({ ok: false, error: { code: 'room/internal', message: '暂时无法清空队列' } });
+      }
+      return ok(null);
+    });
+    render(<RoomView client={client} openTrajectory={vi.fn()} />);
+    fireEvent.click(await screen.findByRole('button', { name: '房间详情' }));
+    const card = within(screen.getByRole('button', { name: worker.name }).closest('article')!);
+    fireEvent.click(card.getByRole('button', { name: '清空队列' }));
+    expect(card.getByText('会停止该成员并清除其收件箱中待处理的输入。')).toBeTruthy();
+    expect(actions).toEqual([]);
+    const confirm = card.getByRole<HTMLButtonElement>('button', { name: '确认清空队列' });
+    fireEvent.click(confirm);
+    expect(confirm.disabled).toBe(true);
+    fireEvent.click(confirm);
+    expect(actions).toEqual([{ type: 'clearQueue', agentId: worker.agentId }]);
+    rejectFirst?.();
+    expect((await screen.findByRole('alert')).textContent).toBe('暂时无法清空队列');
+    fireEvent.click(confirm);
+    expect(await screen.findByText('成员队列已清空')).toBeTruthy();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(actions).toEqual(Array.from({ length: 2 }, () => ({ type: 'clearQueue', agentId: worker.agentId })));
+    expect(screen.getByTestId('multiagent-room-nav').textContent).toContain('2 人');
+  });
+
+  it('成员归档后仍能查看详情和原会话，恢复后仍在常驻名单之外', async () => {
+    const archivedWorker = { ...worker, inRoster: false, status: 'archived' } as const;
+    const fixture = transport(room(), (state, action) => {
+      if (action.type === 'archiveMember') return { ...state, members: [root], inactiveMembers: [archivedWorker] };
+      if (action.type === 'restoreMember') return { ...state, inactiveMembers: [{ ...archivedWorker, status: 'active' }] };
+      return state;
+    });
+    const openTrajectory = vi.fn();
+    render(<RoomView client={fixture.client} openTrajectory={openTrajectory} />);
+    fireEvent.click(await screen.findByRole('button', { name: '房间详情' }));
+    const rootCard = within(screen.getByRole('button', { name: root.name }).closest('article')!);
+    expect(rootCard.queryByRole('button', { name: '归档成员' })).toBeNull();
+    const workerCard = within(screen.getByRole('button', { name: worker.name }).closest('article')!);
+    fireEvent.click(workerCard.getByRole('button', { name: '归档成员' }));
+    expect(fixture.recorded).toEqual([]);
+    fireEvent.click(workerCard.getByRole('button', { name: '确认归档成员' }));
+    const archived = within(await screen.findByRole('region', { name: '已归档成员' }));
+    expect(archived.getByText(/ · 已归档 · /)).toBeTruthy();
+    expect(archived.queryByRole('button', { name: '清空队列' })).toBeNull();
+    expect(archived.queryByRole('button', { name: '移除成员' })).toBeNull();
+    fireEvent.click(archived.getByRole('button', { name: worker.name }));
+    const detail = within(screen.getByRole('complementary', { name: '成员详情' }));
+    expect(detail.getByRole('heading', { name: worker.name })).toBeTruthy();
+    expect(detail.queryByLabelText('发消息给成员')).toBeNull();
+    fireEvent.click(detail.getByRole('button', { name: '关闭成员详情' }));
+    fireEvent.click(archived.getByRole('button', { name: '打开会话' }));
+    expect(openTrajectory).toHaveBeenCalledWith({ agentId: worker.agentId, sessionId: worker.sessionId });
+    expect(screen.getByTestId('multiagent-room-nav').textContent).toContain('1 人');
+    fireEvent.click(archived.getByRole('button', { name: '恢复成员' }));
+    expect(archived.getByText('恢复成员可重新打开会话，成员仍在常驻名单之外。')).toBeTruthy();
+    fireEvent.click(archived.getByRole('button', { name: '确认恢复成员' }));
+    const outsideRoster = within(await screen.findByRole('region', { name: '名单外成员' }));
+    expect(outsideRoster.getByRole('button', { name: worker.name })).toBeTruthy();
+    expect(outsideRoster.getByRole('button', { name: '打开会话' })).toBeTruthy();
+    expect(screen.queryByRole('region', { name: '已归档成员' })).toBeNull();
+    expect(screen.getByTestId('multiagent-room-nav').textContent).toContain('1 人');
+    expect(fixture.recorded).toEqual([
+      { type: 'archiveMember', agentId: worker.agentId }, { type: 'restoreMember', agentId: worker.agentId },
+    ]);
+  });
+
+  it('整个房间归档时只显示整房恢复，正式恢复后重新使用原名单', async () => {
+    const archivedMembers = [root, worker].map(member => ({ ...member, inRoster: false, status: 'archived' as const }));
+    const initial = room({ status: 'archived', members: [], inactiveMembers: archivedMembers });
+    const fixture = transport(initial, (state, action) => action.type === 'restoreRoom' ? room() : state);
+    render(<RoomView client={fixture.client} openTrajectory={vi.fn()} />);
+    fireEvent.click(await screen.findByRole('button', { name: '房间设置' }));
+    expect(screen.queryByRole('button', { name: '终止全部' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '房间详情' }));
+    const archived = within(screen.getByRole('region', { name: '已归档成员' }));
+    expect(archived.getByRole('button', { name: worker.name })).toBeTruthy();
+    expect(archived.queryByRole('button', { name: '恢复成员' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '恢复房间' }));
+    expect(await screen.findByRole('button', { name: '新建成员' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: worker.name })).toBeTruthy();
+    expect(screen.queryByRole('region', { name: '已归档成员' })).toBeNull();
     expect(fixture.recorded).toEqual([{ type: 'restoreRoom' }]);
   });
 
@@ -230,6 +437,139 @@ describe('Web 房间使用受控 Host 契约', () => {
     fireEvent.click(screen.getByRole('button', { name: /查看消息/ }));
     fireEvent.click(screen.getByRole('button', { name: /查看关联执行/ }));
     expect(screen.getByRole('button', { name: /未知任务/ }).getAttribute('aria-expanded')).toBe('true');
+    expect(fixture.recorded).toEqual([]);
+  });
+});
+
+describe('原生会话中的自由圆桌', () => {
+  const trajectory = { agentId: worker.agentId, sessionId: worker.sessionId, eventSeq: 2 };
+  const timeline: RoomReadView['timeline'] = [
+    { eventSeq: 1, sourceId: 'room:1', sourceTable: 'session', eventType: 'user/message', actor: 'user',
+      timestamp: 1, text: '@成员乙 请先发言', broadcast: true, originalMessageId: 'message' },
+    { eventSeq: 2, sourceId: 'worker:2', sourceTable: 'session', eventType: 'assistant/message', actor: 'worker',
+      timestamp: 2, agentId: worker.agentId, role: '专员', text: '乙的观点', trajectory },
+    { eventSeq: 3, sourceId: 'run', sourceTable: 'runs', eventType: 'run/running', actor: 'system', timestamp: 3 },
+  ];
+
+  it('主区域按账本顺序显示广播与成员发言，可查看事件和跳转原生会话', async () => {
+    const fixture = transport(room({ timeline }));
+    const openTrajectory = vi.fn();
+    render(<RoomView client={fixture.client} openTrajectory={openTrajectory} surface="roundtable" />);
+    const items = within(await screen.findByRole('region', { name: '房间时间线' })).getAllByRole('listitem');
+    expect(items).toHaveLength(2);
+    expect(within(items[0]!).getByText('@成员乙 请先发言')).toBeTruthy();
+    expect(within(items[0]!).getByText('广播')).toBeTruthy();
+    expect(within(items[1]!).getByText(worker.name)).toBeTruthy();
+    expect(within(items[1]!).getByText('专员')).toBeTruthy();
+    expect(within(items[1]!).getByText('乙的观点')).toBeTruthy();
+    expect(screen.queryByRole('heading', { name: '我的房间' })).toBeNull();
+    fireEvent.click(within(items[1]!).getByRole('button', { name: '原生轨迹' }));
+    expect(openTrajectory).toHaveBeenCalledExactlyOnceWith(trajectory);
+    const events = screen.getByRole('checkbox', { name: '显示房间事件' });
+    fireEvent.click(events);
+    expect(screen.getByText('run/running')).toBeTruthy();
+    fireEvent.click(events);
+    expect(screen.queryByText('run/running')).toBeNull();
+    expect(fixture.recorded).toEqual([]);
+  });
+
+  it('圆桌聊天主视图直接展示主持人与成员的发言', async () => {
+    const fixture = transport(room({ timeline: [
+      { eventSeq: 1, sourceId: 'room:1', sourceTable: 'session', eventType: 'assistant/message', actor: 'room',
+        timestamp: 1, agentId: 'room', role: '主持', text: '主持人的串场' },
+      { eventSeq: 2, sourceId: 'worker:2', sourceTable: 'session', eventType: 'assistant/message', actor: 'worker',
+        timestamp: 2, agentId: 'worker', role: '专员', text: '成员的观点' },
+    ] }));
+    render(<RoomView client={fixture.client} openTrajectory={vi.fn()} surface="roundtable" />);
+    const region = within(await screen.findByRole('region', { name: '房间时间线' }));
+    expect(region.getByText('主持人的串场')).toBeTruthy();
+    expect(region.getByText('成员的观点')).toBeTruthy();
+    expect(region.getAllByRole('listitem')).toHaveLength(2);
+    expect(screen.getByTestId('multiagent-room-chat')).toBeTruthy();
+  });
+
+  it.each(['sidebar', 'roundtable'] as const)('%s 时间线隐藏工具过程并把原 Markdown 交给宿主', async surface => {
+    const markdown = '| 方案 | 结论 |\n| --- | --- |\n| 甲 | **通过** |';
+    const fixture = transport(room({ timeline: [
+      ...timeline.map(event => event.eventType === 'assistant/message' ? { ...event, text: markdown } : event),
+      { eventSeq: 4, sourceId: 'worker:4', sourceTable: 'session', eventType: 'tool/result', actor: 'worker',
+        timestamp: 4, agentId: worker.agentId, text: '插件原始输出' },
+      { eventSeq: 5, sourceId: 'worker:5', sourceTable: 'session', eventType: 'assistant/message', actor: 'worker',
+        timestamp: 5, agentId: worker.agentId, text: ' \n ' },
+    ] }));
+    const renderMessage = vi.fn((_text: string) => <p>宿主渲染的 Markdown</p>);
+    render(<RoomView client={fixture.client} openTrajectory={vi.fn()} surface={surface} renderMessage={renderMessage} />);
+    const region = within(await screen.findByRole('region', { name: '房间时间线' }));
+    expect(region.getByText('宿主渲染的 Markdown')).toBeTruthy();
+    expect(region.getByText('@成员乙 请先发言')).toBeTruthy();
+    expect(region.getAllByRole('listitem')).toHaveLength(2);
+    expect(renderMessage).toHaveBeenCalledExactlyOnceWith(markdown);
+    fireEvent.click(screen.getByRole('checkbox', { name: '显示房间事件' }));
+    expect(region.getAllByRole('listitem')).toHaveLength(3);
+    expect(region.getByText('run/running')).toBeTruthy();
+    expect(region.queryByText('插件原始输出')).toBeNull();
+  });
+
+  it.each(['running', 'waiting_input', 'idle'] as const)('以原生会话活动 %s 显示圆桌状态', async activity => {
+    const { client } = transport(room({
+      members: [{ ...root, activity: 'idle' }, { ...worker, activity }],
+      runs: [{ ...run([]), mode: 'roundtable' }],
+    }));
+    render(<RoomView client={client} openTrajectory={vi.fn()} surface="roundtable" />);
+    const label = { running: '运行中', waiting_input: '等待输入', idle: '空闲' }[activity];
+    expect((await screen.findByTestId('multiagent-room-nav')).textContent).toBe(`自由圆桌 · 2 人 · ${label}`);
+  });
+
+  it('沿用房间成员筛选和原有聊天动作', async () => {
+    const fixture = transport(room({ timeline }), (state, action) => action.type === 'display' && action.memberId
+      ? { ...state, configSnapshot: { ...state.configSnapshot, memberVisibility: { [action.memberId]: action.visible ?? true } } }
+      : state);
+    render(<RoomView client={fixture.client} openTrajectory={vi.fn()} surface="roundtable" />);
+    fireEvent.click(await screen.findByText('成员消息筛选'));
+    expect(screen.queryByText('只看主控')).toBeNull();
+    expect(screen.getByRole<HTMLInputElement>('checkbox', { name: worker.name }).disabled).toBe(false);
+    fireEvent.click(screen.getByRole('checkbox', { name: worker.name }));
+    await waitFor(() => expect(screen.queryByText('乙的观点')).toBeNull());
+    expect(screen.getByText('@成员乙 请先发言')).toBeTruthy();
+    const composer = screen.getByRole<HTMLTextAreaElement>('textbox', { name: '房间消息' });
+    fireEvent.change(composer, { target: { value: '  请继续讨论  ' } });
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+    await waitFor(() => expect(composer.value).toBe(''));
+    expect(fixture.recorded).toEqual([
+      { type: 'display', memberId: worker.agentId, visible: false },
+      { type: 'chat', agentId: root.agentId, text: '请继续讨论' },
+    ]);
+  });
+
+  it.each(['supervisor', 'pipeline', 'debate'] as const)('协作模式 %s 显示提示并保留原生输入区', async mode => {
+    const { client } = transport(room({ mode, timeline }));
+    render(<RoomView client={client} openTrajectory={vi.fn()} surface="roundtable" />);
+    expect(await screen.findByText('此视图仅用于自由圆桌房间')).toBeTruthy();
+    expect(screen.getByTestId('multiagent-roundtable-view').hasAttribute('data-room-composer')).toBe(false);
+    expect(screen.queryByText('乙的观点')).toBeNull();
+    expect(screen.queryByLabelText('房间消息')).toBeNull();
+  });
+
+  it('从加载转为尚未建房的提示，可单独显示 Host 权限错误', async () => {
+    const setup = new RoomClient('room', async () => new Response(JSON.stringify({ ok: false,
+      error: { code: 'room/setup-required', message: '当前会话尚未配置房间' } })));
+    const forbidden = new RoomClient('other', async () => new Response(JSON.stringify({ ok: false,
+      error: { code: 'room/forbidden', message: '无权访问' } }), { status: 403 }));
+    const view = render(<RoomView client={setup} openTrajectory={vi.fn()} surface="roundtable" />);
+    expect(screen.getByRole('status').textContent).toBe('正在读取房间');
+    expect(await screen.findByText('请在房间侧栏创建自由圆桌房间')).toBeTruthy();
+    expect(screen.queryByTestId('multiagent-room-create')).toBeNull();
+    view.rerender(<RoomView client={forbidden} openTrajectory={vi.fn()} surface="roundtable" />);
+    expect(await screen.findByRole('alert')).toBeTruthy();
+  });
+
+  it('归档的圆桌仍可查看历史，发送入口关闭', async () => {
+    const fixture = transport(room({ timeline, status: 'archived' }));
+    render(<RoomView client={fixture.client} openTrajectory={vi.fn()} surface="roundtable" />);
+    expect(await screen.findByText('乙的观点')).toBeTruthy();
+    expect(screen.getByRole('button', { name: '恢复房间' })).toBeTruthy();
+    expect(screen.queryByLabelText('房间消息')).toBeNull();
+    expect(screen.getByTestId('multiagent-roundtable-view').hasAttribute('data-room-composer')).toBe(true);
     expect(fixture.recorded).toEqual([]);
   });
 });

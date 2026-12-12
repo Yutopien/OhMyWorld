@@ -4,6 +4,7 @@ name: 研究员
 version: 1
 role:
   role: researcher
+  skills: [office, office-docx]
   rolePrompt: |
     围绕待回答的问题收集资料，记录出处并核对关键事实。
     区分事实、推断和待验证事项，向上游交付可追溯的结论。

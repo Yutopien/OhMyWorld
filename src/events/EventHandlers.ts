@@ -10,6 +10,7 @@ export type RoomNativeEvent =
   | { readonly type: 'agent/inbox/inserted' | 'agent/inbox/claimed' | 'agent/inbox/discarded';
       readonly sessionId: string; readonly message: unknown }
   | { readonly type: 'agent/created'; readonly member: AgentRecord }
+  | { readonly type: 'agent/status'; readonly sessionId: string }
   | { readonly type: 'llm/retry-started'; readonly sessionId?: string }
   | { readonly type: 'user_input'; readonly sessionId: string; readonly input: RootUserInput };
 
@@ -29,6 +30,11 @@ export interface EventHandlersOptions {
   fanout?: {
     fanoutOne(roomId: string, input: RootUserInput): Promise<unknown>;
   };
+  /** 原生清队列时向圆桌转发被丢弃的用户广播证据。 */
+  onInboxDiscarded?(roomId: string, sessionId: string, evidence: unknown): void;
+  /** 原生驱动状态变化后刷新房间活动。 */
+  onActivityChanged?: (roomId: string) => void;
+  onError?: (error: unknown) => void;
   /** 预算重算等后续订阅者。 */
   onRetryStarted?: (event: { sessionId?: string }) => void | Promise<void>;
 }
@@ -77,6 +83,7 @@ export class EventHandlers {
           ? { kind: 'claimed', sessionId: event.sessionId, turn: turnOf(event.message), evidence: event.message }
           : { kind: event.type === 'agent/inbox/inserted' ? 'inserted' : 'discarded', sessionId: event.sessionId, evidence: event.message };
         await this.options.bus.onInboxReceipt(receipt);
+        if (event.type === 'agent/inbox/discarded') this.options.onInboxDiscarded?.(location.roomId, event.sessionId, event.message);
         if (event.type === 'agent/inbox/claimed') {
           const messageId = messageIdOf(event.message);
           await this.options.coordinator.onInboxClaimed({
@@ -89,6 +96,11 @@ export class EventHandlers {
       case 'agent/created':
         this.options.bus.onAgentCreated();
         return;
+      case 'agent/status': {
+        const location = this.options.locate(event.sessionId);
+        if (location) this.options.onActivityChanged?.(location.roomId);
+        return;
+      }
       case 'llm/retry-started':
         await this.options.onRetryStarted?.(event);
         return;
@@ -105,7 +117,7 @@ export class EventHandlers {
     const subscribe = (event: string, translate: (payload: unknown, nativeEvent?: unknown) => RoomNativeEvent | undefined) => {
       const dispose = source.on(event, (payload, nativeEvent) => {
         const normalized = translate(payload, nativeEvent);
-        if (normalized) void this.handle(normalized).catch(() => {});
+        if (normalized) void this.handle(normalized).catch(error => this.options.onError?.(error));
       });
       if (typeof dispose === 'function') disposers.push(dispose);
     };
@@ -141,6 +153,12 @@ export class EventHandlers {
         return { type: kind, sessionId, message: payload.message };
       });
     }
+    subscribe('agent/status', payload => {
+      if (!isRecord(payload) || !isRecord(payload.agent) || !isRecord(payload.agent.session)) return undefined;
+      const { id } = payload.agent.session;
+      if (typeof id === 'string') return { type: 'agent/status', sessionId: id };
+      return undefined;
+    });
     subscribe('agent/created', payload => {
       if (!isRecord(payload) || !isRecord(payload.member)) return undefined;
       return { type: 'agent/created', member: payload.member as unknown as AgentRecord };

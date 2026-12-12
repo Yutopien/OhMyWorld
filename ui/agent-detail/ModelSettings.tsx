@@ -52,17 +52,21 @@ interface ModelFieldsProps {
   onChange: (value: ModelDraft) => void;
   optional?: boolean;
   disabled: boolean;
+  label?: string;
+  emptyLabel?: string;
+  showParameters?: boolean;
 }
 
-export function ModelFields({ catalog, value, onChange, optional = false, disabled }: ModelFieldsProps) {
+export function ModelFields({ catalog, value, onChange, optional = false, disabled, label = 'DSH 模型',
+  emptyLabel = optional ? '使用绑定成员的模型' : '选择模型', showParameters = true }: ModelFieldsProps) {
   const t = useRoomText();
   const unavailable = !!value.key && !catalog.models.some(model => modelKey(model) === value.key);
   const reference = unavailable ? (JSON.parse(value.key) as [string, string]).join(' / ') : '';
   return <>
-    <label>{t('DSH 模型')}
+    <label>{t(label)}
       <select value={value.key} onChange={event => onChange({ ...value, key: event.target.value })}
         disabled={disabled || catalog.loading} required={!optional}>
-        <option value="">{t(optional ? '使用绑定成员的模型' : '选择模型')}</option>
+        <option value="">{t(emptyLabel)}</option>
         {unavailable && <option value={value.key} disabled>{reference}</option>}
         {catalog.models.map(model => <option key={modelKey(model)} value={modelKey(model)}>
           {model.provider} / {model.model}{model.label && model.label !== model.model ? ` · ${model.label}` : ''}
@@ -72,7 +76,7 @@ export function ModelFields({ catalog, value, onChange, optional = false, disabl
     {catalog.error && <p role="alert">{catalog.error}</p>}
     {catalog.loading && <p role="status">{t('正在读取 DSH 模型目录')}</p>}
     {!catalog.loading && !disabled && (unavailable || !catalog.models.length) && <p>{t('模型或渠道不可用，请检查 DSH 的提供商设置。')}</p>}
-    {value.key && <>
+    {showParameters && value.key && <>
       <label>{t('推理强度')}
         <input value={value.reasoningEffort} onChange={event => onChange({ ...value, reasoningEffort: event.target.value })} disabled={disabled} />
       </label>

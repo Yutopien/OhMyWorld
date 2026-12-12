@@ -45,7 +45,11 @@ export type { JsonObject, JsonValue, TableSchema } from './schema';
 /** 房间配置、模型目录引用及四桶用量。 */
 export type { RoomMode, ModelReference, BudgetConfig, TokenUsage } from './configuration';
 export type { RoomRecord, RoomConfigSnapshot } from './rooms';
+/** 读取新旧房间生效的高级设置默认值。 */
+export { ROOM_ADVANCED_DEFAULTS } from './rooms';
 export type { AgentRecord } from './agents';
+/** 核对常驻名单或临时执行者的单任务投递资格。 */
+export { isDeliveryEligible } from './agents';
 /** 计划、任务、流水线及统一运行账本记录。 */
 export type { PlanRecord } from './plans';
 export type { TaskRecord } from './tasks';

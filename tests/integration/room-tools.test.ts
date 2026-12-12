@@ -188,6 +188,16 @@ it.each(['send_message', 'subagent', 'wait_agent', 'interrupt_agent'])('单次�
   expect(await native.call(actor('outsider'), name)).toMatchObject({ isError: false });
 });
 
+it('临时执行者即使直接调用也不能创建任务或成员', async () => {
+  const { native, ledger } = await setup();
+  const temporary = actor('temporary');
+  expect(await native.call(temporary, 'task_create', draft, true)).toMatchObject({ isError: true, error: { code: 'room/forbidden' } });
+  expect(await native.call(temporary, 'room_member_create', { name: '下级', rolePrompt: '执行' }, true))
+    .toMatchObject({ isError: true, error: { code: 'room/forbidden' } });
+  expect(ledger.list('tasks')).toHaveLength(0);
+  expect(ledger.list('agents').some(agent => agent.name === '下级')).toBe(false);
+});
+
 it('原生提问仅开放给活跃主控，关闭的原生回合不能执行房间工具', async () => {
   const { native } = await setup();
   expect(await native.call(root, 'ask_user_question')).toMatchObject({ isError: false });

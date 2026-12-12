@@ -57,6 +57,13 @@ export function checkRoomPermission(input: RoomPermissionInput): RoomPermissionR
   const toAgent = recipient !== undefined || (openDiscussion && target === 'broadcast');
   const allowed = { allowed: true } as const;
 
+  const temporarySender = sender?.lifecycle === 'temporary';
+  const temporaryTarget = recipient?.lifecycle === 'temporary';
+  // C18 在模式权限之外约束临时执行者，避免把圆桌广播或跨支路点名当作临时消息通道。
+  if ((kind === 'question' || kind === 'notice') && (temporarySender || temporaryTarget) &&
+      (temporarySender ? !toParent || temporaryTarget : !toChild)) return forbidden;
+  if ((kind === 'task_report' && temporaryTarget) || (kind === 'task_assign' && temporarySender)) return forbidden;
+
   switch (kind) {
     case 'user_input':
       return toAgent ? allowed : forbidden;

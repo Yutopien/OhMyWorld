@@ -7,6 +7,7 @@ export interface RootUserInput {
   readonly text: string;
   readonly timestamp?: number;
   readonly mentions?: readonly string[];
+  readonly replyTo?: string;
 }
 
 /** 逐成员注入的原生 UserMessage，不进入业务 mailbox 状态机。 */
@@ -28,7 +29,7 @@ export interface UserInputFanoutOptions {
   /** 读取根 Session 的用户发言；缺省时由调用方直接传入本批输入。 */
   readRootInput?: (sessionId: string) => Promise<readonly RootUserInput[] | undefined>;
   /** 把广播消息注入成员自己的原生 Session。 */
-  deliver: (member: AgentRecord, message: UserBroadcastMessage) => void | Promise<void>;
+  deliver: (member: AgentRecord, message: UserBroadcastMessage, isCurrent: () => boolean) => boolean | void | Promise<boolean | void>;
 }
 
 export class UserInputFanoutError extends Error {
@@ -61,21 +62,27 @@ export class UserInputFanout {
     const messages: UserBroadcastMessage[] = [];
     for (const input of batch) {
       for (const member of recipients) {
-        const message: UserBroadcastMessage = {
-          role: 'user',
-          content: `【广播】${input.text}`,
-          source: {
-            kind: 'multiagent-room', roomId, messageId: input.originalMessageId,
-            originalMessageId: input.originalMessageId, broadcast: true,
-          },
-          originalMessageId: input.originalMessageId,
-        };
-        await this.options.deliver(member, message);
-        messages.push(message);
-        if (!deliveredTo.includes(member.agentId)) deliveredTo.push(member.agentId);
+        const message = await this.deliverTo(member, input);
+        if (message) {
+          messages.push(message);
+          if (!deliveredTo.includes(member.agentId)) deliveredTo.push(member.agentId);
+        }
       }
     }
     return { deliveredTo, messages };
+  }
+
+  /** 把同一条用户广播送入圆桌策略选中的成员会话。 */
+  async deliverTo(member: AgentRecord, input: RootUserInput, isCurrent = () => true): Promise<UserBroadcastMessage | undefined> {
+    const message: UserBroadcastMessage = {
+      role: 'user', content: `【广播】${input.text}`,
+      source: {
+        kind: 'multiagent-room', roomId: member.roomId, messageId: input.originalMessageId,
+        originalMessageId: input.originalMessageId, broadcast: true,
+      },
+      originalMessageId: input.originalMessageId,
+    };
+    return await this.options.deliver(member, message, isCurrent) === false ? undefined : message;
   }
 
   /** 单条用户发言的广播入口，供原生事件适配层逐条调用。 */

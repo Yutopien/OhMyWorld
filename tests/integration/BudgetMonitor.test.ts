@@ -17,6 +17,7 @@ import type { RecoveryCoordinatorOptions } from '../../src/recovery';
 import { SessionReaders } from '../../src/runtime';
 import { RunLedger } from '../../src/storage';
 import type { AgentRecord, BudgetConfig, RoomRecord, RunRecord, TaskRecord, TokenUsage } from '../../src/types';
+import { RoomReadModels } from '../../src/views';
 
 const now = 1_800_000_000_000;
 const scope = { roomId: 'root', runId: 'run' };
@@ -219,6 +220,46 @@ function expectStoppedCheckpoint(ledger: RunLedger, subjectId: string) {
 }
 
 describe('Task 7.2 持久用量与预算熔断', () => {
+  it('带外摘要从独立结算样本重算四桶，只计入房间总额，重读不重复累计', async () => {
+    const f = await fixture({ limit: 0, policy: 'terminate' });
+    const durable = durableSessions(f.directory);
+    await durable.save('root', [usageEvent('assistant/message', 1, 16, 3, 2, 4)]);
+    await f.ledger.update('agents', 'root', row => ({ ...row, budget: { limit: 20, policy: 'terminate' } }));
+    const samples = [{ time: now + 2, usage: { inputTokens: 10, outputTokens: 3, cacheReadTokens: 3, cacheWriteTokens: 2 } },
+      { time: now + 3, usage: { inputTokens: 13, outputTokens: 4, cacheReadTokens: 4, cacheWriteTokens: 1 } }];
+    const start = () => new BudgetMonitor({ ledger: f.ledger, readUsage: id => durable.readers.readTokenUsage(id),
+      readRoomUsage: id => durable.readers.projectAuxiliaryUsage(id, samples), stop: async () => {},
+    });
+    const monitor = start();
+    await monitor.refreshRoom('root');
+    await expect(monitor.admitRequest('root')).rejects.toMatchObject({ code: 'budget_exhausted' });
+    await expect(monitor.admitRoomRequest('root')).resolves.toBeUndefined();
+    await start().startup();
+    expect(f.ledger.get('agents', 'root')?.tokenUsage).toEqual(buckets(11, 3, 2, 4));
+    expect(f.ledger.get('rooms', 'root')?.tokenUsage).toEqual(buckets(24, 10, 5, 11));
+    expect(durable.context.tokenMeter.measure).not.toHaveBeenCalled();
+  });
+
+  it.each(['alert', 'terminate'] as const)('房间零限额继续累计、放行模型请求并保留成员熔断（%s）', async policy => {
+    const f = await fixture({ limit: 0, policy });
+    const { monitor, notify, stop } = budgetOperations(f);
+    await f.ledger.update('agents', 'child', row => ({ ...row, budget: { limit: 20, policy: 'terminate' } }));
+    f.projections.set('root', buckets(900, 80, 15, 5));
+    f.projections.set('child', buckets(10, 4, 3, 3));
+
+    await expect(monitor.admitRequest('root')).resolves.toBeUndefined();
+    await monitor.startup();
+    await monitor.checkReminders();
+    expect(f.ledger.get('rooms', scope.roomId)?.tokenUsage).toEqual(buckets(910, 84, 18, 8));
+    expect(f.ledger.get('rooms', scope.roomId)?.budgetAlertState).toBeUndefined();
+    expect(f.ledger.get('agents', 'child')?.tokenUsage).toEqual(buckets(10, 4, 3, 3));
+    expect(stop.mock.calls.map(([agent]) => agent.agentId)).toEqual(['child']);
+    expect(notify).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ agentId: 'child' }));
+    expect(budgetAudits(f.ledger).map(audit => audit.targetType)).toEqual(['agent']);
+    await expect(monitor.admitRequest('root')).resolves.toBeUndefined();
+    await expect(monitor.admitRequest('child')).rejects.toMatchObject({ code: 'budget_exhausted' });
+  });
+
   it('模型样本替换可向下修正，重试及独立压缩仍计入完整四桶，冷热读取均使用持久日志', async () => {
     const f = await fixture();
     const native = durableSessions(f.directory);
@@ -431,7 +472,7 @@ describe('Task 7.2 持久用量与预算熔断', () => {
     expect(budgetAudits(f.ledger)).toMatchObject([{ targetType: 'agent', targetId: 'root', detail: { recipients: [], delivered: true } }]);
   });
 
-  it('用户提额后仍须手动从保留检查点继续原 attempt', async () => {
+  it.each([200, 0])('用户将房间预算改为 %i 后仍须手动从保留检查点继续原 attempt', async limit => {
     const f = await fixture({ limit: 100, policy: 'terminate' });
     const { monitor, operations, recovery, continueExecution } = recoveryFixture(f);
     const taskId = await runningTask(f.ledger, 'child');
@@ -443,12 +484,17 @@ describe('Task 7.2 持久用量与预算熔断', () => {
     await expect(recovery.act(scope, user, { type: 'retry', subjectId: taskId, attempt: 1 })).rejects.toThrow();
     expect(f.ledger.get('tasks', taskId)).toMatchObject({ status: 'needs_review', attempt: 1 });
     await expect(operations.raiseBudget(target, 'untrusted', 200)).rejects.toMatchObject({ code: 'room/forbidden' });
-    await expect(operations.raiseBudget(target, user.userId, 200)).resolves.toBe(true);
-    expect(f.ledger.get('rooms', scope.roomId)).toMatchObject({ budget: { limit: 200, policy: 'terminate' }, tokenUsage: buckets(100) });
+    await expect(operations.raiseBudget(target, user.userId, limit)).resolves.toBe(true);
+    expect(f.ledger.get('rooms', scope.roomId)).toMatchObject({ budget: { limit, policy: 'terminate' }, tokenUsage: buckets(100) });
     expect(f.ledger.get('rooms', scope.roomId)?.budgetAlertState).toBeUndefined();
     expect(f.ledger.get('tasks', taskId)).toMatchObject({ status: 'needs_review', attempt: 1 });
     expect(continueExecution).not.toHaveBeenCalled();
     await expect(monitor.admitRequest('child')).resolves.toBeUndefined();
+    const views = new RoomReadModels({ ledger: f.ledger, readSession: async id => id === 'child' ? [
+      { type: 'turn/end', seq: 18, timestamp: now - 1, data: { turn: 7, reason: { kind: 'aborted' } } },
+    ] : [] });
+    const view = await views.getRoom(scope.roomId);
+    expect(view?.recovery.find(group => group.runId === scope.runId)?.canContinue.map(item => item.execution.subjectId)).toEqual([taskId]);
 
     await expect(recovery.act(scope, user, { type: 'continue', subjectId: taskId })).resolves.toMatchObject({ continued: [taskId] });
     expect(continueExecution).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ ...scope, subjectId: taskId, attempt: 1, checkpoint }));
@@ -461,7 +507,7 @@ describe('Task 7.2 持久用量与预算熔断', () => {
     ]));
     expect(f.ledger.list('audit')).toEqual(expect.arrayContaining([
       expect.objectContaining({ action: 'budget/raise_limit', actorId: user.userId, targetId: scope.roomId,
-        detail: { previousLimit: 100, limit: 200 } }),
+        detail: { previousLimit: 100, limit } }),
       expect.objectContaining({ action: 'recovery/continue', actorId: user.userId, targetId: taskId }),
     ]));
   });

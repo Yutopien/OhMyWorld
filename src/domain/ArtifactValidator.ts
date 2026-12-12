@@ -339,9 +339,15 @@ export class ArtifactValidator {
     return { artifacts: resolveArtifacts(workspacePaths(input.workspace), input.artifacts).map(file => file.reference) };
   }
 
-  validatePipeline(input: ValidatePipelineArtifactsInput): PipelineArtifactValidation {
-    const outputRef = `${artifactDirectory(input.runId, input.stepRunId, input.nodeId)}/manifest.json`;
-    const workspace = workspacePaths(input.workspace);
+  /** 读取账本引用的已完成工序清单，沿用工作区边界和清单身份校验。 */
+  readPipelineOutput(input: Pick<ValidatePipelineArtifactsInput, 'workspace' | 'runId' | 'stepRunId' | 'nodeId' | 'attempt'>,
+    outputRef: string): PipelineArtifactValidation {
+    const { declared } = this.readManifest({ ...input, status: 'completed' }, outputRef, workspacePaths(input.workspace));
+    return { outputRef, artifacts: declared.map(file => file.reference) };
+  }
+
+  private readManifest(input: Pick<ValidatePipelineArtifactsInput, 'runId' | 'stepRunId' | 'nodeId' | 'attempt' | 'status'>,
+    outputRef: string, workspace: Workspace) {
     const manifestFile = resolveArtifact(workspace, { path: outputRef });
     if (manifestFile.reference.path !== outputRef) throw invalidArtifact('工序清单须位于本次执行的约定路径');
     const manifest = readJson(manifestFile);
@@ -350,9 +356,15 @@ export class ArtifactValidator {
       manifest.attempt !== input.attempt || manifest.status !== input.status) {
       throw invalidArtifact('工序清单与本次执行的身份或状态不一致');
     }
-
     const declared = resolveArtifacts(workspace, manifest.artifacts.map(({ path, role }) => ({ path, ...(role === undefined ? {} : { role }) })));
     if (declared.some(file => file.identity === manifestFile.identity)) throw invalidArtifact('工序清单不能声明自身为产物');
+    return { manifest, declared };
+  }
+
+  validatePipeline(input: ValidatePipelineArtifactsInput): PipelineArtifactValidation {
+    const outputRef = `${artifactDirectory(input.runId, input.stepRunId, input.nodeId)}/manifest.json`;
+    const workspace = workspacePaths(input.workspace);
+    const { manifest, declared } = this.readManifest(input, outputRef, workspace);
     for (const reported of resolveArtifacts(workspace, input.artifacts)) {
       if (!declared.some(file => sameDeclaration(file, reported))) {
         throw invalidArtifact(`上报产物未在工序清单中声明：${reported.reference.path}`);

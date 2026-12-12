@@ -9,11 +9,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { RoomOperations } from '../../src/application';
 import { RoomMessageBus } from '../../src/bus';
 import { ROOM_HOST_PATH } from '../../src/contracts/room-actions';
-import type { RoomAction, RoomChangePoll, RoomHostRequest, RoomHostResult, RoomQuery } from '../../src/contracts/room-actions';
+import type { RoomAction, RoomChangePoll, RoomCreateSettings, RoomHostRequest, RoomHostResult, RoomQuery, RoomSkillOption } from '../../src/contracts';
 import type { RoomApprovalView, RoomReadView, RoomReportDetailView, RoomTimelineEventView } from '../../src/contracts/room-views';
-import { ApprovalManager, RoomSetup, TaskManager, TemplateCatalog } from '../../src/domain';
+import { ApprovalManager, BudgetMonitor, RoomSetup, TaskManager, TemplateCatalog } from '../../src/domain';
 import { registerRoomEndpoints, RoomEndpoints } from '../../src/host-api/room-endpoints';
-import type { RoomWebContext } from '../../src/host-api/room-endpoints';
+import type { RoomHostPorts, RoomWebContext } from '../../src/host-api';
 import { MailboxReconciliation, RecoveryCoordinator } from '../../src/recovery';
 import { RunLedger } from '../../src/storage';
 import type { LedgerMessageDraft } from '../../src/storage';
@@ -119,8 +119,17 @@ async function fixture(executionMode: 'approval-required' | 'autonomous' = 'auto
     releaseTemporary: async () => false, withSchedulingLock: async <T>(_roomId: string, work: () => Promise<T>) => work(),
     recoverReadiness: async () => {}, bindFailureHandler: () => () => {},
   };
+  const monitor = new BudgetMonitor({ ledger, readUsage: async () => undefined, stop: async () => {} });
+  const resolveRole = vi.fn(async (_room: RoomRecord, templateId: string) => templateId === 'arch'
+    ? { role: 'architect', rolePrompt: '设计架构', skills: ['office', 'office-docx'] } : undefined);
+  const decideRoundtable = vi.fn(async (_roomId: string, _userId: string, _decision: 'continue' | 'finish') => false);
+  const templates = new TemplateCatalog({ store: { list: () => [], put: () => {}, remove: () => {} }, validatePipeline: () => [] });
+  const validateModel = vi.fn<ConstructorParameters<typeof RoomSetup>[0]['validateModel']>();
+  const setup = new RoomSetup({ ledger, catalog: templates, validateModel, validatePipeline: () => [], now: () => epoch });
   const operations: RoomOperations = new RoomOperations({ ledger, now: () => epoch,
-    users: { ledger, tasks, approvals, reports: bus, coordinator, directMessage: nativeMessage,
+    budget: { monitor, authorize: request => request.userId === owner.userId },
+    users: { ledger, tasks, approvals, reports: bus, coordinator, directMessage: nativeMessage, resolveRole,
+      roundtableScheduling: { decide: decideRoundtable }, validateModel: model => setup.validateModel(model),
       members: {
         create: async () => { throw new Error('该用例未装配原生建员'); },
         async remove(roomId, actor, input) {
@@ -145,20 +154,23 @@ async function fixture(executionMode: 'approval-required' | 'autonomous' = 'auto
     ] } : undefined }, runtime: { forDelivery: async () => { throw new Error('测试不触发原生投递'); },
       continueExecution: async () => ({ turn: '10' }) }, now: () => epoch,
   });
-  const templates = new TemplateCatalog({ store: { list: () => [], put: () => {}, remove: () => {} }, validatePipeline: () => [] });
-  const setup = new RoomSetup({ ledger, catalog: templates, validateModel: () => {}, validatePipeline: () => [], now: () => epoch });
   const views = new RoomReadModels({ ledger,
     readActivity: agent => agent.agentId === workerId ? { activity: 'waiting_input', lastActivityAt: epoch + 6 } : 'idle',
     readSession: async sessionId => sessionId === workerId
       ? [{ type: 'assistant/message', seq: 7, timestamp: epoch + 5, messageId: 'native-source' }] : [],
   });
-  const resolveSession = vi.fn(async (user: { userId: string }, roomId: string) => user.userId === owner.userId ||
+  const resolveSession = vi.fn<RoomHostPorts['resolveSession']>(async (user, roomId) => user.userId === owner.userId ||
     (user.userId === guest.userId && roomId === other.roomId)
-    ? { sessionId: roomId, agentId: roomId, workspace, sandbox: 'workspace-write' as const, title: '同名房间' } : undefined);
-  const endpoints = new RoomEndpoints({ ledger, views, operations, templates, setup, recovery, resolveSession });
+    ? { sessionId: roomId, agentId: roomId, workspace, sandbox: 'workspace-write', title: '同名房间' } : undefined);
+  const listSkills = vi.fn<NonNullable<RoomHostPorts['listSkills']>>(async () => [
+    { name: 'office', description: '处理办公文件', whenToUse: '办公文档', modelInvocable: true },
+    { name: 'user-guide', description: '用户命令', modelInvocable: false },
+  ]);
+  const endpoints = new RoomEndpoints({ ledger, views, operations, templates, setup, recovery, resolveSession, listSkills });
   cleanups.push(() => endpoints.close());
   return {
     ledger, approvals, endpoints, nativeArchive, nativeRestore, nativeMessage, nativeStop, nativeClear, resolveSession,
+    listSkills, resolveRole, workspace, decideRoundtable, validateModel,
     holdPublication() {
       const entered = barrier();
       const release = barrier();
@@ -193,6 +205,73 @@ function assignment(messageId: string, taskId: string, targetId = workerId): Led
 
 const forbidden = { ok: false, error: { code: 'room/forbidden' } };
 
+it('圆桌轮次决定只接受已授权用户与明确的继续或结束操作', async () => {
+  const f = await fixture();
+  const action = { type: 'roundtableDecision', decision: 'finish' } as const;
+  expect(await f.action(action)).toMatchObject({ ok: false, error: { code: 'room/lifecycle-conflict' } });
+  expect(f.decideRoundtable).not.toHaveBeenCalled();
+  await f.ledger.update('rooms', main.roomId, row => ({ ...row, mode: 'roundtable' }));
+  expect(await f.send({ roomId: main.roomId, operation: 'action', action }, guest)).toMatchObject(forbidden);
+  expect(await f.endpoints.handle(owner, { roomId: main.roomId, operation: 'action',
+    action: { type: 'roundtableDecision', decision: 'skip' } })).toMatchObject({ ok: false, error: { code: 'room/invalid-request' } });
+  expect(f.decideRoundtable).not.toHaveBeenCalled();
+  expect(await f.action(action)).toMatchObject({ ok: false, error: { code: 'room/lifecycle-conflict' } });
+  f.decideRoundtable.mockResolvedValueOnce(true);
+  expect(await f.action({ type: 'roundtableDecision', decision: 'continue' })).toEqual({ ok: true, value: { accepted: true } });
+  expect(f.decideRoundtable.mock.calls).toEqual([[main.roomId, owner.userId, 'finish'], [main.roomId, owner.userId, 'continue']]);
+});
+
+describe('v0.2.1 技能目录与临时角色', () => {
+  it('只读根 Session 的技能目录，合并本房间失效技能并拒绝越权查询', async () => {
+    const f = await fixture();
+    await f.ledger.put('agents', member(workerId, main.roomId, { parentAgentId: main.roomId, skills: ['office', 'retired-skill'] }));
+    await f.ledger.put('agents', member(reviewerId, main.roomId, { parentAgentId: main.roomId, skills: ['retired-skill'] }));
+    await f.ledger.put('agents', member(other.roomId, other.roomId, { skills: ['private-skill'] }));
+    const members = f.ledger.list('agents');
+    const cursor = await f.poll();
+    f.resolveSession.mockResolvedValueOnce({ sessionId: main.roomId, workspace: f.workspace, sandbox: 'read-only' });
+    expect(await f.query<RoomSkillOption[]>({ type: 'skills' })).toEqual([
+      { name: 'office', description: '处理办公文件', whenToUse: '办公文档', modelInvocable: true, installed: true },
+      { name: 'user-guide', description: '用户命令', modelInvocable: false, installed: true },
+      { name: 'retired-skill', description: '', modelInvocable: false, installed: false },
+    ]);
+    expect(f.resolveSession).toHaveBeenCalledWith(owner, main.roomId, 'read');
+    expect(f.listSkills).toHaveBeenCalledExactlyOnceWith({ sessionId: main.roomId, workspace: f.workspace, sandbox: 'read-only' });
+    const request = { roomId: main.roomId, operation: 'query', query: { type: 'skills' } } as const;
+    expect(await f.endpoints.handle(undefined, request)).toMatchObject(forbidden);
+    expect(await f.send(request, guest)).toMatchObject(forbidden);
+    expect(f.listSkills).toHaveBeenCalledTimes(1);
+    expect(f.ledger.list('agents')).toEqual(members);
+    expect(await f.poll(cursor.cursor)).toEqual({ cursor: cursor.cursor, changed: false });
+  });
+
+  it('建房前仅查询原生目录，不创建房间或 Agent', async () => {
+    const f = await fixture();
+    expect(await f.query<RoomSkillOption[]>({ type: 'skills' }, thirdRoomId)).toHaveLength(2);
+    expect(f.resolveSession).toHaveBeenCalledWith(owner, thirdRoomId, 'create');
+    expect(f.listSkills).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sessionId: thirdRoomId, workspace: f.workspace }));
+    expect(f.ledger.get('rooms', thirdRoomId)).toBeUndefined();
+    expect(f.ledger.get('agents', thirdRoomId)).toBeUndefined();
+  });
+
+  it('任务表单显式选角色时复制技能，即使覆盖提示词也保留技能', async () => {
+    const f = await fixture();
+    const draft: Extract<RoomAction, { type: 'createTask' }>['input'] = {
+      title: '核对', objective: '核对架构', execution: 'temporary-agent',
+      acceptance: [], writeScope: [], dependsOn: [], priority: 'normal',
+    };
+    const selected = unwrap<{ taskId: string }>(await f.action({ type: 'createTask', runId: main.runId,
+      input: { ...draft, temporaryRoleTemplateId: 'arch', temporaryRolePrompt: '复核设计稿' },
+    }));
+    const custom = unwrap<{ taskId: string }>(await f.action({ type: 'createTask', runId: main.runId,
+      input: { ...draft, temporaryRolePrompt: '自定义执行者' },
+    }));
+    expect(f.ledger.get('tasks', selected.taskId)).toMatchObject({ temporaryRolePrompt: '复核设计稿', temporaryRoleSkills: ['office', 'office-docx'] });
+    expect(f.ledger.get('tasks', custom.taskId)).not.toHaveProperty('temporaryRoleSkills');
+    expect(f.resolveRole).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('Task 8.2 房间 Host 接口', () => {
   it('隔离同工作区同名房间的预算、任务、写入、审批和轮询，并拒绝伪造来源', async () => {
     const f = await fixture();
@@ -225,6 +304,144 @@ describe('Task 8.2 房间 Host 接口', () => {
     unwrap(await f.action({ type: 'create', settings: { mode: 'roundtable', model: { provider: 'channel', model: 'model' },
       budget: { policy: 'alert', limit: 3500 } } }, thirdRoomId));
     expect(f.ledger.get('rooms', thirdRoomId)).toMatchObject({ mode: 'roundtable', title: '同名房间', budget: { limit: 3500 } });
+  });
+
+  it('建房省略总预算时默认为零，也接受显式零并保留正整数成员预算', async () => {
+    const f = await fixture();
+    const settings = { mode: 'roundtable', model: { provider: 'channel', model: 'model' } } as const;
+    const invalidRequest = { ok: false, error: { code: 'room/invalid-request' } };
+    const create = (roomId: string, limits: Pick<RoomCreateSettings, 'budget' | 'rootBudget'> = {}) =>
+      f.action({ type: 'create', settings: { ...settings, ...limits } }, roomId);
+    expect(await create('negative-room', { budget: { limit: -1, policy: 'alert' } })).toMatchObject(invalidRequest);
+    expect(await create('zero-member', { rootBudget: { limit: 0, policy: 'alert' } })).toMatchObject(invalidRequest);
+    expect(unwrap(await create(thirdRoomId))).toMatchObject({ room: { budget: { limit: 0, policy: 'alert' } } });
+    expect(unwrap(await create('zero-room', { budget: { limit: 0, policy: 'terminate' }, rootBudget: { limit: 40, policy: 'alert' } })))
+      .toMatchObject({ room: { budget: { limit: 0, policy: 'terminate' } }, root: { budget: { limit: 40 } } });
+    expect(await f.action({ type: 'raiseBudget', limit: 0, agentId: 'zero-room' }, 'zero-room')).toMatchObject(invalidRequest);
+    expect(unwrap(await f.action({ type: 'raiseBudget', limit: 75 }, 'zero-room'))).toBe(true);
+    expect(f.ledger.get('rooms', 'zero-room')?.budget).toEqual({ limit: 75, policy: 'terminate' });
+    expect(unwrap(await f.action({ type: 'raiseBudget', limit: 0 }, 'zero-room'))).toBe(true);
+    expect(f.ledger.get('rooms', 'zero-room')?.budget).toEqual({ limit: 0, policy: 'terminate' });
+    expect(f.ledger.get('agents', 'zero-room')?.budget?.limit).toBe(40);
+  });
+
+  it('建房保存高级设置，后续按字段合并并可清除人数上限', async () => {
+    const f = await fixture();
+    const config = { maxDepth: 5, maxMembers: 1, retryLimit: 1, reworkLimit: 5, timeoutMinutes: 12 };
+    const model = { provider: 'channel', model: 'model' };
+    const otherRoom = f.ledger.get('rooms', other.roomId);
+    unwrap(await f.action({ type: 'create', settings: { mode: 'roundtable', model,
+      config: { ...config, maxRounds: 8, summarizationModel: model },
+    } }, thirdRoomId));
+    const read = () => f.query<RoomReadView>({ type: 'room' }, thirdRoomId).then(room => room.configSnapshot);
+    expect(await read()).toMatchObject({ ...config, maxRounds: 8, summarizationModel: model });
+
+    const cursor = (await f.poll(undefined, thirdRoomId)).cursor;
+    const updated = await Promise.all([
+      f.action({ type: 'settings', maxDepth: 1, maxMembers: 8, retryLimit: 5 }, thirdRoomId),
+      f.action({ type: 'settings', reworkLimit: 1, timeoutMinutes: 1 }, thirdRoomId),
+    ]);
+    for (const result of updated) expect(unwrap(result)).toEqual({ accepted: true });
+    expect((await f.poll(cursor, thirdRoomId)).changed).toBe(true);
+    const snapshot = await read();
+    expect(snapshot).toMatchObject({ maxDepth: 1, maxMembers: 8, retryLimit: 5, reworkLimit: 1, timeoutMinutes: 1,
+      maxRounds: 8, summarizationModel: model, model, workingDirectory: f.workspace,
+    });
+    unwrap(await f.action({ type: 'settings', maxMembers: null }, thirdRoomId));
+    const { maxMembers: _cleared, ...expected } = snapshot;
+    expect(await read()).toEqual(expected);
+    expect(f.ledger.get('rooms', other.roomId)).toEqual(otherRoom);
+  });
+
+  it('无效或越权的高级设置请求不会修改快照或写入审计', async () => {
+    const f = await fixture();
+    const before = f.ledger.get('rooms', main.roomId);
+    const audits = f.ledger.list('audit');
+    const invalidRequest = { ok: false, error: { code: 'room/invalid-request' } };
+    const base = { mode: 'roundtable', model: { provider: 'channel', model: 'model' } };
+    for (const config of [{ maxDepth: 0 }, { maxDepth: 6 }, { maxMembers: 0 }, { maxMembers: Number.MAX_SAFE_INTEGER + 1 },
+      { retryLimit: 6 }, { retryLimit: 1.5 }, { reworkLimit: 0 }, { reworkLimit: 6 }, { timeoutMinutes: -1 }, { timeoutMinutes: '5' }]) {
+      expect(await f.endpoints.handle(owner, { roomId: main.roomId, operation: 'action',
+        action: { type: 'settings', ...config, maxRounds: 4 },
+      })).toMatchObject(invalidRequest);
+      expect(await f.endpoints.handle(owner, { roomId: thirdRoomId, operation: 'action',
+        action: { type: 'create', settings: { ...base, config } },
+      })).toMatchObject(invalidRequest);
+    }
+    const request = { roomId: main.roomId, operation: 'action', action: { type: 'settings', timeoutMinutes: 5 } } as const;
+    expect(await f.send(request, guest)).toMatchObject(forbidden);
+    expect(f.ledger.get('rooms', main.roomId)).toEqual(before);
+    expect(f.ledger.get('rooms', thirdRoomId)).toBeUndefined();
+    expect(f.ledger.list('audit')).toEqual(audits);
+    unwrap(await f.action({ type: 'archiveRoom' }));
+    expect(await f.send(request)).toMatchObject({ ok: false, error: { code: 'room/read-only' } });
+    expect(f.ledger.get('rooms', main.roomId)?.configSnapshot).toEqual(before?.configSnapshot);
+  });
+
+  it('已有圆桌可新增、更换或清除摘要模型，并保留房间模型和同时保存的设置', async () => {
+    const f = await fixture();
+    const model = { provider: 'channel', model: 'model' };
+    const light = { provider: 'light', model: 'summary' };
+    const replacement = { provider: 'another', model: 'summary' };
+    const roomId = thirdRoomId;
+    unwrap(await f.action({ type: 'create', settings: { mode: 'roundtable', model } }, roomId));
+    f.validateModel.mockClear();
+    const config = () => f.query<RoomReadView>({ type: 'room' }, roomId).then(room => room.configSnapshot);
+    expect(await config()).not.toHaveProperty('summarizationModel');
+
+    const cursor = (await f.poll(undefined, roomId)).cursor;
+    expect(unwrap(await f.action({ type: 'settings', summarizationModel: light }, roomId))).toEqual({ accepted: true });
+    expect((await f.poll(cursor, roomId)).changed).toBe(true);
+    expect(await config()).toMatchObject({ model, summarizationModel: light });
+
+    const results = await Promise.all([
+      f.action({ type: 'settings', summarizationModel: replacement }, roomId),
+      f.action({ type: 'settings', maxRounds: 7 }, roomId),
+    ]);
+    for (const result of results) expect(unwrap(result)).toEqual({ accepted: true });
+    expect(await config()).toMatchObject({ model, maxRounds: 7, summarizationModel: replacement });
+    expect(f.validateModel.mock.calls).toEqual([[light], [replacement]]);
+
+    unwrap(await f.action({ type: 'settings', summarizationModel: null }, roomId));
+    expect(await config()).toMatchObject({ model, maxRounds: 7 });
+    expect(await config()).not.toHaveProperty('summarizationModel');
+    expect(f.validateModel).toHaveBeenCalledTimes(2);
+    expect(f.ledger.list('audit').filter(row => row.roomId === roomId && row.action === 'room/settings')).toHaveLength(4);
+  });
+
+  it('非法引用、不可用模型和越权的摘要设置请求都不提交配置', async () => {
+    const f = await fixture();
+    const model = { provider: 'channel', model: 'model' };
+    const summary = { provider: 'channel', model: 'old-summary' };
+    const roomId = thirdRoomId;
+    unwrap(await f.action({ type: 'create', settings: { mode: 'roundtable', model, config: { summarizationModel: summary } } }, roomId));
+    f.validateModel.mockClear();
+    const before = f.ledger.get('rooms', roomId);
+    const audits = f.ledger.list('audit');
+    const cursor = (await f.poll(undefined, roomId)).cursor;
+    const newModel = { provider: 'missing', model: 'new-summary' };
+    const request = { roomId, operation: 'action', action: { type: 'settings', maxRounds: 5, summarizationModel: newModel } } as const;
+    expect(await f.send(request, guest)).toMatchObject(forbidden);
+    expect(await f.action(request.action)).toMatchObject(forbidden);
+    expect(await f.action({ type: 'settings', summarizationModel: null })).toMatchObject(forbidden);
+    for (const invalid of [{ ...newModel, apiKey: 'unexpected-field' }, { provider: 'missing' }, { ...newModel, provider: ' ' }]) {
+      expect(await f.endpoints.handle(owner, { ...request, action: { ...request.action, summarizationModel: invalid } }))
+        .toMatchObject({ ok: false, error: { code: 'room/invalid-request' } });
+    }
+    expect(f.validateModel).not.toHaveBeenCalled();
+    f.validateModel.mockRejectedValueOnce(new Error('渠道缺失'));
+    expect(await f.send(request)).toMatchObject({ ok: false, error: {
+      code: 'room/model-unavailable', message: expect.stringContaining('DSH 设置'),
+    } });
+    expect(f.validateModel).toHaveBeenCalledExactlyOnceWith(newModel);
+    expect(f.ledger.get('rooms', roomId)).toEqual(before);
+    expect(f.ledger.list('audit')).toEqual(audits);
+    expect((await f.poll(cursor, roomId)).changed).toBe(false);
+
+    unwrap(await f.action({ type: 'archiveRoom' }, roomId));
+    expect(await f.send(request)).toMatchObject({ ok: false, error: { code: 'room/read-only' } });
+    expect(f.ledger.get('rooms', roomId)?.configSnapshot).toEqual(before?.configSnapshot);
+    expect(f.validateModel).toHaveBeenCalledTimes(1);
   });
 
   it('展示待批计划与物化进度，在第二笔提交后只刷新一次完整任务树', async () => {
@@ -384,6 +601,41 @@ describe('Task 8.2 房间 Host 接口', () => {
     unwrap(await f.action({ type: 'restoreRoom' }));
     expect(f.nativeRestore).toHaveBeenCalledWith(expect.objectContaining({ agentId: main.roomId }));
     expect((await f.query<RoomReadView>({ type: 'room' })).status).toBe('active');
+  });
+
+  it('受控 Host 分别执行单成员清队列和整房终止', async () => {
+    const f = await fixture();
+    unwrap(await f.action({ type: 'clearQueue', agentId: workerId }));
+    expect(f.nativeClear).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ agentId: workerId }));
+    expect(f.nativeStop).not.toHaveBeenCalled();
+    expect(f.ledger.get('runs', main.runId)?.status).toBe('running');
+    unwrap(await f.action({ type: 'terminateAll' }));
+    expect(f.nativeStop.mock.calls.map(([target]) => target.agentId)).toEqual([main.roomId, reviewerId, workerId]);
+    expect(f.nativeClear).toHaveBeenCalledTimes(1);
+    expect(f.ledger.get('runs', main.runId)?.status).toBe('cancelled');
+    expect(f.ledger.get('runs', other.runId)?.status).toBe('running');
+  });
+
+  it.each([true, false])('恢复成员时原会话存在=%s，成员始终留在常驻名单之外', async exists => {
+    const f = await fixture();
+    const initial = await f.query<RoomReadView>({ type: 'room' });
+    const rosterIds = initial.members.map(row => row.agentId).filter(id => id !== workerId);
+    expect(initial.inactiveMembers ?? []).toEqual([]);
+    expect(await f.action({ type: 'archiveMember', agentId: main.roomId })).toMatchObject(forbidden);
+    unwrap(await f.action({ type: 'archiveMember', agentId: workerId }));
+    expect(f.nativeArchive).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ agentId: workerId }));
+    const archived = await f.query<RoomReadView>({ type: 'room' });
+    expect(archived.members.map(row => row.agentId)).toEqual(rosterIds);
+    expect(archived.nodes.map(row => row.agentId)).not.toContain(workerId);
+    expect(archived.inactiveMembers).toMatchObject([{ agentId: workerId, status: 'archived', inRoster: false,
+      trajectory: { sessionId: workerId } }]);
+    expect(await f.query({ type: 'memberSettings', agentId: workerId })).toMatchObject({ provider: 'channel' });
+    f.nativeRestore.mockResolvedValueOnce(exists);
+    unwrap(await f.action({ type: 'restoreMember', agentId: workerId }));
+    expect(f.nativeRestore).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ agentId: workerId }));
+    const restored = await f.query<RoomReadView>({ type: 'room' });
+    expect(restored.members.map(row => row.agentId)).toEqual(rosterIds);
+    expect(restored.inactiveMembers).toMatchObject([{ agentId: workerId, status: exists ? 'active' : 'orphaned', inRoster: false }]);
   });
 
   it('成员移交先停止旧执行，按明确授权给接手人开新次数并保留检查点', async () => {

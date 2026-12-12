@@ -27,6 +27,8 @@ export interface RoomReadModelsOptions {
   readonly readSession?: SessionEventReader;
   /** 注入只读状态探测，调用时无需启动或恢复原生 Agent。 */
   readonly readActivity?: RoomActivityReader;
+  /** 读取圆桌是否达到轮次上限，供界面显示继续或结束动作。 */
+  readonly roundtableWaiting?: (roomId: string) => boolean;
   /** Host 未装配原执行继续能力时禁用一键继续。 */
   readonly canContinueExecution?: boolean;
 }
@@ -232,7 +234,7 @@ async function projectTimeline(events: readonly RoomTimelineEvent[], data: RoomS
   const ledger = eventLedger(data);
   const members = new Map(data.agents.map(row => [row.agentId, row]));
   const sessions = new Map(data.agents.map(row => [row.sessionId, row]));
-  const { memberVisibility, onlyRoot } = data.room.configSnapshot;
+  const { memberVisibility } = data.room.configSnapshot;
   const relatedNative = new Map<string, RoomTimelineEventView>();
   const originals = new Set(events.flatMap(event => isNativeUserInput(event) && event.originalMessageId !== undefined
     ? [event.originalMessageId] : []));
@@ -257,7 +259,7 @@ async function projectTimeline(events: readonly RoomTimelineEvent[], data: RoomS
       ...(original !== undefined || event.target === 'broadcast' ? { broadcast: true } : {}),
     };
     if (original === undefined && !isNativeUserInput(event) && agentId !== undefined &&
-        (memberVisibility?.[agentId] === false || (onlyRoot && agentId !== rootAgentId))) continue;
+        memberVisibility?.[agentId] === false) continue;
     if (original === undefined) timeline.push(entry);
     else if (!relatedNative.has(original) || (agentId === rootAgentId && event.originalMessageId === undefined)) {
       relatedNative.set(original, { ...entry, actor: 'user', originalMessageId: original });
@@ -285,13 +287,23 @@ function readNativeMessageText(input: unknown, type: string | undefined): string
   if (typeof input !== 'object' || input === null) return undefined;
   const message = type === 'assistant/message' && 'message' in input ? input.message : input;
   if (typeof message !== 'object' || message === null || !('content' in message)) return undefined;
-  if ('source' in message && typeof message.source === 'object' && message.source !== null &&
-      'kind' in message.source && (message.source.kind === 'multiagent-room' || message.source.kind === 'agent-message')) return undefined;
-  if (typeof message.content === 'string') return message.content;
-  if (!Array.isArray(message.content)) return undefined;
-  return message.content.flatMap((block: unknown) =>
-    typeof block === 'object' && block !== null && 'type' in block && block.type === 'text' &&
-      'text' in block && typeof block.text === 'string' ? [block.text] : []).join('\n');
+  const sourceKind = 'source' in message && typeof message.source === 'object' && message.source !== null &&
+    'kind' in message.source ? message.source.kind : undefined;
+  // 用户消息只展示真实用户输入；DSH 的 runtime-context 等内部消息不是房间发言。
+  if (type === 'user/message' && sourceKind !== undefined && sourceKind !== 'user') return undefined;
+  const blocks = Array.isArray(message.content) ? message.content : [];
+  // 带工具调用的助手消息是工具执行前的中间播报，不是最终发言，留到原生轨迹查看。
+  if (type === 'assistant/message' && blocks.some(block =>
+    typeof block === 'object' && block !== null && 'type' in block &&
+    (block.type === 'tool-call' || block.type === 'tool-result'))) return undefined;
+  const text = typeof message.content === 'string' ? message.content : !Array.isArray(message.content) ? undefined
+    : blocks.flatMap((block: unknown) =>
+      typeof block === 'object' && block !== null && 'type' in block && block.type === 'text' &&
+        'text' in block && typeof block.text === 'string' ? [block.text] : []).join('\n');
+  if (text === undefined) return undefined;
+  // 防御旧版本把 system-reminder 合并进正文的情况，房间时间线不应展示运行时上下文。
+  const visible = text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim();
+  return visible || undefined;
 }
 
 function taskTree(tasks: readonly RoomTaskDetailView[]): RoomTaskTreeView[] {
@@ -408,7 +420,9 @@ function graphEdges(executions: readonly Execution[], members: readonly RoomMemb
   return edges;
 }
 
-function visibleRoster(member: RoomMemberView): boolean { return member.lifecycle === 'resident' && member.inRoster; }
+function visibleRoster(member: RoomMemberView): boolean {
+  return member.lifecycle === 'resident' && member.inRoster && member.status !== 'archived';
+}
 
 function projectNodes(data: RoomSnapshot, executions: readonly Execution[], members: readonly RoomMemberView[]): RoomNodeView[] {
   const runs = new Map(data.runs.map(run => [run.runId, run]));
@@ -439,7 +453,7 @@ function projectNodes(data: RoomSnapshot, executions: readonly Execution[], memb
 
 function budgetBlocked(row: RoomRecord | AgentRecord): boolean {
   const usage = row.tokenUsage;
-  return row.budget?.policy === 'terminate' && (row.budgetAlertState === 'terminate' || (usage !== undefined &&
+  return row.budget?.policy === 'terminate' && row.budget.limit > 0 && (row.budgetAlertState === 'terminate' || (usage !== undefined &&
     usage.uncachedInputTokens + usage.cacheReadTokens + usage.cacheWriteTokens + usage.outputTokens >= row.budget.limit));
 }
 
@@ -569,7 +583,10 @@ export class RoomReadModels {
       return [agent.agentId, { ...member, ...(activity === undefined ? {} : { activity }),
         ...(lastActivityAt === undefined ? {} : { lastActivityAt }) } satisfies RoomMemberView];
     }));
-    const graphMembers = [...members.values()].filter(member => visibleRoster(member) ||
+    const roomMembers = [...members.values()];
+    const roster = roomMembers.filter(visibleRoster);
+    const inactiveMembers = roomMembers.filter(member => member.lifecycle === 'resident' && !visibleRoster(member));
+    const graphMembers = roomMembers.filter(member => visibleRoster(member) ||
       (member.lifecycle === 'temporary' && member.status !== 'archived'));
     const edges = graphEdges(executions, graphMembers);
     const approvals = projectApprovals(data, executions, members, {});
@@ -581,7 +598,9 @@ export class RoomReadModels {
     const suspendedMessageCount = data.messages.filter(message => message.status === 'suspended').length;
     const pendingRecoveryCount = suspendedMessageCount + recovery.reduce((total, run) => total + run.canContinue.length +
       run.needsReview.length + (run.status === 'needs_review' && run.canContinue.length === 0 && run.needsReview.length === 0 ? 1 : 0), 0);
-    return { ...data.room, ...(rootAgentId === undefined ? {} : { rootAgentId }), members: [...members.values()].filter(visibleRoster),
+    return { ...data.room, ...(rootAgentId === undefined ? {} : { rootAgentId }),
+      ...(data.room.mode === 'roundtable' && this.options.roundtableWaiting?.(roomId) ? { roundtableWaiting: true } : {}),
+      members: roster, ...(inactiveMembers.length > 0 && { inactiveMembers }),
       runs: projectRuns(data, executions, members), timeline: await projectTimeline(events, data, rootAgentId, readSession),
       nodes: projectNodes(data, executions, graphMembers), edges, approvals, reports, recovery, pipelines: data.pipelines,
       pendingApprovalCount: approvals.filter(card => card.status === 'pending').length, suspendedMessageCount, pendingRecoveryCount };

@@ -1,4 +1,4 @@
-import { TopologyError } from '../TopologyEngine';
+import { deliveryMessages, TopologyError } from '../TopologyEngine';
 import type {
   ArtifactReference, DeliveryPlan, DeliveryTask, MessageOutcome, SpeakerDecision, TopologyAgent, TopologyConfig,
   TopologyContext, TopologyFacts, TopologyIncomingMessage, TopologyInitResult, TopologyPipeline, TopologyResult,
@@ -139,8 +139,9 @@ export class PipelineStrategy implements TopologyStrategy {
   }
 
   filterContext(agentId: string, facts: TopologyFacts): DeliveryPlan {
+    const messages = deliveryMessages(agentId, facts.events ?? []);
     const pipeline = facts.pipeline ?? this.pipeline;
-    if (!pipeline) return { messages: [], artifacts: [] };
+    if (!pipeline) return { messages, artifacts: [] };
     const order = facts.pipeline ? validatePipeline(pipeline) : this.order;
     if (facts.pipeline) {
       this.pipeline = facts.pipeline;
@@ -150,25 +151,27 @@ export class PipelineStrategy implements TopologyStrategy {
     const index = this.currentIndex(order, steps, facts.currentStepId);
     const nodeId = order[index];
     if (nodeId === undefined || pipeline.agentBindings[nodeId] !== agentId) {
-      return { messages: [], artifacts: [] };
+      return { messages, artifacts: [] };
     }
 
     const node = pipeline.nodes.find(item => item.nodeId === nodeId);
     const step = latestStep(steps, nodeId);
     const previousId = index > 0 ? order[index - 1] : undefined;
-    const previous = previousId === undefined ? undefined : latestStep(steps, previousId);
+    const upstream = previousId === undefined ? undefined : latestStep(steps, previousId);
+    const previous = upstream?.status === 'completed' ? upstream : undefined;
     const artifacts = previous?.outputFiles ?? [];
     const task: DeliveryTask = {
       subjectId: step?.stepRunId ?? nodeId,
       title: nodeId,
       objective: node?.objective ?? `完成工序 ${nodeId}`,
+      taskVersion: 1,
       status: step?.status ?? 'pending',
       attempt: step?.attempt ?? 1,
       writeScope: [],
       acceptance: node?.completionCriteria === undefined ? [] : [node.completionCriteria],
     };
     return {
-      messages: [],
+      messages,
       artifacts,
       task,
       ...(previous?.outputRef === undefined ? {} : { manifest: previous.outputRef }),

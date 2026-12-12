@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { z } from 'zod';
-import { ROOM_HOST_PATH } from '../contracts/room-actions';
-import type { RoomAction, RoomChangePoll, RoomHostRequest, RoomHostResult } from '../contracts/room-actions';
+import { ROOM_HOST_PATH } from '../contracts';
+import type { RoomAction, RoomChangePoll, RoomHostRequest, RoomHostResult, RoomSkillOption } from '../contracts';
 import type { RoomOperations } from '../application';
 import type { RoomSetup, TemplateCatalog } from '../domain';
 import type { RecoveryCoordinator } from '../recovery';
@@ -24,6 +24,8 @@ const role = { roleTemplateId: id.optional(), rolePrompt: text.optional() };
 const modelParams = { reasoningEffort: id.optional(), maxTokens: count.optional() };
 const model = z.strictObject({ provider: id, model: id, ...modelParams });
 const budget = z.strictObject({ limit: count, policy: z.enum(['alert', 'terminate']), reminderMinutes: count.max(60).optional() });
+const roomBudgetLimit = z.int().nonnegative();
+const roomBudget = budget.extend({ limit: roomBudgetLimit });
 const tools = z.strictObject({ allow: stringList.optional(), deny: stringList.optional(), allowTemporaryOverride: z.boolean().optional() });
 const selection = z.strictObject({ organizationTemplateId: id.optional(), pipelineTemplateId: id.optional(),
   agentBindings: z.record(id, id).optional(), reportingStyle: z.enum(['milestone', 'fully-automatic', 'live-stream']).optional() });
@@ -48,16 +50,25 @@ const recovery = z.discriminatedUnion('type', [
   z.strictObject({ type: z.enum(['resume_message', 'discard_message']), messageId: id }),
 ]);
 
+const advancedSettings = {
+  maxDepth: count.max(5).optional(), maxMembers: count.optional(), retryLimit: count.max(5).optional(),
+  reworkLimit: count.max(5).optional(), timeoutMinutes: count.optional(),
+};
+
 const actionSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('create'), settings: z.strictObject({
-    mode: z.enum(['roundtable', 'supervisor', 'pipeline']), title: text.optional(), model, budget, rootBudget: budget.optional(), selection: selection.optional(),
-    config: z.strictObject({ executionMode: executionMode.optional(), maxDepth: count.max(5).optional(), maxMembers: count.optional(),
-      maxRounds: count.optional(), summarizationModel: model.optional(), retryLimit: count.max(5).optional(),
-      reworkLimit: count.max(5).optional(), timeoutMinutes: count.optional(), }).optional(), deliveryPolicy: deliveryPolicy.optional(),
+    mode: z.enum(['roundtable', 'supervisor', 'pipeline']), title: text.optional(), model, budget: roomBudget.optional(),
+    rootBudget: budget.optional(), selection: selection.optional(),
+    config: z.strictObject({ ...advancedSettings, executionMode: executionMode.optional(), maxRounds: count.optional(),
+      summarizationModel: model.optional() }).optional(), deliveryPolicy: deliveryPolicy.optional(),
   }) }),
   z.strictObject({ type: z.literal('rename'), title: text }),
   z.strictObject({ type: z.literal('display'), memberId: id.optional(), visible: z.boolean().optional(), onlyRoot: z.boolean().optional() }),
-  z.strictObject({ type: z.literal('settings'), executionMode: executionMode.optional(), deliveryPolicy: deliveryPolicy.optional(), maxRounds: count.optional() }),
+  z.strictObject({ type: z.literal('settings'), ...advancedSettings, maxMembers: advancedSettings.maxMembers.nullable(),
+    executionMode: executionMode.optional(), deliveryPolicy: deliveryPolicy.optional(), maxRounds: count.optional(),
+    summarizationModel: model.nullish(),
+  }),
+  z.strictObject({ type: z.literal('roundtableDecision'), decision: z.enum(['continue', 'finish']) }),
   z.strictObject({ type: z.literal('createTask'), runId: id, input: taskDraft }),
   z.strictObject({ type: z.literal('updateTask'), runId: id, input: taskUpdate }),
   z.strictObject({ type: z.literal('rework'), runId: id, taskId: id, attempt: count, reason: text }),
@@ -79,7 +90,8 @@ const actionSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.enum(['stopMember', 'clearQueue', 'archiveMember', 'restoreMember']), agentId: id }),
   z.strictObject({ type: z.enum(['terminateAll', 'archiveRoom', 'restoreRoom']) }),
   z.strictObject({ type: z.enum(['acknowledgeBudget', 'stopForBudget']), agentId: id.optional() }),
-  z.strictObject({ type: z.literal('raiseBudget'), agentId: id.optional(), limit: count }),
+  z.strictObject({ type: z.literal('raiseBudget'), agentId: id.optional(), limit: roomBudgetLimit })
+    .refine(value => value.agentId === undefined || value.limit > 0),
   z.strictObject({ type: z.enum(['chat', 'steer']), agentId: id, text }),
   z.strictObject({ type: z.literal('reselectTemplates'), selection }),
   z.strictObject({ type: z.literal('saveTemplate'), input: jsonObject, expectedVersion: count.optional() }),
@@ -90,7 +102,7 @@ const actionSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('startPipeline'), pipelineId: id, params: jsonObject.optional() }),
 ]);
 const querySchema = z.discriminatedUnion('type', [
-  z.strictObject({ type: z.enum(['room', 'timeline', 'models']) }),
+  z.strictObject({ type: z.enum(['room', 'timeline', 'models', 'skills']) }),
   z.strictObject({ type: z.literal('approvals'), filter: z.strictObject({ runId: id.optional(),
     subjectType: z.enum(['task', 'pipeline_step']).optional(), subjectId: id.optional(), agentId: id.optional(), attempt: count.optional(),
   }).optional() }),
@@ -116,6 +128,8 @@ export interface RoomHostSession {
 export interface RoomHostPorts {
   resolveSession(user: RoomHostUser, roomId: string, access: 'read' | 'write' | 'create'): Promise<RoomHostSession | undefined>;
   listModels?(): readonly { provider: string; model: string; label?: string }[] | Promise<readonly { provider: string; model: string; label?: string }[]>;
+  /** 读取此根 Session 工作区内的 DSH 技能元数据。 */
+  listSkills?(session: RoomHostSession): Promise<readonly Omit<RoomSkillOption, 'installed'>[]>;
   previewPrompt?(member: AgentRecord): Promise<readonly { layer: 'L0' | 'L1' | 'L2' | 'L3' | 'L4'; order: number; text: string; estimatedTokens: number }[]>;
 }
 
@@ -164,7 +178,7 @@ export class RoomEndpoints {
       const room = this.options.ledger.get('rooms', request.roomId);
       const creating = request.operation === 'action' && request.action.type === 'create';
       const opening = !room && (request.operation === 'changes' || (request.operation === 'query' && request.query.type === 'room'));
-      const preview = !room && request.operation === 'query' && ['templates', 'models'].includes(request.query.type);
+      const preview = !room && request.operation === 'query' && ['templates', 'models', 'skills'].includes(request.query.type);
       if (!room && !creating && !preview && !opening) forbidden();
       const access = creating || preview || opening ? 'create' : request.operation === 'action' ? 'write' : 'read';
       const session = await this.options.resolveSession(user, request.roomId, access);
@@ -208,6 +222,7 @@ export class RoomEndpoints {
         case 'report': return views.getReport(roomId, query.reportId) ?? fail('room/unknown-target', '此汇报不存在');
         case 'templates': return templates.list(session.workspace, query.kind);
         case 'models': return await this.options.listModels?.() ?? [];
+        case 'skills': return this.skills(session, room);
         case 'memberSettings': {
           const member = this.member(roomId, query.agentId);
           const { provider, model, reasoningEffort, maxTokens, tools, skills, promptProfile, budget, exitGate } = member;
@@ -273,6 +288,22 @@ export class RoomEndpoints {
       case 'savePipeline': return setup.savePipeline(roomId, session.workspace, action.definition, action.pipelineId);
       default: return operations.performUserAction(roomId, userId, action);
     }
+  }
+
+  private async skills(session: RoomHostSession, room: RoomRecord | undefined): Promise<RoomSkillOption[]> {
+    const read = this.options.listSkills;
+    if (!read) return fail('room/skill-catalog-unavailable', '当前 Host 无法读取 DSH 技能目录');
+    const installed = await read(session);
+    const options = new Map<string, RoomSkillOption>(installed.map(skill => [skill.name, { ...skill, installed: true }]));
+    if (room) {
+      for (const member of this.options.ledger.list('agents')) {
+        if (member.roomId !== room.roomId || member.status === 'archived') continue;
+        for (const name of member.skills) {
+          if (!options.has(name)) options.set(name, { name, description: '', modelInvocable: false, installed: false });
+        }
+      }
+    }
+    return [...options.values()];
   }
 
   private checkRun(roomId: string, runId: string): void {

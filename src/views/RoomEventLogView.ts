@@ -1,6 +1,6 @@
 import type { RoomEventView } from '../contracts';
 import type { RunLedger } from '../storage';
-import type { AgentRecord, RoomRecord } from '../types';
+import type { AgentRecord, MailboxRecord, RoomRecord } from '../types';
 
 /** DSH Session 中可被只读聚合的原生事件最小形状。 */
 export interface NativeSessionEvent {
@@ -77,12 +77,28 @@ function mailboxEventType(kind: string): string {
   return 'message';
 }
 
+function mailboxItem(message: MailboxRecord, target = message.to): SourceItem {
+  return {
+    sourceTable: 'mailbox', rank: sourceRank.mailbox, sourceId: message.messageId, timestamp: message.createdAt,
+    eventType: mailboxEventType(message.kind), actor: message.from, target, contentRef: message.messageId,
+  };
+}
+
 /**
  * 房间合并时间线：只读聚合 DSH Session 日志、mailbox 与运行账本，不复制对话原文。
  * 重复查询使用相同的确定性排序，返回基于房间 lastEventSeq 的稳定序号。
  */
 export class RoomEventLogView {
   constructor(private readonly options: RoomEventLogViewOptions) {}
+
+  /** 只投影这次放行的业务消息；广播以实际收件人区分，原生历史由各会话持有。 */
+  deliveryEvent(roomId: string, messageId: string, agentId: string): RoomTimelineEvent | undefined {
+    const room = this.options.ledger.get('rooms', roomId);
+    const message = this.options.ledger.get('mailbox', messageId);
+    if (!room || message?.roomId !== roomId || message.targetId !== agentId || message.kind === 'node_result') return undefined;
+    const { rank: _rank, ...event } = mailboxItem(message, agentId);
+    return { ...event, eventSeq: room.lastEventSeq };
+  }
 
   /** 按来源聚合房间全部可见事件，正文只以 contentRef 引用权威记录。 */
   async list(roomId: string): Promise<RoomTimelineEvent[]> {
@@ -114,10 +130,7 @@ export class RoomEventLogView {
     }
 
     for (const message of this.options.ledger.list('mailbox').filter(row => row.roomId === roomId)) {
-      items.push({
-        sourceTable: 'mailbox', rank: sourceRank.mailbox, sourceId: message.messageId, timestamp: message.createdAt,
-        eventType: mailboxEventType(message.kind), actor: message.from, target: message.to, contentRef: message.messageId,
-      });
+      items.push(mailboxItem(message));
     }
 
     for (const run of this.options.ledger.list('runs').filter(row => row.roomId === roomId)) {

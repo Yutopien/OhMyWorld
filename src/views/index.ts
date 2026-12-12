@@ -2,6 +2,6 @@
 export { RoomEventLogView, nextRoomEventSeq } from './RoomEventLogView';
 export type { NativeSessionEvent, RoomEventLogViewOptions, RoomTimelineEvent, SessionEventReader } from './RoomEventLogView';
 
-/** 从已提交记录构建房间、审批、汇报和待恢复视图。 */
+/** 从已提交记录构建房间（含名单外成员）、审批、汇报和待恢复视图。 */
 export { RoomReadModels } from './room-read-models';
 export type { RoomReadModelsOptions, RoomActivityReader, RoomActivitySample } from './room-read-models';

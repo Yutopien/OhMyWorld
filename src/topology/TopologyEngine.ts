@@ -78,7 +78,7 @@ export interface TopologyReport {
 /** 只读事件视图：圆桌用它识别点名、回应与举手，其他模式只取定向消息。 */
 export interface TopologyEvent {
   readonly eventSeq: number;
-  readonly eventType: 'user_input' | 'message' | 'notice' | 'node_result' | 'system';
+  readonly eventType: 'user_input' | 'message' | 'notice' | 'report' | 'node_result' | 'system';
   readonly actor: string;
   readonly target?: string;
   readonly kind?: string;
@@ -152,6 +152,8 @@ export interface TopologyContext {
   readonly maxRounds?: number;
   readonly lastSpeakerId?: string;
   readonly spokenThisRound?: readonly string[];
+  /** 保留完整轮转名册，只从本次有待投递输入的成员中选择。 */
+  readonly availableSpeakerIds?: readonly string[];
   readonly userDecision?: 'continue' | 'finish';
 }
 
@@ -193,8 +195,24 @@ export interface DeliveryMessage {
   readonly summary?: string;
 }
 
+const deliveryKinds = {
+  user_input: 'user_input', message: 'message', notice: 'message', report: 'report', system: 'system_notice',
+} as const;
+
+/** 将收件人可见的事件转换为正文引用。只有圆桌允许共享讨论事件。 */
+export function deliveryMessages(agentId: string, events: readonly TopologyEvent[], shared = false): DeliveryMessage[] {
+  return events.flatMap(event => {
+    const { eventType, target, eventSeq, contentRef } = event;
+    if (eventType === 'node_result' || (!shared && eventType === 'user_input')) return [];
+    const publicDiscussion = shared && target === 'broadcast' && (eventType === 'message' || eventType === 'user_input');
+    if (!publicDiscussion && target !== agentId) return [];
+    return [{ eventSeq, kind: deliveryKinds[eventType], ...(contentRef === undefined ? {} : { contentRef }) }];
+  });
+}
+
 /** 投递给单个成员的任务或工序目标。 */
 export interface DeliveryTask {
+  readonly taskVersion?: number;
   readonly subjectId: string;
   readonly title: string;
   readonly objective: string;

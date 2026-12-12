@@ -1,13 +1,41 @@
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import type { ReportingStyle, RoomAction, RoomReadView, RoomTrajectoryRef } from '../../src/contracts';
+import { ModelFields, modelDraft, modelFromDraft, useModelCatalog } from '../agent-detail';
 import { AgentDetailDrawer } from '../agent-detail/AgentDetailDrawer';
 import { roomErrorText, useRoomText } from '../room-client';
 import type { RoomClient } from '../room-client';
 import { PipelineSettings } from './PipelineSettings';
+import { RoomAdvancedSettingsFields, readRoomAdvancedSettings } from './RoomAdvancedSettingsFields';
 import { TemplateLibrary } from './TemplateLibrary';
 
 const modes = { roundtable: '自由圆桌', supervisor: '主管-专员', pipeline: '顺序流水线', debate: '对抗辩论' } as const;
 const reportingStyles = { milestone: '里程碑', 'fully-automatic': '全自动', 'live-stream': '实时流' } as const;
+
+type SummaryModel = NonNullable<RoomReadView['configSnapshot']['summarizationModel']>;
+
+function SummaryModelForm({ client, current, disabled, save }: {
+  client: RoomClient;
+  current: SummaryModel | undefined;
+  disabled: boolean;
+  save: (model: SummaryModel | null) => void;
+}) {
+  const t = useRoomText();
+  const catalog = useModelCatalog(client);
+  const initialKey = modelDraft(current).key;
+  const [key, setKey] = useState(initialKey);
+  const value = { ...modelDraft(), key };
+  const selected = key === '' ? null : modelFromDraft(value, catalog.models);
+  const canSave = !disabled && !catalog.loading && key !== initialKey && selected !== undefined;
+
+  return <form onSubmit={event => {
+    event.preventDefault();
+    if (canSave) save(selected);
+  }}>
+    <ModelFields catalog={catalog} value={value} onChange={draft => setKey(draft.key)} disabled={disabled}
+      optional label="摘要模型" emptyLabel="使用房间模型" showParameters={false} />
+    <button type="submit" disabled={!canSave}>{t('保存摘要模型')}</button>
+  </form>;
+}
 
 interface ModeSettingsProps {
   room: RoomReadView;
@@ -35,16 +63,25 @@ export function ModeSettings({ room, client, readOnly, onClose, openTrajectory }
   const rounds = room.configSnapshot.maxRounds ?? 10;
   const configKey = JSON.stringify([room.roomId, execution, delivery, rounds]);
 
+  const budgetLimit = room.budget.limit;
+  const budgetHelpId = useId();
+  const [budgetDraft, setBudgetDraft] = useState<{ previousLimit: number; value: string }>();
+  const budgetInput = budgetDraft?.previousLimit === budgetLimit ? budgetDraft.value : String(budgetLimit);
+  const newBudgetLimit = Number(budgetInput);
+  const canSaveBudget = budgetInput !== '' && Number.isSafeInteger(newBudgetLimit) && newBudgetLimit >= 0 &&
+    newBudgetLimit !== budgetLimit && (newBudgetLimit === 0 || newBudgetLimit > budgetLimit);
+
   async function apply(action: RoomAction, success: string) {
     if (locked || pending) return;
     setPending(true);
     setError('');
     setNotice('');
     try {
-      await client.action(action);
-      setNotice(success);
+      const result = await client.action(action);
+      if (action.type === 'raiseBudget' && result === false) setError(t('预算未更新'));
+      else setNotice(success);
     } catch (reason) {
-      setError(roomErrorText(reason));
+      setError(roomErrorText(reason, t));
     } finally {
       setPending(false);
     }
@@ -90,6 +127,36 @@ export function ModeSettings({ room, client, readOnly, onClose, openTrajectory }
         {!locked && <button type="submit">{t('保存模式设置')}</button>}
       </fieldset>
     </form>
+    <form onSubmit={event => {
+      event.preventDefault();
+      if (locked || pending) return;
+      const patch = readRoomAdvancedSettings(new FormData(event.currentTarget), room.configSnapshot);
+      if (!patch) {
+        setNotice('');
+        setError(t('高级设置超出允许范围，请检查输入'));
+        return;
+      }
+      if (Object.keys(patch).length > 0) void apply({ type: 'settings', ...patch }, t('已保存高级设置'));
+    }}>
+      <fieldset disabled={locked || pending}>
+        <legend>{t('高级设置')}</legend>
+        <RoomAdvancedSettingsFields settings={room.configSnapshot} />
+        {!locked && <button type="submit">{t('保存高级设置')}</button>}
+      </fieldset>
+    </form>
+    <form onSubmit={event => {
+      event.preventDefault();
+      if (canSaveBudget) void apply({ type: 'raiseBudget', limit: newBudgetLimit }, t('已保存预算'));
+    }}>
+      <fieldset disabled={locked || pending}>
+        <label>{t('房间总预算')}
+          <input type="number" min={0} step={1} required value={budgetInput} aria-describedby={budgetHelpId}
+            onChange={event => setBudgetDraft({ previousLimit: budgetLimit, value: event.target.value })} />
+        </label>
+        <small id={budgetHelpId} className="rm-muted">{t('0 表示不限预算')}</small>
+        {!locked && <button type="submit" disabled={!canSaveBudget}>{t('保存预算')}</button>}
+      </fieldset>
+    </form>
     {room.mode === 'supervisor' && !locked && <form onSubmit={event => {
       event.preventDefault();
       void apply({ type: 'reselectTemplates', selection: { reportingStyle } }, t('已更新主管的角色提示词'));
@@ -106,7 +173,11 @@ export function ModeSettings({ room, client, readOnly, onClose, openTrajectory }
     <section>
       <h3>{t('模型设置')}</h3>
       {rootModel && <p>{t('主控模型')} · {rootModel.provider} / {rootModel.model}</p>}
-      {room.mode === 'roundtable' && <p>{t('摘要模型')} · {summary ? `${summary.provider} / ${summary.model}` : t('未配置')}</p>}
+      {room.mode === 'roundtable' && (locked
+        ? <p>{t('摘要模型')} · {summary ? `${summary.provider} / ${summary.model}` : t('使用房间模型')}</p>
+        : <SummaryModelForm key={JSON.stringify([room.roomId, modelDraft(summary).key])} client={client}
+          current={summary} disabled={pending} save={summarizationModel =>
+            void apply({ type: 'settings', summarizationModel }, t('已保存摘要模型'))} />)}
       {rootTrajectory && <button type="button" onClick={() => openTrajectory(rootTrajectory)}>{t('打开主控原生会话')}</button>}
       {room.members.length > 0 && <label>{t('查看成员模型设置')}
         <select value={agentId ?? ''} onChange={event => setAgentId(event.target.value || undefined)}>

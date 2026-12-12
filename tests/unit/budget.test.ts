@@ -57,9 +57,27 @@ it('终止策略一次越线只报一次，低于门槛后再次触线可重新�
   });
 });
 
+it('零限额不会触发或重复提醒，并清理旧告警状态', () => {
+  for (const policy of ['alert', 'terminate'] as const) {
+    const event = { ...checkUsage, policy, limit: 0, now: 20 * minute };
+    expect(transitionBudget({}, event)).toBeUndefined();
+    expect(transitionBudget(pending, event)).toEqual({ state: {} });
+    expect(transitionBudget({ ...acknowledged, budgetAlertState: 'terminate' }, event)).toEqual({ state: {} });
+  }
+});
+
+it('用户可为房间设置或取消上限，成员提额仍使用正整数限额', () => {
+  const unlimited = { ...raiseLimit, limit: 0 };
+  expect(transitionBudget(pending, unlimited)).toBeUndefined();
+  expect(transitionBudget(pending, { ...unlimited, allowUnlimited: true })).toEqual({ state: {} });
+  expect(transitionBudget({}, { ...raiseLimit, previousLimit: 0, allowUnlimited: true })).toEqual({ state: {} });
+  expect(transitionBudget({}, { ...unlimited, previousLimit: 0, allowUnlimited: true })).toBeUndefined();
+  expect(transitionBudget({}, { ...unlimited, actor: 'model', allowUnlimited: true })).toBeUndefined();
+});
+
 it('无效的用量、预算和提醒间隔不会触发动作', () => {
   for (const invalid of [
-    { used: -1 }, { used: Number.POSITIVE_INFINITY }, { limit: 0 }, { limit: Number.NaN },
+    { used: -1 }, { used: Number.POSITIVE_INFINITY }, { limit: -1 }, { limit: Number.NaN },
     { reminderMinutes: 0 }, { reminderMinutes: 61 }, { reminderMinutes: Number.NaN },
   ]) {
     expect(transitionBudget({}, { ...checkUsage, ...invalid })).toBeUndefined();

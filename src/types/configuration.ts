@@ -18,9 +18,10 @@ export const promptProfile = shape({}, { rolePrompt: text, templateId: nonblank 
 export const tools = shape({}, {
   allow: listOf(nonblank), deny: listOf(nonblank), allowTemporaryOverride: boolean,
 });
-export const budget = shape({ limit: positiveInteger, policy: oneOf(['alert', 'terminate']) }, {
-  reminderMinutes: integerBetween(1, 60),
-});
+const budgetPolicy = oneOf(['alert', 'terminate']);
+const budgetOptions = { reminderMinutes: integerBetween(1, 60) };
+export const budget = shape({ limit: positiveInteger, policy: budgetPolicy }, budgetOptions);
+export const roomBudget = shape({ limit: nonnegativeInteger, policy: budgetPolicy }, budgetOptions);
 export type BudgetConfig = Infer<typeof budget>;
 
 export const tokenUsage = shape({

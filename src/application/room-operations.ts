@@ -1,12 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { RoomMessageError } from '../bus';
-import type { RoomAction } from '../contracts/room-actions';
+import type { RoomAction } from '../contracts';
 import type { RoomMessageBus, RoomPublishReceipt, RoomPublishRequest } from '../bus';
 import { TaskError } from '../domain';
 import type {
   ApprovalManager, BudgetMonitor, BudgetNotice, BudgetTarget, CompletionReceipt, CompletionWriter, CreateMemberInput,
   CreateTaskInput, ManualCompletionInput, MemberActor, MemberManager, MemberTaskDisposition, NodeResultInput, RemoveMemberInput, TaskActor, TaskListQuery,
-  TaskManager, TaskScope, UpdateTaskInput,
+  RoomSetup, TaskManager, TaskScope, UpdateTaskInput,
 } from '../domain';
 import { transitionMailbox, transitionRun, transitionTask } from '../state-machines';
 import type { TaskState } from '../state-machines';
@@ -79,14 +79,16 @@ export interface RoomUserServices {
   approvals: Pick<ApprovalManager, 'decide'>;
   reports: Pick<RoomMessageBus, 'readReport'>;
   coordinator: Pick<RunCoordinator, 'startPipeline' | 'onApprovalDecided' | 'reconcile' | 'releaseTemporary'>;
+  roundtableScheduling?: { decide(roomId: string, userId: string, decision: 'continue' | 'finish'): Promise<boolean> };
   rename(roomId: string, title: string): Promise<string>;
-  resolveRole?(room: RoomRecord, templateId: string): Promise<{ rolePrompt: string } | undefined>;
+  validateModel: RoomSetup['validateModel'];
+  resolveRole?(room: RoomRecord, templateId: string): Promise<{ rolePrompt: string; skills?: readonly string[] } | undefined>;
   directMessage(member: AgentRecord, text: string, mode: 'chat' | 'steer'): Promise<void>;
 }
 
 export type RoomBusinessAction = Extract<RoomAction, { type: 'rename' | 'display' | 'settings' | 'createTask' | 'updateTask' |
   'rework' | 'createMember' | 'removeMember' | 'configureMember' | 'exitGate' | 'approve' | 'reject' | 'openReport' |
-  'markReportRead' | 'chat' | 'steer' | 'startPipeline' }>;
+  'markReportRead' | 'chat' | 'steer' | 'startPipeline' | 'roundtableDecision' }>;
 
 export interface RoomOperationsOptions {
   ledger: Pick<RunLedger, 'get' | 'list'>;
@@ -203,9 +205,12 @@ export class RoomOperations {
     return this.modelService('results').writeNodeResult(this.requireModelScope(member, room, call, input.taskId), actor, input);
   }
 
-  createModelTask(call: RoomModelCall, input: CreateTaskInput) {
+  async createModelTask(call: RoomModelCall, input: CreateTaskInput) {
     const { member, room, actor } = this.requireModelMember(call);
-    return this.modelService('tasks').createTask(this.requireModelScope(member, room, call, input.parentTaskId ?? input.dependsOn[0]), actor, input);
+    const scope = this.requireModelScope(member, room, call, input.parentTaskId ?? input.dependsOn[0]);
+    const receipt = await this.modelService('tasks').createTask(scope, actor, input);
+    if (input.execution === 'temporary-agent') await this.options.coordinator?.reconcile(scope);
+    return receipt;
   }
 
   listModelTasks(call: RoomModelCall, input: TaskListQuery) {
@@ -304,19 +309,31 @@ export class RoomOperations {
         const title = await users.rename(roomId, action.title);
         return this.changeRoomSettings(users, roomId, userId, { type: 'rename', title });
       }
-      case 'display':
+      case 'roundtableDecision': {
+        if (room.mode !== 'roundtable' || !await users.roundtableScheduling?.decide(roomId, userId, action.decision)) {
+          throw new RoomOperationError('room/lifecycle-conflict', '圆桌当前没有待处理的轮次决定');
+        }
+        return { accepted: true };
+      }
       case 'settings':
+        if (action.summarizationModel !== undefined) {
+          if (room.mode !== 'roundtable') throw new RoomOperationError('room/forbidden', '仅圆桌房间可以设置摘要模型');
+          if (action.summarizationModel !== null) await users.validateModel(action.summarizationModel);
+        }
+        return this.changeRoomSettings(users, roomId, userId, action);
+      case 'display':
       case 'exitGate': return this.changeRoomSettings(users, roomId, userId, action);
       case 'createTask': {
         const scope = { roomId, runId: action.runId };
         const input = action.input;
         const templateId = input.temporaryRoleTemplateId;
-        const selected = input.execution === 'temporary-agent' && templateId && input.temporaryRolePrompt === undefined && users.resolveRole
-          ? await users.resolveRole(room, templateId) : undefined;
-        if (input.execution === 'temporary-agent' && templateId && input.temporaryRolePrompt === undefined && users.resolveRole && !selected) {
+        const usesTemplate = input.execution === 'temporary-agent' && templateId !== undefined;
+        const selected = usesTemplate ? await users.resolveRole?.(room, templateId) : undefined;
+        if (usesTemplate && input.temporaryRolePrompt === undefined && users.resolveRole && !selected) {
           throw new RoomOperationError('room/unknown-target', '找不到已选择的临时角色模板');
         }
-        const result = await users.tasks.createTask(scope, actor, selected ? { ...input, temporaryRolePrompt: selected.rolePrompt } : input);
+        const draft = selected ? { ...input, temporaryRolePrompt: input.temporaryRolePrompt ?? selected.rolePrompt } : input;
+        const result = await users.tasks.createTask(scope, actor, draft, selected && (selected.skills ?? []));
         if (input.execution === 'temporary-agent') await users.coordinator.reconcile(scope);
         return result;
       }
@@ -418,6 +435,14 @@ export class RoomOperations {
           }
           if (action.executionMode !== undefined) configSnapshot.executionMode = action.executionMode;
           if (action.maxRounds !== undefined) configSnapshot.maxRounds = action.maxRounds;
+          if (action.summarizationModel === null) delete configSnapshot.summarizationModel;
+          else if (action.summarizationModel !== undefined) configSnapshot.summarizationModel = action.summarizationModel;
+          if (action.maxDepth !== undefined) configSnapshot.maxDepth = action.maxDepth;
+          if (action.maxMembers === null) delete configSnapshot.maxMembers;
+          else if (action.maxMembers !== undefined) configSnapshot.maxMembers = action.maxMembers;
+          if (action.retryLimit !== undefined) configSnapshot.retryLimit = action.retryLimit;
+          if (action.reworkLimit !== undefined) configSnapshot.reworkLimit = action.reworkLimit;
+          if (action.timeoutMinutes !== undefined) configSnapshot.timeoutMinutes = action.timeoutMinutes;
         }
         tx.put('rooms', { ...room, configSnapshot, updatedAt: at,
           ...(action.type === 'rename' ? { title: action.title } : {}),
@@ -562,7 +587,7 @@ export class RoomOperations {
     return monitor.acknowledge(target, userId);
   }
 
-  /** 用户提高额度，随后可使用既有恢复入口。 */
+  /** 用户提高额度或切换房间限额，随后可使用既有恢复入口。 */
   async raiseBudget(target: BudgetTarget, userId: string, limit: number): Promise<boolean> {
     const { monitor } = await this.authorizeBudget(target, userId, 'raiseLimit');
     return monitor.raiseLimit(target, userId, limit);

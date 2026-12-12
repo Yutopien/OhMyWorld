@@ -28,6 +28,11 @@
         name: 多智能体房间
         description: 多智能体房间的独立会话预设
         plugins:
+          # 房间通过 DSH 原生组件发现项目技能，并按成员白名单加载。
+          - id: skill-filesystem
+            name: '@deepseek-ai/dsh-skill-filesystem'
+          - id: tool-skill
+            name: '@deepseek-ai/dsh-tool-skill'
           # 存储服务与检查点策略共用预设内的作用域，保留 Host 原生会话服务。
           - id: room-session-durability
             name: cordis:group

@@ -1,9 +1,10 @@
 /** @jsxRuntime automatic */
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import type { MemberCreateSettings, RoomAction, RoomMemberView } from '../../src/contracts';
 import type { JsonObject, JsonValue } from '../../src/types';
-import { roomErrorText, useRoomText } from '../room-client';
+import { useRoomOperation, useRoomText } from '../room-client';
+import { SkillPicker, readSkillNames } from '../skills';
 import type { RoomDrawerProps } from './RoomDrawer';
 
 export function memberStatusLabel(member: Pick<RoomMemberView, 'status' | 'activity'>): string {
@@ -27,71 +28,114 @@ export function splitLines(value: string): string[] {
   return value.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
 }
 
-export function useDrawerOperation() {
-  const t = useRoomText();
-  const running = useRef(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
-  async function perform(work: () => Promise<unknown>): Promise<boolean> {
-    if (running.current) return false;
-    running.current = true;
-    setBusy(true);
-    setError('');
-    try {
-      await work();
-      return true;
-    } catch (error) {
-      setError(roomErrorText(error, t));
-      return false;
-    } finally {
-      running.current = false;
-      setBusy(false);
-    }
-  }
-  return { busy, error, perform, setError };
-}
+export { useRoomOperation as useDrawerOperation } from '../room-client';
+
+const memberConfirmations = {
+  clearQueue: { action: '清空队列', confirm: '确认清空队列', detail: '会停止该成员并清除其收件箱中待处理的输入。' },
+  archiveMember: { action: '归档成员', confirm: '确认归档成员', detail: '成员会移出名单，停止运行并清空队列。会话历史和产物仍可查看。' },
+  restoreMember: { action: '恢复成员', confirm: '确认恢复成员', detail: '恢复成员可重新打开会话，成员仍在常驻名单之外。' },
+} as const;
+type MemberConfirmation = keyof typeof memberConfirmations;
 
 export function MembersTab({ room, client, readOnly, openAgent, openTrajectory }: RoomDrawerProps) {
   const [creating, setCreating] = useState(false);
   const [removing, setRemoving] = useState<string>();
+  const [confirmation, setConfirmation] = useState<{ agentId: string; type: MemberConfirmation }>();
+  const [notice, setNotice] = useState('');
+  const { busy, error, perform, setError } = useRoomOperation();
   const t = useRoomText();
-  const members = room.members.filter(member => member.inRoster && member.lifecycle === 'resident');
+  const members = room.members.filter(member => member.inRoster && member.lifecycle === 'resident' && member.status !== 'archived');
+  const archived = room.inactiveMembers?.filter(member => member.status === 'archived') ?? [];
+  const outsideRoster = room.inactiveMembers?.filter(member => member.status !== 'archived') ?? [];
   const ids = new Set(members.map(member => member.agentId));
   const available = members.filter(isActiveResident);
-  const canRemove = (member: RoomMemberView) => member.agentId !== room.rootAgentId && member.status !== 'creating';
   const tasks = new Map(room.runs.flatMap(run => [
     ...run.tasks.map(task => [task.taskId, task.title] as const),
     ...run.pipelineSteps?.map(step => [step.stepRunId, step.definition?.role ?? step.nodeId] as const) ?? [],
   ]));
 
-  function branch(member: RoomMemberView) {
-    const children = members.filter(child => child.parentAgentId === member.agentId);
+  function ask(agentId: string, type: MemberConfirmation) {
+    setCreating(false);
+    setRemoving(undefined);
+    setNotice('');
+    setError('');
+    setConfirmation({ agentId, type });
+  }
+
+  async function apply(agentId: string, type: MemberConfirmation) {
+    if (await perform(() => client.action({ type, agentId }))) {
+      setConfirmation(undefined);
+      if (type === 'clearQueue') setNotice(t('成员队列已清空'));
+    }
+  }
+
+  function card(member: RoomMemberView, listed: boolean) {
+    const { agentId, status } = member;
+    const isRoot = agentId === (room.rootAgentId ?? room.roomId) || member.sessionId === room.roomId;
+    const canManage = !readOnly && listed && !isRoot && status !== 'creating';
+    const canClear = !readOnly && listed && isActiveResident(member);
+    const canRestore = !readOnly && !isRoot && status === 'archived';
+    const allowed = { clearQueue: canClear, archiveMember: canManage, restoreMember: canRestore };
+    const action = confirmation?.agentId === agentId && allowed[confirmation.type] ? confirmation.type : undefined;
+    const pending = action && memberConfirmations[action];
     const usage = member.tokenUsage;
     const total = usage ? usage.uncachedInputTokens + usage.cacheReadTokens + usage.cacheWriteTokens + usage.outputTokens : 0;
-    const trajectory = member.trajectory ?? { agentId: member.agentId, sessionId: member.sessionId };
-    return <li key={member.agentId}>
-      <article className="room-drawer-card">
-        <h4><button type="button" onClick={() => openAgent(member.agentId)}>{member.name}</button></h4>
-        <p>{member.role} · {t(memberStatusLabel(member))} · {total.toLocaleString()} token</p>
-        {member.currentTaskId && <p>{t('当前任务')} · {tasks.get(member.currentTaskId) ?? member.currentTaskId}</p>}
-        {member.lastActivityAt !== undefined && <p>{t('最后活动')} · {new Date(member.lastActivityAt).toLocaleString()}</p>}
-        {member.status !== 'creating' && member.status !== 'orphaned' &&
+    const trajectory = member.trajectory ?? { agentId, sessionId: member.sessionId };
+    return <article className="room-drawer-card">
+      <h4><button type="button" onClick={() => openAgent(agentId)}>{member.name}</button></h4>
+      <p>{member.role} · {t(memberStatusLabel(member))} · {total.toLocaleString()} token</p>
+      {member.currentTaskId && <p>{t('当前任务')} · {tasks.get(member.currentTaskId) ?? member.currentTaskId}</p>}
+      {member.lastActivityAt !== undefined && <p>{t('最后活动')} · {new Date(member.lastActivityAt).toLocaleString()}</p>}
+      <div className="rm-actions">
+        {status !== 'creating' && status !== 'orphaned' &&
           <button type="button" onClick={() => openTrajectory(trajectory)}>{t('打开会话')}</button>}
-        {!readOnly && canRemove(member) && removing !== member.agentId &&
-          <button type="button" onClick={() => { setCreating(false); setRemoving(member.agentId); }}>{t('移除成员')}</button>}
-        {!readOnly && canRemove(member) && removing === member.agentId && <RemoveMemberForm
-          client={client} member={member} successors={available.filter(item => item.agentId !== member.agentId)}
-          close={() => setRemoving(undefined)} />}
-      </article>
+        {!pending && canClear && <button type="button" disabled={busy} onClick={() => ask(agentId, 'clearQueue')}>
+          {t(memberConfirmations.clearQueue.action)}</button>}
+        {!pending && canManage && <button type="button" disabled={busy} onClick={() => ask(agentId, 'archiveMember')}>
+          {t(memberConfirmations.archiveMember.action)}</button>}
+        {!pending && canRestore && <button type="button" disabled={busy} onClick={() => ask(agentId, 'restoreMember')}>
+          {t(memberConfirmations.restoreMember.action)}</button>}
+        {!pending && canManage && removing !== agentId && <button type="button" disabled={busy} onClick={() => {
+          setCreating(false); setConfirmation(undefined); setRemoving(agentId);
+        }}>{t('移除成员')}</button>}
+      </div>
+      {pending && action && <>
+        <p>{t(pending.detail)}</p>
+        <div className="rm-actions">
+          <button type="button" disabled={busy} onClick={() => void apply(agentId, action)}>{t(pending.confirm)}</button>
+          <button type="button" disabled={busy} onClick={() => setConfirmation(undefined)}>{t('取消')}</button>
+        </div>
+      </>}
+      {canManage && removing === agentId && <RemoveMemberForm client={client} member={member}
+        successors={available.filter(item => item.agentId !== agentId)} close={() => setRemoving(undefined)} />}
+    </article>;
+  }
+
+  function branch(member: RoomMemberView) {
+    const children = members.filter(child => child.parentAgentId === member.agentId);
+    return <li key={member.agentId}>
+      {card(member, true)}
       {children.length > 0 && <ul>{children.map(branch)}</ul>}
     </li>;
   }
 
   return <section className="room-drawer-members">
-    {!readOnly && !creating && <button type="button" onClick={() => { setRemoving(undefined); setCreating(true); }}>{t('新建成员')}</button>}
+    {!readOnly && !creating && <button type="button" disabled={busy} onClick={() => {
+      setRemoving(undefined); setConfirmation(undefined); setCreating(true);
+    }}>{t('新建成员')}</button>}
     {!readOnly && creating && <CreateMemberForm client={client} parents={available} close={() => setCreating(false)} />}
+    {error && <p role="alert">{error}</p>}
+    {notice && <p role="status">{notice}</p>}
     {members.length ? <ul>{members.filter(member => !member.parentAgentId || !ids.has(member.parentAgentId)).map(branch)}</ul>
       : <p>{t('暂无常驻成员')}</p>}
+    {archived.length > 0 && <section aria-label={t('已归档成员')}>
+      <h3>{t('已归档成员')}</h3>
+      <ul>{archived.map(member => <li key={member.agentId}>{card(member, false)}</li>)}</ul>
+    </section>}
+    {outsideRoster.length > 0 && <section aria-label={t('名单外成员')}>
+      <h3>{t('名单外成员')}</h3>
+      <ul>{outsideRoster.map(member => <li key={member.agentId}>{card(member, false)}</li>)}</ul>
+    </section>}
   </section>;
 }
 
@@ -99,11 +143,12 @@ function CreateMemberForm({ client, parents, close }: {
   client: RoomDrawerProps['client']; parents: readonly RoomMemberView[]; close: () => void;
 }) {
   const t = useRoomText();
-  const { busy, error, perform, setError } = useDrawerOperation();
+  const { busy, error, perform, setError } = useRoomOperation();
   const [catalog, setCatalog] = useState<{ models: readonly JsonObject[]; templates: readonly JsonObject[] }>();
   const [catalogError, setCatalogError] = useState('');
   const [modelIndex, setModelIndex] = useState('');
   const [template, setTemplate] = useState('');
+  const [skills, setSkills] = useState<string[]>([]);
   useEffect(() => {
     let stale = false;
     const records = (value: JsonValue) => Array.isArray(value) ? value.filter(jsonRecord) : [];
@@ -117,6 +162,12 @@ function CreateMemberForm({ client, parents, close }: {
     return () => { stale = true; };
   }, [client]);
 
+  function changeTemplate(templateId: string) {
+    const role = catalog?.templates.find(item => item.templateId === templateId)?.role;
+    setTemplate(templateId);
+    setSkills(role !== undefined && jsonRecord(role) ? readSkillNames(role.skills) ?? [] : []);
+  }
+
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!catalog) return;
@@ -129,7 +180,7 @@ function CreateMemberForm({ client, parents, close }: {
       return;
     }
     const model = modelIndex === '' ? undefined : catalog.models[Number(modelIndex)];
-    const input: MemberCreateSettings = { name };
+    const input: MemberCreateSettings = { name, skills };
     if (typeof model?.provider === 'string' && typeof model.model === 'string') {
       input.provider = model.provider;
       input.model = model.model;
@@ -139,7 +190,6 @@ function CreateMemberForm({ client, parents, close }: {
     if (rolePrompt) input.rolePrompt = rolePrompt;
     if (text('budget')) input.budgetTokens = Number(text('budget'));
     if (text('tools')) input.tools = splitLines(text('tools'));
-    if (text('skills')) input.skills = splitLines(text('skills'));
     if (await perform(() => client.action({ type: 'createMember', input }))) close();
   }
 
@@ -151,7 +201,7 @@ function CreateMemberForm({ client, parents, close }: {
         <option value="">{t('主控')}</option>
         {parents.map(member => <option key={member.agentId} value={member.agentId}>{member.name}</option>)}
       </select></label>
-      <label>{t('角色模板')} <select value={template} onChange={event => setTemplate(event.target.value)}>
+      <label>{t('角色模板')} <select value={template} onChange={event => changeTemplate(event.target.value)}>
         <option value="">{t('自定义角色')}</option>
         {catalog?.templates.map(item => typeof item.templateId === 'string' && typeof item.name === 'string'
           ? <option key={item.templateId} value={item.templateId}>{item.name}</option> : null)}
@@ -164,7 +214,7 @@ function CreateMemberForm({ client, parents, close }: {
       </select></label>
       <label>{t('成员预算（token）')} <input name="budget" type="number" min={1} step={1} /></label>
       <label>{t('允许的工具（每行一项）')} <textarea name="tools" /></label>
-      <label>{t('技能（每行一项）')} <textarea name="skills" /></label>
+      <SkillPicker client={client} value={skills} onChange={setSkills} />
       {catalogError && <p role="alert">{catalogError}</p>}
       {error && <p role="alert">{error}</p>}
       <button type="submit" disabled={!catalog}>{t('创建成员')}</button>
@@ -177,7 +227,7 @@ function RemoveMemberForm({ client, member, successors, close }: {
   client: RoomDrawerProps['client']; member: RoomMemberView; successors: readonly RoomMemberView[]; close: () => void;
 }) {
   const t = useRoomText();
-  const { busy, error, perform } = useDrawerOperation();
+  const { busy, error, perform } = useRoomOperation();
   const [mode, setMode] = useState<'terminate' | 'reassign'>('terminate');
   const [successor, setSuccessor] = useState('');
   async function submit(event: FormEvent<HTMLFormElement>) {

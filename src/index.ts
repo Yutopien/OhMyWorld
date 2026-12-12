@@ -4,7 +4,7 @@ import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain';
 import { z } from 'zod';
-import { RoomOperations, RunCoordinator, UserInputFanout } from './application';
+import { DeliveryContext, RoomOperations, RoundtableConsensus, RoundtableDiscussion, RoundtableScheduling, RunCoordinator, UserInputFanout } from './application';
 import { PeerTransport, RoomMessageBus } from './bus';
 import type { RoomMessageBusOptions } from './bus';
 import type { RoomOperationsOptions } from './application';
@@ -17,15 +17,17 @@ import { RoomEndpoints, registerRoomEndpoints } from './host-api';
 import type { RoomHostPorts, RoomWebContext } from './host-api';
 import { MailboxReconciliation, RecoveryCoordinator, sessionRecoveryReaders } from './recovery';
 import type { RecoveryCoordinatorOptions } from './recovery';
-import { AgentRuntime, SessionReaders, setupAgent } from './runtime';
-import type { AgentRuntimeAdapters, AgentRuntimeContext, LiveConfiguration, NativeAgent, NativeAgentContext, RuntimeRoomEnvironment, RuntimeSandbox, SessionReaderContext } from './runtime';
+import { AgentRuntime, RoomSkillCatalog, SessionReaders, generateRoundtableSummary, providerUsageSchema, readCompletedTurnTexts,
+  readTurnInputSources, setupAgent } from './runtime';
+import type { AgentRuntimeAdapters, AgentRuntimeContext, LiveConfiguration, NativeAgent, NativeAgentContext,
+  NativeSkillCatalogSource, RoundtableModelRequest, RuntimeRoomEnvironment, RuntimeSandbox, SessionReaderContext } from './runtime';
 import { RunLedger } from './storage';
 import type { LedgerReader, LedgerStorage } from './storage';
 import { registerRoomTools } from './tools';
 import type { RoomToolContext } from './tools';
 import { validatePipeline } from './topology';
 import type { AgentRecord, MailboxRecord, RoomRecord } from './types';
-import { RoomReadModels } from './views';
+import { RoomEventLogView, RoomReadModels } from './views';
 import type { NativeSessionEvent, SessionEventReader } from './views';
 
 /** 已装配好的原生事件处理器与事件源，由 Host 启动阶段注入。 */
@@ -78,8 +80,17 @@ interface NativeRoomServices {
   agents: AgentRuntimeContext<RoomNativeAgent, unknown>['agents'];
   sessions: { get(id: string): RoomNativeSession | undefined };
   workspaceRegistry: AgentRuntimeContext<RoomNativeAgent, unknown>['workspaceRegistry'] & { unarchiveSession(id: string): Promise<void> };
-  llm: { listProviders(): readonly { id: string }[]; listModels(provider: string): Promise<readonly { id: string; name: string }[]> };
-  agentPresets: { mount(context: NativeAgentContext<RoomNativeAgent, unknown>, presetId: string): Promise<unknown>; presetForSession(session: RoomNativeSession): string | undefined };
+  llm: {
+    listProviders(): readonly { id: string }[];
+    listModels(provider: string): Promise<readonly { id: string; name: string }[]>;
+    stream(request: RoundtableModelRequest): AsyncIterable<unknown>;
+  };
+  agentPresets: {
+    mount(context: NativeAgentContext<RoomNativeAgent, unknown>, presetId: string): Promise<unknown>;
+    presetForSession(session: RoomNativeSession): string | undefined;
+    acquireScope(presetId: string): ReturnType<NativeSkillCatalogSource['acquireScope']>;
+  };
+  skills: Pick<NativeSkillCatalogSource, 'snapshot'>;
   sandboxPolicy: { resolve(input: { session: RoomNativeSession }): { mode: RuntimeSandbox } };
   workingDirectory: { get(session: RoomNativeSession): string };
   sessionTitle: { get(session: RoomNativeSession): { title: string } | undefined; rename(session: RoomNativeSession, title: string): { title: string } };
@@ -246,7 +257,7 @@ function openBudget(ctx: HostContext, ledger: RunLedger, recovery: RoomRecoveryB
 type NativeInjection = (services: string[], apply: (context: HostContext) => void | Promise<void>) => unknown;
 const roomPreset = 'multiagent-room';
 const nativeServiceNames = ['agents', 'sessions', 'workspaceRegistry', 'llm', 'agentPresets', 'sandboxPolicy',
-  'workingDirectory', 'sessionTitle', 'tools'] as const;
+  'workingDirectory', 'sessionTitle', 'tools', 'skills'] as const;
 const agentSetupServices = ['systemPrompt', 'tools', 'skills'];
 const nativeFileToolNames = ['read', 'read_image', 'write', 'edit', 'apply_patch'];
 const templateStorageSpec = defineDomain({
@@ -305,7 +316,7 @@ async function installedRoomSdk() {
 }
 
 const modePrompt: Record<RoomRecord['mode'], string> = {
-  roundtable: '按主持人点名和加入顺序轮流发言。通过房间通知举手，按讨论事实记录共识。',
+  roundtable: '系统按点名、举手和加入顺序安排发言，收到点名或回应的成员应当回复。成员可用 room_message 向主持人发 notice，载荷设为 {"handRaise":true}。主持人负责串场和展示共识，不发表立场或投票。',
   supervisor: '主管分解目标并按房间执行模式提交计划。专员只处理授权任务，按合同记录产物并汇报阻塞。',
   pipeline: '按顺序完成分配的工序。读取前序清单和产物，写自己的 manifest 并提交节点结果。',
   debate: '对抗辩论设置仅供查看。',
@@ -402,6 +413,43 @@ async function attachNativeRoom(ctx: HostContext, native: NativeRoomServices, le
     ...(ctx.sessions?.flush && { flush: ctx.sessions.flush.bind(ctx.sessions) }),
   }, sessionPersistence: persistence, sessionProjections: projections });
   const evidence = sessionRecoveryReaders(readers);
+  const usageAction = 'roundtable/summary-usage';
+  const fallbackNotified = new Set<string>();
+  const publishConsensusNotice = async (roomId: string, content: string) => {
+    if (disposed() || ledger.get('rooms', roomId)?.status !== 'active') return;
+    const root = ledger.get('agents', roomId);
+    if (root?.status !== 'active' || !root.inRoster) return;
+    await bus.publish({ roomId, actor: { source: 'system', actorId: 'orchestrator' }, senderSessionId: root.sessionId,
+      to: root.agentId, kind: 'system_notice', content, idempotencyKey: `roundtable-consensus:${randomUUID()}` });
+  };
+  const consensus = new RoundtableConsensus({
+    onError,
+    notify: notice => publishConsensusNotice(notice.roomId, notice.content),
+    async generate(input, roomId, signal) {
+      await budget.admitRoomRequest(roomId);
+      signal.throwIfAborted();
+      const room = ledger.get('rooms', roomId);
+      if (room?.status !== 'active' || room.mode !== 'roundtable') throw new Error('圆桌已停止');
+      const { summarizationModel, model } = room.configSnapshot;
+      const route = summarizationModel ?? model;
+      if (!route) throw new Error('房间缺少摘要模型和默认模型');
+      if (!summarizationModel && !fallbackNotified.has(roomId)) {
+        fallbackNotified.add(roomId);
+        void publishConsensusNotice(roomId, '未配置轻量摘要模型，已使用房间模型。').catch(onError);
+      }
+      return generateRoundtableSummary(request => native.llm.stream(request), route, input, signal, async usage => {
+        await ledger.put('audit', { auditId: randomUUID(), action: usageAction, roomId, targetId: roomId, targetType: 'room',
+          actorId: 'orchestrator', createdAt: Date.now(), detail: { ...usage } }, 'missing');
+        await budget.refreshRoom(roomId);
+      });
+    },
+  });
+  const roundtable = new RoundtableDiscussion({ ledger, consensus, onError,
+    async readUtterances(sessionId) { return readCompletedTurnTexts((await readers.read(sessionId))?.events ?? []); },
+  });
+  const deliveryContext = new DeliveryContext({ ledger, events: new RoomEventLogView({ ledger }),
+    snapshotFor: member => roundtable.snapshotFor(member), onError,
+  });
   const transport = new PeerTransport();
   const hasInboxEntry = async (message: MailboxRecord) => {
     const member = ledger.get('agents', message.targetId ?? message.to);
@@ -445,16 +493,17 @@ async function attachNativeRoom(ctx: HostContext, native: NativeRoomServices, le
     setSandbox(agent, mode) {
       if (native.sandboxPolicy.resolve({ session: agent.session }).mode !== mode) agent.session.append('sandbox/mode', { mode });
     },
-    restrictableTools: () => new Set(native.tools.definitions().map(tool => tool.name)),
+    restrictableTools: () => new Set(['skill', ...native.tools.definitions().map(tool => tool.name)]),
     // 全局房间守卫按已提交 Agent/Session 双重身份鉴别；冷恢复复用同一份守卫。
     installGuard(_context, agent) { configured.add(agent); },
-    taskPrompt: member => promptTask(ledger, member),
+    taskPrompt: member => deliveryContext.roundtablePrompt(member) || promptTask(ledger, member),
     environment(roomId) {
       const room = ledger.get('rooms', roomId);
       if (!room) throw new Error('房间尚未建立');
       return roomEnvironment(room);
     },
-    readMember: id => ledger.get('agents', id), onConfigurationError: (_member, error) => onError(error),
+    readMember: id => ledger.get('agents', id), readTask: id => ledger.get('tasks', id),
+    onConfigurationError: (_member, error) => onError(error),
   };
   const runtime = new AgentRuntime({ agents: native.agents, workspaceRegistry: native.workspaceRegistry,
     llm: native.llm, sessionPersistence: persistence }, adapters);
@@ -478,7 +527,7 @@ async function attachNativeRoom(ctx: HostContext, native: NativeRoomServices, le
     }
   });
   const validateToolCatalog = (tools: AgentRecord['tools']) => {
-    const definitions = new Set([...nativeFileToolNames, ...native.tools.definitions().map(tool => tool.name)]);
+    const definitions = new Set([...nativeFileToolNames, 'skill', ...native.tools.definitions().map(tool => tool.name)]);
     const unknown = tools.allow?.find(name => !definitions.has(name));
     if (unknown) throw Object.assign(new Error(`DSH 工具目录中没有 ${unknown}`), { code: 'room/invalid-config' });
   };
@@ -487,8 +536,24 @@ async function attachNativeRoom(ctx: HostContext, native: NativeRoomServices, le
     discardCreation: member => runtime.discardCreation(member), onMemberCreated: () => bus.onAgentCreated(),
     reportMemberError: (_member, error) => onError(error),
   });
-  const bus = new RoomMessageBus({ ledger, runtime, transport, startupReconciliation: true,
-    authorize: input => input.actor.source !== 'user' || owner(input.actor.userId),
+  const fanout = new UserInputFanout({ ledger, async deliver(member, input, isCurrent) {
+    const target = await runtime.forDelivery(member);
+    if (target.kind !== 'ready' || !isCurrent()) return false;
+    target.agent.followup(nativeMessage(input.content, input.source));
+    return true;
+  } });
+  const readInputs = (sessionId: string, turn: string) => readTurnInputSources(native.sessions.get(sessionId)?.snapshotEvents() ?? [], turn);
+  const bus: RoomMessageBus = new RoomMessageBus({ ledger, runtime, transport, startupReconciliation: true,
+    allowDelivery: (message): boolean => roundtableScheduling.allowDelivery(message),
+    authorize(input) {
+      if (input.actor.source === 'user') return owner(input.actor.userId);
+      if (input.mode === 'roundtable' && input.actor.source === 'model' && input.actor.agent.lifecycle === 'resident' &&
+          (input.kind === 'question' || input.kind === 'notice') &&
+          (typeof input.target === 'string' || input.target.lifecycle === 'resident')) {
+        return roundtableScheduling.acceptsDiscussionMessages(input.roomId);
+      }
+      return true;
+    },
     systemBinding: (input, reader) => bindingFor(reader, input.roomId, input.runId, input.taskId)?.agentId,
     dispatchCommitted(message, reader) {
       const binding = bindingFor(reader, message.roomId, message.runId, message.taskId);
@@ -496,7 +561,8 @@ async function attachNativeRoom(ctx: HostContext, native: NativeRoomServices, le
         binding?.attempt === (message.payload?.executionAttempt ?? 1) && ['assigned', 'ready'].includes(binding.status);
     },
     canReadReport: (roomId, userId, reader) => owner(userId) && reader.get('rooms', roomId) !== undefined,
-    buildContext: message => message.content, readInboxEvidence: evidence.readInboxEvidence,
+    buildContext: message => deliveryContext.buildContext(message),
+    readInboxEvidence: evidence.readInboxEvidence,
     // 在线结算由 EventHandlers 通知总线；离线结算证据由启动对账读取。
     readSenderTurn: () => undefined, onError,
     onSignal: signal => { void coordinator.onDeliverySignal(signal).catch(onError); },
@@ -504,21 +570,32 @@ async function attachNativeRoom(ctx: HostContext, native: NativeRoomServices, le
   const tasks = new TaskManager({ ledger, appendAssignment: (tx, request) => bus.append(tx, request), systemBinding: (_reader, task) => task.assigneeId });
   const approvals = new ApprovalManager({ ledger, tasks });
   const completions = new CompletionWriter({ ledger, tasks, stageNodeApproval: (tx, facts) => approvals.stageNodeApproval(tx, facts) });
-  const coordinator = new RunCoordinator({ ledger, tasks, bus, readTurnOutcome: evidence.readSenderTurn,
+  const roundtableScheduling: RoundtableScheduling = new RoundtableScheduling({ ledger, bus, fanout, readTurnInputSources: readInputs,
+    onChange: (roomId): void => endpoints.noteSessionChange(roomId), onError });
+  const coordinator = new RunCoordinator({ ledger, tasks, bus, roundtable, roundtableScheduling,
+    readTurnOutcome: evidence.readSenderTurn, readTurnInputSources: readInputs,
     temporary: {
       async create(member, parent) {
-        const room = ledger.get('rooms', member.roomId);
-        const task = ledger.list('tasks').find(row => row.roomId === member.roomId && row.assigneeId === member.agentId);
-        const role = task?.temporaryRoleTemplateId && room?.configSnapshot.members?.find(item =>
-          item.promptProfile?.templateId === task.temporaryRoleTemplateId);
-        const rolePrompt = task?.temporaryRolePrompt ?? (role ? role.promptProfile?.rolePrompt : undefined);
-        await runtime.create(rolePrompt === undefined ? member : { ...member, ...(role && { role: role.role }),
-          promptProfile: { ...member.promptProfile, rolePrompt },
-        }, parent);
+        try { await runtime.create(member, parent); }
+        catch (error) {
+          await runtime.discardCreation(member).catch(onError);
+          onError(error);
+          throw error;
+        }
       },
-      async archive(member) { await runtime.release(member); await native.workspaceRegistry.archiveSession(member.sessionId); },
+      archive: member => runtime.archive(member),
     },
-    notify: notice => ctx.logger.warn(notice.content),
+    async notify(notice) {
+      ctx.logger.warn(notice.content);
+      if (notice.kind !== 'assignee_unavailable' || !notice.recipients.includes('root')) return;
+      const root = ledger.get('agents', notice.roomId);
+      if (root?.status !== 'active' || !root.inRoster) return;
+      await bus.publish({
+        roomId: notice.roomId, runId: notice.runId, actor: { source: 'system', actorId: 'orchestrator' },
+        senderSessionId: root.sessionId, to: root.agentId, kind: 'system_notice', content: notice.content,
+        idempotencyKey: `assignee-unavailable:${notice.runId}:${notice.subjectId}:${notice.createdAt}`,
+      }).catch(onError);
+    },
   });
   const members = new MemberManager({
     records: {
@@ -581,14 +658,23 @@ async function attachNativeRoom(ctx: HostContext, native: NativeRoomServices, le
     hasInboxEntry,
   };
   const budget = new BudgetMonitor({ ledger, readUsage: id => readers.readTokenUsage(id),
+    readRoomUsage(roomId) {
+      // 审计只保存用量样本，模型的输入发言和输出快照都不落账。
+      const samples = ledger.list('audit').flatMap(row => {
+        if (row.roomId !== roomId || row.action !== usageAction) return [];
+        const usage = providerUsageSchema.safeParse(row.detail);
+        return usage.success ? [{ time: row.createdAt, usage: usage.data }] : [];
+      });
+      return readers.projectAuxiliaryUsage(roomId, samples);
+    },
     stop: notice => operations.stopForBudget(notice), notify: notice => operations.notifyBudget(notice),
   });
   const operations: RoomOperations = new RoomOperations({ ledger, completions, coordinator, publish: request => bus.publish(request),
     model: { messages: { ledger, bus }, tasks, results: completions, plans: approvals, members },
     lifecycle: { ledger, runtime: lifecycleRuntime, approvals, authorize: input => owner(input.userId) },
     budget: { monitor: budget, authorize: input => owner(input.userId) },
-    users: { ledger, tasks, members, approvals, reports: bus, coordinator,
-      resolveRole: (room, id) => setup.resolveRole(room, id),
+    users: { ledger, tasks, members, approvals, reports: bus, coordinator, roundtableScheduling,
+      validateModel: model => setup.validateModel(model), resolveRole: (room, id) => setup.resolveRole(room, id),
       async rename(roomId, title) {
         const root = ledger.get('agents', roomId);
         const result = await runtime.forDelivery(root);
@@ -619,6 +705,7 @@ async function attachNativeRoom(ctx: HostContext, native: NativeRoomServices, le
   });
   const readSession: SessionEventReader = async id => (await readers.read(id))?.events.flatMap(raw => sessionEvent(raw) ?? []);
   const views = new RoomReadModels({ ledger, readSession,
+    roundtableWaiting: roomId => roundtableScheduling.waitingForDecision(roomId),
     readActivity(member) {
       const live = native.agents.get(member.agentId);
       if (live?.status !== 'running') return undefined;
@@ -626,7 +713,12 @@ async function attachNativeRoom(ctx: HostContext, native: NativeRoomServices, le
       return Array.isArray(question?.pending) && question.pending.length > 0 ? 'waiting_input' : 'running';
     },
   });
-  const ports = roomHostPorts(native, sdk, ledger, readers, persistence);
+  const skillCatalog = new RoomSkillCatalog({
+    acquireScope: () => native.agentPresets.acquireScope(roomPreset),
+    snapshot: options => native.skills.snapshot(options),
+  });
+  const detachSkills = source.on('skills/change', () => skillCatalog.invalidate());
+  const ports = roomHostPorts(native, sdk, ledger, readers, persistence, skillCatalog);
   const endpoints = new RoomEndpoints({ ...ports, ledger, views, operations, setup, templates, recovery, onError,
     async afterCreate(roomId, title) {
       await bus.finishStartupReconciliation(roomId);
@@ -646,8 +738,36 @@ async function attachNativeRoom(ctx: HostContext, native: NativeRoomServices, le
     const id = objectRow(objectRow(payload)?.agent)?.id;
     for (const agent of rootConfigurations.keys()) if (agent.id === id) rootConfigurations.delete(agent);
   });
+  const detachRoundtable = ledger.subscribe(changes => {
+    const rosterChanged = new Set<string>();
+    const scheduleChanged = new Set<string>();
+    const stopped = new Set<string>();
+    for (const { table, key } of changes) {
+      if (table === 'audit') {
+        const row = ledger.get('audit', key);
+        if (row?.action === 'lifecycle/intent' && (row.detail.operation === 'terminateAll' || row.detail.operation === 'archiveRoom' ||
+            row.detail.operation === 'budgetStopRoom')) {
+          stopped.add(row.roomId);
+          roundtable.stop(row.roomId);
+          roundtableScheduling.stop(row.roomId);
+        }
+      } else if (table === 'agents') {
+        const member = ledger.get('agents', key);
+        if (member) rosterChanged.add(member.roomId);
+      } else if (table === 'mailbox') {
+        const message = ledger.get('mailbox', key);
+        if (message?.kind === 'notice' || message?.kind === 'question') scheduleChanged.add(message.roomId);
+      }
+    }
+    for (const roomId of rosterChanged) {
+      roundtable.onRosterChanged(roomId);
+      scheduleChanged.add(roomId);
+    }
+    for (const roomId of scheduleChanged) if (!stopped.has(roomId)) roundtableScheduling.onRoomChanged(roomId);
+  });
   ctx.effect(() => async () => {
-    endpoints.close(); defineRoot?.(); detachRoot?.(); await bus.close();
+    detachRoundtable(); roundtable.close(); roundtableScheduling.close();
+    endpoints.close(); defineRoot?.(); detachRoot?.(); detachSkills?.(); await bus.close();
     await Promise.all([...rootConfigurations.values()].map(root => root.fiber.dispose()));
     rootConfigurations.clear();
   });
@@ -656,11 +776,9 @@ async function attachNativeRoom(ctx: HostContext, native: NativeRoomServices, le
   await budget.startup();
   if (disposed()) return;
   const detachRecovery = recovery.attach();
-  const fanout = new UserInputFanout({ ledger, async deliver(member, input) {
-    const target = await runtime.forDelivery(member);
-    if (target.kind === 'ready') target.agent.followup(nativeMessage(input.content, input.source));
-  } });
-  const events = new EventHandlers({ bus, coordinator, fanout,
+  const events = new EventHandlers({ bus, coordinator, onError,
+    onInboxDiscarded: (roomId, sessionId, evidence) => roundtableScheduling.onInboxDiscarded(roomId, sessionId, evidence),
+    onActivityChanged: roomId => endpoints.noteSessionChange(roomId),
     locate(sessionId) {
       const member = ledger.get('agents', sessionId);
       return member && { roomId: member.roomId, agentId: member.agentId };
@@ -676,7 +794,7 @@ async function attachNativeRoom(ctx: HostContext, native: NativeRoomServices, le
     });
   } });
   const detachViewUpdates = source.on('session/event', (payload, raw) => {
-    void onRoomSessionEvent(ledger, endpoints, fanout, payload, raw).catch(onError);
+    void onRoomSessionEvent(ledger, endpoints, roundtableScheduling, payload, raw).catch(onError);
   });
   const detachBudget = bindBudgetEvents(source, id => budget.onSessionUsage(id), onError);
   const detachGate = ctx.on?.('llm/stream', (request, next) => (async function* () {
@@ -695,6 +813,7 @@ async function attachNativeRoom(ctx: HostContext, native: NativeRoomServices, le
     const agent = root && native.agents.get(root.agentId);
     if (root && agent?.status === 'idle') await configureRoot(root, room, agent);
     await bus.finishStartupReconciliation(room.roomId);
+    roundtableScheduling.onRoomChanged(room.roomId);
   }
   ctx.inject?.(['tools', 'agents'], toolContext => {
     if (disposed()) return;
@@ -716,7 +835,7 @@ function memberRecords(reader: LedgerReader): MemberRecordReader {
 }
 
 function roomHostPorts(native: NativeRoomServices, sdk: Awaited<ReturnType<typeof installedRoomSdk>>, ledger: RunLedger,
-  readers: RecoveryCoordinatorOptions['sessions'], persistence: NativeReaders['sessionPersistence']): RoomHostPorts {
+  readers: RecoveryCoordinatorOptions['sessions'], persistence: NativeReaders['sessionPersistence'], skillCatalog: RoomSkillCatalog): RoomHostPorts {
   return {
     async resolveSession(user, roomId, access) {
       if (user.userId !== 'owner') return undefined;
@@ -737,6 +856,12 @@ function roomHostPorts(native: NativeRoomServices, sdk: Awaited<ReturnType<typeo
       const settled = await Promise.allSettled(native.llm.listProviders().map(async provider =>
         (await native.llm.listModels(provider.id)).map(model => ({ provider: provider.id, model: model.id, label: model.name }))));
       return settled.flatMap(item => item.status === 'fulfilled' ? item.value : []);
+    },
+    async listSkills(session) {
+      const skills = await skillCatalog.list(session.sessionId, session.workspace);
+      return skills.map(({ name, description, whenToUse, invocation }) => ({
+        name, description, ...(whenToUse === undefined ? {} : { whenToUse }), modelInvocable: invocation.modelInvocable,
+      }));
     },
     async previewPrompt(member) {
       const live = native.agents.get(member.agentId);
@@ -816,7 +941,7 @@ function nativeInputText(raw: unknown): string {
   }).join('\n');
 }
 
-async function onRoomSessionEvent(ledger: RunLedger, endpoints: RoomEndpoints, fanout: UserInputFanout, payload: unknown, raw: unknown) {
+async function onRoomSessionEvent(ledger: RunLedger, endpoints: RoomEndpoints, roundtable: RoundtableScheduling, payload: unknown, raw: unknown) {
   const input = objectRow(payload);
   const sessionId = objectRow(input?.session ?? input)?.id;
   if (typeof sessionId !== 'string') return;
@@ -835,6 +960,6 @@ async function onRoomSessionEvent(ledger: RunLedger, endpoints: RoomEndpoints, f
   }
   if (room.status === 'active' && room.mode === 'roundtable' && event.type === 'user/message' && objectRow(data?.source)?.kind === 'user' && typeof data?.id === 'string') {
     const text = nativeInputText(event);
-    if (text) await fanout.fanoutOne(room.roomId, { originalMessageId: data.id, text });
+    if (text) roundtable.onUserInput(room.roomId, { originalMessageId: data.id, text });
   }
 }

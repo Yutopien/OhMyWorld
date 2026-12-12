@@ -5,7 +5,7 @@ import { DomainFacility } from '@deepseek-ai/dsh-storage-domain';
 import { JsonStorageBackend } from '@deepseek-ai/dsh-storage-json';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { RunLedger } from '../../src/storage';
-import { RoomEventLogView, nextRoomEventSeq } from '../../src/views';
+import { RoomEventLogView, RoomReadModels, nextRoomEventSeq } from '../../src/views';
 import type { NativeSessionEvent } from '../../src/views';
 import type { AgentRecord, CheckpointRecord, RoomRecord, RunRecord, TaskRecord } from '../../src/types';
 
@@ -74,7 +74,7 @@ async function fixture() {
     ],
   };
   const view = new RoomEventLogView({ ledger, readSession: async sessionId => sessionEvents[sessionId] });
-  return { ledger, view, room };
+  return { ledger, view, room, sessionEvents };
 }
 
 describe('Task 6.2 房间事件只读聚合', () => {
@@ -111,5 +111,42 @@ describe('Task 6.2 房间事件只读聚合', () => {
     const f = await fixture();
     expect(nextRoomEventSeq(f.room)).toBe(11);
     expect(await f.view.list('missing-room')).toEqual([]);
+  });
+
+  it('房间时间线不展示 DSH runtime-context 用户消息，只保留真实用户发言', async () => {
+    const f = await fixture();
+    const rootSession = 'root-session';
+    const runtimeEvent: NativeSessionEvent = {
+      type: 'user/message', seq: 4, timestamp: now + 3, agentId: 'root', messageId: 'runtime-1',
+      data: {
+        role: 'user', id: 'runtime-1',
+        source: { kind: 'runtime-context', form: 'snapshot' },
+        content: [{ type: 'text', text: '<system-reminder>\nCurrent DSH file policy: workspace-write.\n</system-reminder>' }],
+      },
+    };
+    const realEvent: NativeSessionEvent = {
+      type: 'user/message', seq: 5, timestamp: now + 4, agentId: 'root', messageId: 'user-2',
+      data: { role: 'user', id: 'user-2', source: { kind: 'user' }, content: [{ type: 'text', text: '真实用户发言' }] },
+    };
+    const intermediateEvent: NativeSessionEvent = {
+      type: 'assistant/message', seq: 6, timestamp: now + 5, agentId: 'root',
+      data: {
+        message: {
+          role: 'assistant',
+          source: { kind: 'model' },
+          content: [{ type: 'text', text: 'Let me first check the situation in this room.' },
+            { type: 'tool-call', id: 'call-1', name: 'room_member_list', arguments: '{}' }],
+        },
+      },
+    };
+    const sessions: Record<string, readonly NativeSessionEvent[]> = {
+      ...f.sessionEvents, [rootSession]: [...(f.sessionEvents[rootSession] ?? []), runtimeEvent, realEvent, intermediateEvent],
+    };
+    const models = new RoomReadModels({ ledger: f.ledger, readSession: async sessionId => sessions[sessionId] });
+    const timeline = await models.listTimeline(roomId);
+    expect(JSON.stringify(timeline)).not.toContain('system-reminder');
+    expect(JSON.stringify(timeline)).not.toContain('Current DSH file policy');
+    expect(JSON.stringify(timeline)).not.toContain('Let me first check');
+    expect(timeline.find(event => event.sourceId === `${rootSession}:5`)?.text).toBe('真实用户发言');
   });
 });

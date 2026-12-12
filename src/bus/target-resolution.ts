@@ -1,14 +1,18 @@
 import type { DeliveryAgent, NativeAgent } from '../runtime';
 import { transitionCheckpoint, transitionRun, transitionTask } from '../state-machines';
 import type { LedgerReader, LedgerTransaction } from '../storage';
+import { isDeliveryEligible } from '../types';
 import type { AgentRecord, MailboxRecord } from '../types';
 
 export type DeliveryReviewReason = 'session_missing' | 'resume_failed' | 'delivery_unconfirmed';
 
-/** 档案门禁先于运行时查找，归档和移出名单的成员无法获得投递。 */
+/** 在查找原生实例之前核对房间、常驻名单或临时任务绑定。 */
 export function eligibleTarget(reader: LedgerReader, roomId: string, targetId: string): AgentRecord | undefined {
   const member = reader.get('agents', targetId);
-  return member?.roomId === roomId && member.inRoster && member.status !== 'archived' ? member : undefined;
+  if (member?.roomId !== roomId) return undefined;
+  const task = member.lifecycle === 'temporary' && member.currentTaskId !== undefined
+    ? reader.get('tasks', member.currentTaskId) : undefined;
+  return isDeliveryEligible(member, task) ? member : undefined;
 }
 
 export async function resolveDeliveryTarget(

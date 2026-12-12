@@ -69,6 +69,19 @@ describe('自由圆桌策略', () => {
       .toMatchObject({ agentId: 'jia', reason: 'rotation' });
   });
 
+  it('圆桌以完整名册为轮转基准，只选有待处理输入的成员', () => {
+    const engine = new TopologyEngine('roundtable');
+    engine.init([resident('jia'), resident('yi'), resident('bing')]);
+    expect(engine.selectNextSpeaker({ lastSpeakerId: 'yi', availableSpeakerIds: ['jia', 'bing'] }))
+      .toMatchObject({ agentId: 'bing', reason: 'rotation' });
+    expect(engine.selectNextSpeaker({ availableSpeakerIds: ['jia', 'bing'], events: [
+      { eventSeq: 1, eventType: 'notice', actor: 'jia', target: 'host', handRaise: true },
+      { eventSeq: 2, eventType: 'message', actor: 'yi', replyTo: 'bing' },
+    ] })).toMatchObject({ agentId: 'bing', reason: 'reply' });
+    expect(engine.selectNextSpeaker({ availableSpeakerIds: [] })).toEqual({ agentId: null, reason: 'no_participants' });
+    expect(engine.selectNextSpeaker({ availableSpeakerIds: [], round: 11 })).toMatchObject({ agentId: null, reason: 'round_limit' });
+  });
+
   it('圆桌到达轮次上限时停下来等用户决定继续或结束', () => {
     const engine = new TopologyEngine('roundtable');
     const init = engine.init([resident('jia'), resident('yi')], { maxRounds: 2 });
@@ -100,6 +113,23 @@ describe('自由圆桌策略', () => {
     expect(jia.messages).toHaveLength(2);
     expect(yi.messages).toEqual(jia.messages);
     expect(yi.snapshot).toEqual(snapshot);
+  });
+
+  it('上下文只路由公开发言和属于当前成员的私信、汇报及系统通知', () => {
+    const events = [
+      { eventSeq: 1, eventType: 'message' as const, actor: 'yi', target: 'broadcast', contentRef: 'public' },
+      { eventSeq: 2, eventType: 'message' as const, actor: 'yi', target: 'jia', contentRef: 'private' },
+      { eventSeq: 3, eventType: 'report' as const, actor: 'worker', target: 'jia', contentRef: 'report' },
+      { eventSeq: 4, eventType: 'system' as const, actor: 'orchestrator', target: 'jia', contentRef: 'system' },
+      { eventSeq: 5, eventType: 'node_result' as const, actor: 'worker', target: 'jia', contentRef: 'internal' },
+      { eventSeq: 6, eventType: 'message' as const, actor: 'worker', contentRef: 'unaddressed' },
+    ];
+    const refs = (mode: 'roundtable' | 'supervisor' | 'pipeline', member: string) =>
+      new TopologyEngine(mode).filterContext(member, { events }).messages.map(message => message.contentRef);
+    expect(refs('roundtable', 'yi')).toEqual(['public']);
+    expect(refs('roundtable', 'jia')).toEqual(['public', 'private', 'report', 'system']);
+    expect(refs('supervisor', 'jia')).toEqual(['private', 'report', 'system']);
+    expect(refs('pipeline', 'jia')).toEqual(['private', 'report', 'system']);
   });
 });
 

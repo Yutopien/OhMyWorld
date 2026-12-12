@@ -71,7 +71,7 @@ function fixture(
   const deps = {
     records,
     resolveRole: vi.fn<MemberManagerDependencies['resolveRole']>((_room, templateId) => templateId === 'reviewer'
-      ? { role: '核验专员', rolePrompt: '核验交付结果' } : undefined),
+      ? { role: '核验专员', rolePrompt: '核验交付结果', skills: ['office', 'office-docx'] } : undefined),
     validateModel: vi.fn<MemberManagerDependencies['validateModel']>(reference => {
       if (reference.provider !== 'dsh' || !['main', 'review'].includes(reference.model)) {
         throw new Error('模型不可用，请在 DSH 设置中检查渠道或模型');
@@ -138,6 +138,20 @@ describe('常驻成员管理', () => {
     expect(setup.agent(agentId)).not.toHaveProperty('currentTaskId');
     expect(setup.deps.disposeTasks).not.toHaveBeenCalled();
     expect(setup.deps.reportBackgroundError).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { roleTemplateId: 'reviewer', expected: ['office', 'office-docx'] },
+    { roleTemplateId: 'reviewer', skills: [], expected: [] },
+    { rolePrompt: '自定义角色', expected: [] },
+  ])('创建成员采用显式技能、角色默认值或空清单，并保留工具限制 $expected', async ({ expected, ...role }) => {
+    const setup = fixture();
+    const { agentId } = await setup.manager.create(roomId, user, { name: '技能成员', ...role });
+    await created(setup, agentId);
+    expect(setup.deps.createRuntime).toHaveBeenCalledWith(expect.objectContaining({
+      skills: expected, tools: { deny: ['bash', 'write'], allowTemporaryOverride: false },
+    }), setup.room, root);
+    expect(setup.agent(agentId)?.skills).toEqual(expected);
   });
 
   it('失败时清理半成品并释放创建预留，不发布成功事件或审计', async () => {
@@ -211,6 +225,23 @@ describe('常驻成员管理', () => {
     expect(setup.records.listAgents(roomId)).toEqual([root]);
     expect(setup.deps.createRuntime).not.toHaveBeenCalled();
     expect(setup.audits()).toEqual([]);
+  });
+
+  it('房间不限额时可创建并配置成员的正整数预算', async () => {
+    const setup = fixture();
+    setup.room.budget.limit = 0;
+    const withBudget = await setup.manager.create(roomId, user, { ...reviewer, budgetTokens: 1500 });
+    await created(setup, withBudget.agentId);
+    expect(setup.agent(withBudget.agentId)?.budget?.limit).toBe(1500);
+    const withoutBudget = await setup.manager.create(roomId, user, { ...reviewer, name: '无子预算' });
+    await created(setup, withoutBudget.agentId);
+    expect(setup.agent(withoutBudget.agentId)?.budget).toBeUndefined();
+    await expect(setup.manager.updateConfig(roomId, user, withoutBudget.agentId, { budget: { limit: 2000, policy: 'alert' } }))
+      .resolves.toMatchObject({ budget: { limit: 2000 } });
+    await expect(setup.manager.updateConfig(roomId, user, withoutBudget.agentId, { budget: { limit: 0, policy: 'alert' } }))
+      .rejects.toMatchObject({ code: 'invalid-config' });
+    await expect(setup.manager.create(roomId, user, { ...reviewer, name: '无效子预算', budgetTokens: 0 }))
+      .rejects.toMatchObject({ code: 'invalid-config' });
   });
 
   it('名单保留常驻创建关系和用量，排除临时及归档成员', () => {

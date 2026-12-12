@@ -3,6 +3,7 @@ import type { RoomAction, RoomReadView, RoomTemplateKind } from '../../src/contr
 import type { JsonObject, JsonValue } from '../../src/types';
 import { roomErrorText, useRoomText } from '../room-client';
 import type { RoomClient } from '../room-client';
+import { SkillPicker, readSkillNames } from '../skills';
 import { isJsonObject, jsonText, readJsonObject } from './PipelineSettings';
 
 const kinds = { role: '角色模板', organization: '组织模板', pipeline: '流水线模板' } as const;
@@ -35,6 +36,18 @@ function newDraft(kind: RoomTemplateKind): Draft {
     ? { members: [{ localId: 'root', name: '', roleTemplateId: '' }] }
     : { definition: { nodes: [{ nodeId: 'step-1', role: '', inputContract: {}, outputContract: {}, completionCriteria: '' }], edges: [] } };
   return { kind, templateId: '', name: '', body: jsonText(body) };
+}
+
+function editableRoleSkills(draft: Draft | undefined) {
+  if (draft?.kind !== 'role') return;
+  try {
+    const body = readJsonObject(draft.body, '');
+    if (!isJsonObject(body.role)) return;
+    const skills = body.role.skills === undefined ? [] : readSkillNames(body.role.skills);
+    if (skills) return { body, role: body.role, skills };
+  } catch {
+    // 保留尚未写完的 JSON，由保存时的校验反馈具体错误。
+  }
 }
 
 function pipelineNodes(definition: JsonValue | undefined): { nodeId: string; role: string; reworkTo?: string }[] {
@@ -81,6 +94,7 @@ export function TemplateLibrary({ client, room, readOnly }: TemplateLibraryProps
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
   const [status, setStatus] = useState('');
+  const roleSkills = editableRoleSkills(draft);
 
   useEffect(() => {
     let active = true;
@@ -126,6 +140,12 @@ export function TemplateLibrary({ client, room, readOnly }: TemplateLibraryProps
       const metadata = { templateId: draft.templateId.trim(), name: draft.name.trim(), kind: draft.kind };
       if (!metadata.templateId || !metadata.name) throw new Error(t('请填写模板标识和名称'));
       const body = readJsonObject(draft.body, t('模板配置必须是 JSON 对象'));
+      if (draft.kind === 'role') {
+        if (!isJsonObject(body.role)) throw new Error(t('角色模板必须包含 role 对象'));
+        if (body.role.skills !== undefined && !readSkillNames(body.role.skills)) {
+          throw new Error(t('role.skills 必须是非空技能名组成的数组'));
+        }
+      }
       const input: JsonObject = { ...body, ...metadata };
       const editVersion = draft.version === undefined ? {} : { expectedVersion: draft.version };
       if (draft.kind === 'pipeline') {
@@ -209,6 +229,9 @@ export function TemplateLibrary({ client, room, readOnly }: TemplateLibraryProps
         </label>
         <label>{t('模板名称')} <input required value={draft.name} onChange={event => setDraft({ ...draft, name: event.target.value })} /></label>
         <label>{t('模板配置（JSON）')} <textarea required rows={8} value={draft.body} onChange={event => setDraft({ ...draft, body: event.target.value })} /></label>
+        {roleSkills && <SkillPicker client={client} value={roleSkills.skills} onChange={skills => {
+          setDraft({ ...draft, body: jsonText({ ...roleSkills.body, role: { ...roleSkills.role, skills } }) });
+        }} />}
         {draft.kind === 'pipeline' && <p>{t('可粘贴与 Agent 讨论得到的草案，工序角色填写角色模板标识。')}</p>}
         <button type="submit">{t(draft.kind === 'pipeline' ? '预览模板草案' : '保存用户模板')}</button>
         <button type="button" onClick={() => openEditor()}>{t('取消')}</button>

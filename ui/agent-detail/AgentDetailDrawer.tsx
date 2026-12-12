@@ -27,7 +27,8 @@ interface AgentDetailDrawerProps {
 export function AgentDetailDrawer({ room, agentId, client, readOnly, onClose, openTrajectory }: AgentDetailDrawerProps) {
   const t = useRoomText();
   const node = room.nodes.find(item => item.agentId === agentId);
-  const member = room.members.find(item => item.agentId === agentId) ?? node;
+  const member = room.members.find(item => item.agentId === agentId) ?? node ??
+    room.inactiveMembers?.find(item => item.agentId === agentId);
   return <aside className="rm-agent-detail" aria-label={t('成员详情')}>
     <header className="rm-header">
       <h2>{member?.name ?? t('成员详情')}</h2>
@@ -123,7 +124,7 @@ function AgentDetail({ room, member, gate, client, readOnly, openTrajectory }: A
     {settings && <>
       <PromptEditor prompt={settings.prompt} rolePrompt={settings.promptProfile.rolePrompt} readOnly={readOnly} disabled={pending} save={save} />
       <ModelSettings current={settings} client={client} nativeRoot={nativeRoot} readOnly={readOnly} disabled={pending} save={save} />
-      <ToolSettings tools={settings.tools} skills={settings.skills} budget={settings.budget} budgetLimit={room.budget.limit}
+      <ToolSettings client={client} tools={settings.tools} skills={settings.skills} budget={settings.budget} budgetLimit={room.budget.limit}
         isRoot={nativeRoot} idle={member.activity === 'idle'} readOnly={readOnly} disabled={pending} save={save} />
     </>}
   </>;

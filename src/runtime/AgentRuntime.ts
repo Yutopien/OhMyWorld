@@ -1,4 +1,5 @@
-import type { AgentRecord, ModelReference } from '../types';
+import { isDeliveryEligible } from '../types';
+import type { AgentRecord, ModelReference, TaskRecord } from '../types';
 import { AgentSingleflight } from './AgentSingleflight';
 import { modelOptions, setupAgent } from './agent-setup';
 import type { AgentSetupAdapters, LiveConfiguration, NativeAgent, NativeAgentContext, RuntimeRoomEnvironment } from './agent-setup';
@@ -36,6 +37,8 @@ export interface AgentRuntimeAdapters<A extends NativeAgent, Scope> extends Agen
   /** 在安装版 DSH 中显式注入成员作用域的配置服务。 */
   runSetup?(context: NativeAgentContext<A, Scope>, configure: (scoped: NativeAgentContext<A, Scope>) => Promise<LiveConfiguration>): Promise<LiveConfiguration>;
   readMember(agentId: string): AgentRecord | undefined | Promise<AgentRecord | undefined>;
+  /** 临时执行者投递前从已提交账本读取它绑定的任务。 */
+  readTask?(taskId: string): TaskRecord | undefined;
   onConfigurationError(member: AgentRecord, error: unknown): void;
 }
 
@@ -221,7 +224,9 @@ export class AgentRuntime<A extends NativeAgent, Scope> {
   }
 
   private canDeliver(member: AgentRecord): boolean {
-    return member.inRoster && member.status !== 'archived' && !this.closing.has(member.agentId)
+    const task = member.lifecycle === 'temporary' && member.currentTaskId !== undefined
+      ? this.adapters.readTask?.(member.currentTaskId) : undefined;
+    return isDeliveryEligible(member, task) && !this.closing.has(member.agentId)
       && !this.ctx.workspaceRegistry.archivedSessionIds.includes(member.sessionId);
   }
 

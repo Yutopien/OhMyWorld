@@ -1,4 +1,4 @@
-import { TopologyError } from '../TopologyEngine';
+import { deliveryMessages, TopologyError } from '../TopologyEngine';
 import type {
   ArtifactReference, DeliveryPlan, MessageOutcome, SpeakerDecision, TopologyAgent, TopologyConfig, TopologyContext,
   TopologyFacts, TopologyIncomingMessage, TopologyInitResult, TopologyResult, TopologyResultSummary, TopologyStats,
@@ -52,20 +52,20 @@ export class RoundtableStrategy implements TopologyStrategy {
     if (round > maxRounds && context.userDecision !== 'continue') {
       return { agentId: null, reason: context.userDecision === 'finish' ? 'finished' : 'round_limit', round };
     }
-
-    const byId = new Map(members.map(agent => [agent.agentId, agent]));
+    const available = context.availableSpeakerIds === undefined ? members :
+      members.filter(member => context.availableSpeakerIds?.includes(member.agentId));
+    if (available.length === 0) return { agentId: null, reason: 'no_participants' };
+    const byId = new Set(available.map(agent => agent.agentId));
     const events = context.events ?? [];
     // 只有最近一条带点名或回应的事实决定本轮首位，避免旧点名反复抢占。
     for (let index = events.length - 1; index >= 0; index -= 1) {
       const event = events[index];
       if (!event || (event.eventType !== 'user_input' && event.eventType !== 'message')) continue;
       for (const mention of event.mentions ?? []) {
-        const target = byId.get(mention);
-        if (target) return { agentId: target.agentId, reason: 'mentioned', round };
+        if (byId.has(mention)) return { agentId: mention, reason: 'mentioned', round };
       }
       if (event.replyTo) {
-        const target = byId.get(event.replyTo);
-        if (target) return { agentId: target.agentId, reason: 'reply', round };
+        if (byId.has(event.replyTo)) return { agentId: event.replyTo, reason: 'reply', round };
       }
       break;
     }
@@ -75,34 +75,23 @@ export class RoundtableStrategy implements TopologyStrategy {
     const raised = new Set(events
       .filter(event => event.eventType === 'notice' && event.target === 'host' && event.handRaise === true && byId.has(event.actor))
       .map(event => event.actor));
-    const raisedMember = members.find(agent => raised.has(agent.agentId) && !spoken.has(agent.agentId));
+    const raisedMember = available.find(agent => raised.has(agent.agentId) && !spoken.has(agent.agentId));
     if (raisedMember) return { agentId: raisedMember.agentId, reason: 'hand_raise', round };
 
     // 从上一发言者的下一位开始，跳过本轮已发言者和临时成员。
     const lastIndex = context.lastSpeakerId === undefined
       ? -1
       : members.findIndex(agent => agent.agentId === context.lastSpeakerId);
-    for (let offset = 1; offset <= members.length; offset += 1) {
-      const candidate = members[(lastIndex + offset) % members.length];
-      if (candidate && !spoken.has(candidate.agentId)) {
-        return { agentId: candidate.agentId, reason: 'rotation', round };
-      }
-    }
-    const first = members[0];
-    return first ? { agentId: first.agentId, reason: 'rotation', round } : { agentId: null, reason: 'no_participants' };
+    const rotated = [...members.slice(lastIndex + 1), ...members.slice(0, lastIndex + 1)]
+      .filter(member => byId.has(member.agentId));
+    const next = rotated.find(member => !spoken.has(member.agentId)) ?? rotated[0];
+    return next ? { agentId: next.agentId, reason: 'rotation', round } : { agentId: null, reason: 'no_participants' };
   }
 
   filterContext(agentId: string, facts: TopologyFacts): DeliveryPlan {
-    // 圆桌的讨论历史是逻辑共享的：每人拿到同一份三栏快照和本轮新增发言，但各自独立投递。
-    const messages = (facts.events ?? [])
-      .filter(event => event.eventType === 'message' || event.eventType === 'user_input')
-      .map(event => ({
-        eventSeq: event.eventSeq,
-        kind: event.eventType === 'user_input' ? 'user_input' as const : 'message' as const,
-        ...(event.contentRef === undefined ? {} : { contentRef: event.contentRef }),
-      }));
+    // 广播发言共享，点对点业务仍只路由给实际收件人。
     return {
-      messages,
+      messages: deliveryMessages(agentId, facts.events ?? [], true),
       artifacts: [],
       ...(facts.snapshot === undefined ? {} : { snapshot: facts.snapshot }),
     };

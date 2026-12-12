@@ -30,6 +30,8 @@ export const taskSchema = defineTable('taskId', shape({
   execution: oneOf(['existing-member', 'temporary-agent']),
   temporaryRoleTemplateId: nonblank,
   temporaryRolePrompt: nonblank,
+  // 用户显式选择的角色技能副本，可随旧任务的缺省配置一起读取。
+  temporaryRoleSkills: listOf(nonblank),
   temporaryParentAgentId: nonblank,
 }), record => hasManualCompletionEvidence(record));
 

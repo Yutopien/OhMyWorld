@@ -214,6 +214,10 @@ export interface RoomRecoveryRunView {
 export interface RoomReadView extends RoomView, Readonly<RoomRecord> {
   readonly runs: readonly RoomRunDetailView[];
   readonly rootAgentId?: string;
+  /** 供成员管理查看的归档或名单外常驻成员，不计入活动名单。 */
+  readonly inactiveMembers?: readonly RoomMemberView[];
+  /** 达到自由圆桌轮次上限后等待用户决定。 */
+  readonly roundtableWaiting?: boolean;
   readonly timeline: readonly RoomTimelineEventView[];
   readonly nodes: readonly RoomNodeView[];
   readonly edges: readonly RoomNodeEdgeView[];

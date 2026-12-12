@@ -1,4 +1,4 @@
-import { budget, budgetTrackingFields, modelReference, promptProfile, roomMode, tools } from './configuration';
+import { budget, budgetTrackingFields, modelReference, promptProfile, roomBudget, roomMode, tools } from './configuration';
 import { pipelineDefinition } from './pipelines';
 import {
   boolean, defineTable, dictionary, integerBetween, listOf, nonblank, nonnegativeInteger, oneOf,
@@ -14,6 +14,14 @@ const snapshotMember = shape({ localId: nonblank, name: nonblank, role: nonblank
   skills: listOf(nonblank),
   budget,
 });
+
+/** 房间未配置高级选项时，运行时和表单共用的默认值。 */
+export const ROOM_ADVANCED_DEFAULTS = {
+  maxDepth: 2,
+  retryLimit: 3,
+  reworkLimit: 2,
+  timeoutMinutes: 30,
+} as const;
 
 /** 快照按字段保存房间配置和模板副本，模型配置沿用 DSH 目录引用。 */
 const configSnapshot = shape({ configVersion: positiveInteger }, {
@@ -43,7 +51,7 @@ export const roomSchema = defineTable('roomId', shape({
   // 草案未定义完整枚举，v1 区分可用与已归档。
   status: oneOf(['active', 'archived']),
   configSnapshot,
-  budget,
+  budget: roomBudget,
   lastEventSeq: nonnegativeInteger,
   createdAt: timestamp,
   updatedAt: timestamp,

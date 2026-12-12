@@ -6,6 +6,7 @@ import type { DeliveryAgent, NativeAgent, RuntimeSessionSnapshot } from '../runt
 import { transitionCheckpoint, transitionRun, transitionTask } from '../state-machines';
 import type { TaskState } from '../state-machines';
 import type { LedgerReader, LedgerTransaction, RunLedger } from '../storage';
+import { ROOM_ADVANCED_DEFAULTS } from '../types';
 import type { AgentRecord, CheckpointRecord, InterruptRecord, JsonObject, PipelineStepRecord, RunRecord, TaskRecord } from '../types';
 import type { MailboxReconciliation } from './mailbox-reconciliation';
 
@@ -477,7 +478,7 @@ export class RecoveryCoordinator {
     for (const run of ledger.list('runs').filter(row => row.status === 'running')) {
       const room = ledger.get('rooms', run.roomId);
       if (room?.status !== 'active') continue;
-      const timeout = (room.configSnapshot.timeoutMinutes ?? 30) * 60_000;
+      const timeout = (room.configSnapshot.timeoutMinutes ?? ROOM_ADVANCED_DEFAULTS.timeoutMinutes) * 60_000;
       for (const subject of executionSubjects(ledger, run).filter(item => item.row.status === 'running')) {
         const checkpoint = lastCheckpoint(ledger, run.runId, subject);
         if (checkpoint?.status === 'running' && now - checkpoint.createdAt >= timeout) {

@@ -1,10 +1,16 @@
+import { z } from 'zod';
 import type { ConsensusSnapshot } from '../topology';
+
+const columns = ['已定案事项', '争议焦点', '各角色最新立场'] as const;
+const consensusFields = z.object({
+  settled: z.array(z.string()), disputes: z.array(z.string()), stances: z.record(z.string(), z.string()),
+});
 
 /** 三栏摘要调用：只接收上一版快照与本轮新增发言，不接触任何工具或 Skills。 */
 export type ConsensusGenerator = (input: {
   readonly previous?: ConsensusSnapshot;
   readonly utterances: readonly string[];
-}) => Promise<ConsensusSnapshot | string>;
+}, roomId: string, signal: AbortSignal) => Promise<ConsensusSnapshot | string>;
 
 export interface ConsensusNotice {
   readonly kind: 'roundtable/consensus-failed';
@@ -16,51 +22,57 @@ export interface ConsensusNotice {
 export interface RoundtableConsensusOptions {
   generate: ConsensusGenerator;
   notify?: (notice: ConsensusNotice) => void | Promise<void>;
-  now?(): number;
+  onError?: (error: unknown) => void;
 }
+
+type RefreshResult = { ok: true; snapshot: ConsensusSnapshot } | { ok: false; snapshot?: ConsensusSnapshot; error: unknown };
 
 interface RoomConsensusState {
   snapshot?: ConsensusSnapshot;
   pending: string[];
-  revision: number;
+  flight?: { controller: AbortController; result: Promise<RefreshResult> };
+}
+
+/** 把当前三栏快照渲染成成员共用的 L3 前缀。 */
+export function formatConsensusPrompt(consensus: ConsensusSnapshot | undefined): string {
+  return consensus ? JSON.stringify({ roundtable: { consensus } }) : '';
 }
 
 /** 把轻量模型返回的纯文本三栏解析成结构化快照。 */
 export function parseConsensusText(text: string, revision: number): ConsensusSnapshot {
   const settled: string[] = [];
   const disputes: string[] = [];
-  const stances: Record<string, string> = {};
-  let column: 'settled' | 'disputes' | 'stances' | undefined;
+  const stances = new Map<string, string>();
+  const seen = new Set<number>();
+  let column = -1;
   for (const raw of text.split(/\r?\n/)) {
     const line = raw.trim();
     if (!line) continue;
-    if (/已定案事项/.test(line)) { column = 'settled'; continue; }
-    if (/争议焦点/.test(line)) { column = 'disputes'; continue; }
-    if (/各角色最新立场/.test(line)) { column = 'stances'; continue; }
+    const heading = line.replace(/^#+\s*|[【】*：:]/g, '').trim();
+    const section = columns.findIndex(name => name === heading);
+    if (section !== -1) { column = section; seen.add(section); continue; }
     const item = line.replace(/^[-*•]\s*/, '').trim();
     if (!item) continue;
-    if (column === 'settled') settled.push(item);
-    else if (column === 'disputes') disputes.push(item);
-    else if (column === 'stances') {
+    if (column === 0) settled.push(item);
+    else if (column === 1) disputes.push(item);
+    else if (column === 2) {
       const matched = /^([^：:]+)[：:]\s*(.+)$/.exec(item);
-      if (matched?.[1] && matched[2]) stances[matched[1].trim()] = matched[2].trim();
+      if (matched?.[1] && matched[2]) stances.set(matched[1].trim(), matched[2].trim());
     }
   }
-  return { revision, settled, disputes, stances };
+  if (seen.size !== columns.length) throw new Error('摘要模型未返回完整三栏');
+  return { revision, settled, disputes, stances: Object.fromEntries(stances) };
 }
 
 function normalize(value: ConsensusSnapshot | string, revision: number): ConsensusSnapshot {
-  if (typeof value === 'string') return parseConsensusText(value, revision);
-  return {
-    revision,
-    settled: [...value.settled],
-    disputes: [...value.disputes],
-    stances: { ...value.stances },
-  };
+  if (typeof value !== 'string') return { revision, ...consensusFields.parse(value) };
+  const text = value.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, '$1');
+  if (text.startsWith('{')) return { revision, ...consensusFields.parse(JSON.parse(text)) };
+  return parseConsensusText(text, revision);
 }
 
 /**
- * 圆桌三栏共识快照：按上一版加快本轮流发言生成新版。
+ * 圆桌三栏共识快照：用上一版快照和本轮新发言生成新版。
  * 摘要失败时保留旧快照并提醒主持人，待办发言累积到下一轮重试。
  */
 export class RoundtableConsensus {
@@ -76,32 +88,53 @@ export class RoundtableConsensus {
 
   /** 读取当前快照；没有成功生成过时返回 undefined。 */
   snapshot(roomId: string): ConsensusSnapshot | undefined {
-    return this.state(roomId).snapshot;
+    return this.states.get(roomId)?.snapshot;
   }
 
-  /** 用上一版快照和累积的新增发言生成新版；失败时旧快照继续用于讨论。 */
-  async refresh(roomId: string): Promise<{ ok: true; snapshot: ConsensusSnapshot } | { ok: false; snapshot?: ConsensusSnapshot; error: unknown }> {
+  /** 输入有新的一轮时触发刷新。同房间的并发调用共享一次生成。 */
+  refresh(roomId: string): Promise<RefreshResult> {
     const state = this.state(roomId);
-    if (state.pending.length === 0 && state.snapshot !== undefined) return { ok: true, snapshot: state.snapshot };
-    if (state.pending.length === 0 && state.snapshot === undefined) {
-      return { ok: true, snapshot: { revision: 0, settled: [], disputes: [], stances: {} } };
+    if (state.flight) return state.flight.result;
+    if (state.pending.length === 0) {
+      return Promise.resolve({ ok: true, snapshot: state.snapshot ?? { revision: 0, settled: [], disputes: [], stances: {} } });
     }
-    const revision = state.snapshot === undefined ? 1 : state.snapshot.revision + 1;
+    const controller = new AbortController();
+    const utterances = state.pending.splice(0);
+    const result = Promise.resolve().then(() => this.generate(roomId, state, utterances, controller.signal)).finally(() => {
+      delete state.flight;
+    });
+    state.flight = { controller, result };
+    return result;
+  }
+
+  /** 停止正在生成的摘要并清掉未处理发言，保留最近成功的快照。 */
+  stop(roomId: string): void {
+    const state = this.states.get(roomId);
+    if (!state) return;
+    state.pending.length = 0;
+    state.flight?.controller.abort();
+  }
+
+  private async generate(roomId: string, state: RoomConsensusState, utterances: string[], signal: AbortSignal): Promise<RefreshResult> {
     try {
-      const generated = await this.options.generate({
-        ...(state.snapshot === undefined ? {} : { previous: state.snapshot }),
-        utterances: [...state.pending],
-      });
-      const snapshot = normalize(generated, revision);
+      signal.throwIfAborted();
+      const previous = state.snapshot;
+      const generated = await this.options.generate({ ...(previous === undefined ? {} : { previous }), utterances }, roomId, signal);
+      signal.throwIfAborted();
+      const snapshot = normalize(generated, (previous?.revision ?? 0) + 1);
       state.snapshot = snapshot;
-      state.revision = revision;
-      state.pending = [];
       return { ok: true, snapshot };
     } catch (error) {
-      await this.options.notify?.({
-        kind: 'roundtable/consensus-failed', roomId, recipients: ['root'],
-        content: '本轮共识快照生成失败，讨论继续，下一轮将重试',
-      });
+      if (!signal.aborted) {
+        state.pending = [...utterances, ...state.pending];
+        this.options.onError?.(error);
+        try {
+          await this.options.notify?.({ kind: 'roundtable/consensus-failed', roomId, recipients: ['root'],
+            content: '本轮共识快照生成失败，讨论继续，下一轮将重试。' });
+        } catch (noticeError) {
+          this.options.onError?.(noticeError);
+        }
+      }
       return { ok: false, ...(state.snapshot === undefined ? {} : { snapshot: state.snapshot }), error };
     }
   }
@@ -109,7 +142,7 @@ export class RoundtableConsensus {
   private state(roomId: string): RoomConsensusState {
     let state = this.states.get(roomId);
     if (!state) {
-      state = { pending: [], revision: 0 };
+      state = { pending: [] };
       this.states.set(roomId, state);
     }
     return state;

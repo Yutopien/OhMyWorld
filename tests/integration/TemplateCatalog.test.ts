@@ -181,6 +181,27 @@ describe('RoomSetup', () => {
     ]);
   });
 
+  it('建房继承内置角色技能，组织显式清单和空清单优先，并保留未安装名称', async () => {
+    const { rooms, catalog, ledger } = await setup();
+    await catalog.save(workspace, user, {
+      kind: 'organization', templateId: 'skill-team', name: '技能团队', members: [
+        { localId: 'root', name: '产品主管', roleTemplateId: 'product-manager' },
+        { localId: 'architect', name: '架构师', parentLocalId: 'root', roleTemplateId: 'architect' },
+        { localId: 'researcher', name: '研究员', parentLocalId: 'root', roleTemplateId: 'researcher', skills: ['future-skill'] },
+        { localId: 'second', name: '架构顾问', parentLocalId: 'root', roleTemplateId: 'architect', skills: [] },
+      ],
+    });
+    const created = await rooms.create(createInput('skills', { selection: { organizationTemplateId: 'skill-team' } }));
+    expect(created.root.skills).toEqual(['office', 'office-docx', 'office-pptx']);
+    expect(created.members.map(member => [member.name, member.skills])).toEqual([
+      ['架构师', ['office', 'office-docx']], ['研究员', ['future-skill']], ['架构顾问', []],
+    ]);
+    expect(ledger.get('rooms', 'skills')?.configSnapshot.members?.find(member => member.localId === 'researcher')?.skills)
+      .toEqual(['future-skill']);
+    await expect(rooms.resolveRole(created.room, 'architect')).resolves.toMatchObject({ skills: ['office', 'office-docx'] });
+    await expect(rooms.resolveRole(created.room, 'developer')).resolves.not.toHaveProperty('skills');
+  });
+
   it('父级先创建，组织快照从实际名单独立导出且只保留配置字段', async () => {
     const createRuntime = vi.fn<NonNullable<RoomSetupOptions['createRuntime']>>(async () => {});
     const { rooms, ledger, catalog } = await setup({ createRuntime });
@@ -192,7 +213,17 @@ describe('RoomSetup', () => {
         { localId: 'root', name: '主管', role: 'supervisor', rolePrompt: '甲公司的主管。' },
       ],
     });
-    const created = await rooms.create(createInput('team', { selection: { organizationTemplateId: 'my-team' } }));
+    const organization = { organizationTemplateId: 'my-team' };
+    const finite = await rooms.create(createInput('finite', { budget: { limit: 100, policy: 'alert' } }));
+    await expect(rooms.create(createInput('insufficient', { budget: finite.room.budget, selection: organization })))
+      .rejects.toMatchObject({ code: 'room/invalid-config' });
+    await expect(rooms.reselect('finite', workspace, organization)).rejects.toMatchObject({ code: 'room/invalid-config' });
+    const created = await rooms.create(createInput('team', { budget: { limit: 0, policy: 'alert' }, selection: organization }));
+    await expect(rooms.reselect('team', workspace, organization)).resolves.toMatchObject({
+      room: { budget: { limit: 0 }, configSnapshot: { members: expect.arrayContaining([
+        expect.objectContaining({ localId: 'child', budget: { limit: 120, policy: 'alert' } }),
+      ]) } },
+    });
     const [child, leaf] = created.members;
     expect(createRuntime.mock.calls.map(([member, , parent]) => [member.name, parent.name, parent.status]))
       .toEqual([['构建', '主管', 'active'], ['测试', '构建', 'active']]);
@@ -205,7 +236,9 @@ describe('RoomSetup', () => {
     expect(JSON.stringify(saved)).not.toMatch(/agentId|sessionId|apiKey|baseURL|tokenUsage/u);
     await catalog.remove(workspace, user, 'role', 'builder', 1);
     await catalog.remove(workspace, user, 'organization', 'my-team', 1);
-    await expect(rooms.resolveRole(ledger.get('rooms', 'team')!, 'builder')).resolves.toEqual({ role: 'builder', rolePrompt: '构建初版' });
+    await expect(rooms.resolveRole(ledger.get('rooms', 'team')!, 'builder')).resolves.toEqual({
+      role: 'builder', rolePrompt: '构建初版', skills: ['lint'],
+    });
     const recreated = await rooms.create(createInput('export-copy', { selection: { organizationTemplateId: 'saved-team' } }));
     expect(recreated.root.promptProfile.rolePrompt?.match(/在关键里程碑/gu)).toHaveLength(1);
     const updated = await rooms.reselect('team', workspace, { reportingStyle: 'live-stream' });

@@ -130,6 +130,28 @@ describe('R-04 预算警报确认', () => {
     expect(stop).not.toHaveBeenCalled();
   });
 
+  it('取消房间上限会停止待确认提醒，重新设限后可以再次告警', async () => {
+    const { monitor, target, notify, stop, readTarget, setUsed, setTime } = await fixture('room', 1);
+    setUsed(limit);
+    await monitor.refreshRoom(roomId);
+    expect(readTarget()?.budgetAlertState).toBe('pending_ack');
+    await expect(monitor.raiseLimit(target, userId, 0)).resolves.toBe(true);
+    expect(readTarget()?.budgetAlertState).toBeUndefined();
+    setTime(startedAt + minute);
+    setUsed(limit + 50);
+    await monitor.refreshRoom(roomId);
+    await monitor.checkReminders();
+    expect(notify).toHaveBeenCalledOnce();
+    expect(readTarget()?.tokenUsage?.outputTokens).toBe(90);
+
+    await expect(monitor.raiseLimit(target, userId, limit + 50)).resolves.toBe(true);
+    expect(readTarget()?.budgetAlertState).toBe('pending_ack');
+    await monitor.checkReminders();
+    expect(notify).toHaveBeenCalledTimes(2);
+    expect(notify).toHaveBeenLastCalledWith(expect.objectContaining({ kind: 'exceeded', used: 150, limit: 150 }));
+    expect(stop).not.toHaveBeenCalled();
+  });
+
   it('提醒间隔必须是 1 至 60 的整数，预算策略必须有效', () => {
     const config = { limit, policy: 'alert' };
     expect(budget(config)).toBe(true);
@@ -152,7 +174,9 @@ describe('R-04 预算警报确认', () => {
       await expect(monitor.acknowledge(target, invalidUserId)).resolves.toBe(false);
       await expect(monitor.raiseLimit(target, invalidUserId, 200)).resolves.toBe(false);
     }
-    for (const invalidLimit of [0, limit - 1, limit, 200.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1]) {
+    const invalidLimits = [-1, limit - 1, limit, 200.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1];
+    if (scope === 'agent') invalidLimits.push(0);
+    for (const invalidLimit of invalidLimits) {
       await expect(monitor.raiseLimit(target, userId, invalidLimit)).resolves.toBe(false);
     }
     expect(readTarget()).toEqual(pending);

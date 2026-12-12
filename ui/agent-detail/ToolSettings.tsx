@@ -2,6 +2,8 @@ import { useState } from 'react';
 import type { MemberConfigSettings } from '../../src/contracts';
 import type { AgentRecord, BudgetConfig } from '../../src/types';
 import { useRoomText } from '../room-client';
+import type { RoomClient } from '../room-client';
+import { SkillPicker } from '../skills';
 
 export interface ToolDraft { restrict: boolean; allow: string; deny: string; temporaryOverride: boolean }
 
@@ -54,6 +56,7 @@ function budgetDraft(budget?: BudgetConfig): BudgetDraft {
 }
 
 interface ToolSettingsProps {
+  client?: RoomClient;
   tools: AgentRecord['tools'];
   skills: readonly string[];
   budget: BudgetConfig | undefined;
@@ -65,23 +68,22 @@ interface ToolSettingsProps {
   save: (input: MemberConfigSettings) => Promise<boolean>;
 }
 
-export function ToolSettings({ tools, skills, budget, budgetLimit, isRoot, idle, readOnly, disabled, save }: ToolSettingsProps) {
+export function ToolSettings({ client, tools, skills, budget, budgetLimit, isRoot, idle, readOnly, disabled, save }: ToolSettingsProps) {
   const t = useRoomText();
   const [toolsDraft, setToolsDraft] = useState<ToolDraft>();
-  const [skillsDraft, setSkillsDraft] = useState<string>();
+  const [skillsDraft, setSkillsDraft] = useState<string[]>();
   const [budgetInput, setBudgetInput] = useState<BudgetDraft>();
   const currentTools = toolDraft(tools);
-  const currentSkills = skills.join('\n');
   const currentBudget = budgetDraft(budget);
   const access = toolsDraft ?? currentTools;
-  const skillText = skillsDraft ?? currentSkills;
+  const selectedSkills = skillsDraft ?? skills;
   const budgetValue = budgetInput ?? currentBudget;
   const changedTools = JSON.stringify(access) !== JSON.stringify(currentTools);
-  const changedSkills = skillText !== currentSkills;
+  const changedSkills = selectedSkills.length !== skills.length || selectedSkills.some((name, index) => name !== skills[index]);
   const invalidTool = forbiddenTool(access, isRoot);
   const limit = Number(budgetValue.limit);
   const reminder = budgetValue.policy === 'alert' && budgetValue.reminder !== '' ? Number(budgetValue.reminder) : undefined;
-  const validBudget = budgetValue.limit === '' || (Number.isSafeInteger(limit) && limit > 0 && limit <= budgetLimit &&
+  const validBudget = budgetValue.limit === '' || (Number.isSafeInteger(limit) && limit > 0 && (budgetLimit === 0 || limit <= budgetLimit) &&
     (reminder === undefined || (Number.isSafeInteger(reminder) && reminder >= 1 && reminder <= 60)));
   const changedBudget = JSON.stringify(budgetValue) !== JSON.stringify(currentBudget);
 
@@ -91,18 +93,18 @@ export function ToolSettings({ tools, skills, budget, budgetLimit, isRoot, idle,
       <form onSubmit={async event => {
         event.preventDefault();
         if (readOnly || disabled || !idle || invalidTool || !(changedSkills || changedTools)) return;
-        if (await save({ ...(changedTools ? { tools: toolsFromDraft(access) } : {}), ...(changedSkills ? { skills: names(skillText) } : {}) })) {
+        if (await save({ ...(changedTools ? { tools: toolsFromDraft(access) } : {}), ...(changedSkills ? { skills: [...selectedSkills] } : {}) })) {
           setToolsDraft(undefined);
           setSkillsDraft(undefined);
         }
       }}>
         <fieldset disabled={readOnly || disabled || !idle}>
           <ToolFields value={access} onChange={setToolsDraft} disabled={readOnly || disabled || !idle} />
-          <label>{t('技能（每行一项）')}
-            <textarea rows={3} value={skillText} onChange={event => setSkillsDraft(event.target.value)} />
-          </label>
-          {!readOnly && <button type="submit" disabled={!(changedTools || changedSkills) || !!invalidTool}>{t('保存工具和技能')}</button>}
         </fieldset>
+        <SkillPicker client={client} value={selectedSkills} onChange={setSkillsDraft} disabled={readOnly || disabled || !idle} />
+        {!readOnly && <button type="submit" disabled={disabled || !idle || !(changedTools || changedSkills) || !!invalidTool}>
+          {t('保存工具和技能')}
+        </button>}
         {invalidTool && <p role="alert">{t('房间禁止的原生工具')} <code>{invalidTool}</code></p>}
         {!readOnly && <p>{t(idle ? '能力清单更改在空闲时重建成员，并保留原会话。' : '请在成员空闲时修改能力清单。')}</p>}
       </form>
@@ -117,7 +119,7 @@ export function ToolSettings({ tools, skills, budget, budgetLimit, isRoot, idle,
       }}>
         <fieldset disabled={readOnly || disabled}>
           <label>{t('子预算 token（留空则不设上限）')}
-            <input type="number" min={1} max={budgetLimit} step={1} value={budgetValue.limit}
+            <input type="number" min={1} max={budgetLimit || undefined} step={1} value={budgetValue.limit}
               onChange={event => setBudgetInput({ ...budgetValue, limit: event.target.value })} />
           </label>
           <label>{t('超限处理')}

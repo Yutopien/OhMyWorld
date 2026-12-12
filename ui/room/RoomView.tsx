@@ -1,14 +1,19 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useId, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import type { RoomAction, RoomCreateSettings, RoomReadView, RoomTrajectoryRef } from '../../src/contracts';
 import type { ModelReference } from '../../src/types';
 import { AgentDetailDrawer } from '../agent-detail/AgentDetailDrawer';
 import { RoomDrawer } from '../room-drawer/RoomDrawer';
-import { RoomClientError, roomErrorText, useRoomText, useRoomView } from '../room-client';
+import { RoomClientError, roomErrorText, useRoomOperation, useRoomText, useRoomView } from '../room-client';
 import type { RoomClient } from '../room-client';
-import { ModeSettings } from '../settings/ModeSettings';
+import { ModeSettings, RoomAdvancedSettingsFields, readRoomAdvancedSettings } from '../settings';
 import { MemberFilter } from './MemberFilter';
+import { RoomChat } from './RoomChat';
 import { RoomTimeline } from './RoomTimeline';
+import type { RoomMessageRenderer } from './RoomTimeline';
+import { rememberRoundtableView } from './view-preference';
+import { isRoomCreateTemplate, RoomTemplateSkillPreview } from './RoomTemplateSkillPreview';
+import type { RoomCreateTemplate } from './RoomTemplateSkillPreview';
 
 const modes = { roundtable: '自由圆桌', supervisor: '主管-专员', pipeline: '顺序流水线', debate: '对抗辩论' } as const;
 const runPhases = { pending: '待启动', running: '运行中', waiting_approval: '等待审批', needs_review: '待核验',
@@ -19,8 +24,14 @@ export function RoomBadge({ room }: { room: RoomReadView }) {
   const t = useRoomText();
   const current = room.runs.find(run => ['running', 'waiting_approval', 'needs_review'].includes(run.status)) ??
     room.runs.reduce<RoomReadView['runs'][number] | undefined>((latest, run) => !latest || run.updatedAt > latest.updatedAt ? run : latest, undefined);
+  // 圆桌暂停时显示待决定，其余时间从成员此刻的原生会话活动判断忙闲。
+  let phase: string = current ? runPhases[current.status] : '待启动';
+  if (room.mode === 'roundtable') {
+    phase = room.roundtableWaiting ? '等待轮次决定' : room.members.some(member => member.activity === 'running') ? '运行中' :
+      room.members.some(member => member.activity === 'waiting_input') ? '等待输入' : '空闲';
+  }
   const badge = [t(modes[room.mode]), `${room.members.length} ${t('人')}`,
-    t(room.status === 'archived' ? '已归档' : current ? runPhases[current.status] : '待启动')].join(' · ');
+    t(room.status === 'archived' ? '已归档' : phase)].join(' · ');
   return <span title={badge} data-testid="multiagent-room-nav">{badge}</span>;
 }
 
@@ -33,10 +44,13 @@ function RoomCreate({ client, nativeModel }: { client: RoomClient; nativeModel?:
   const [mode, setMode] = useState<RoomReadView['mode']>('roundtable');
   const [saving, setSaving] = useState(false);
   const [failure, setFailure] = useState<string>();
+  const budgetHelpId = useId();
   const [modelOverride, setModelOverride] = useState<string>();
   const nativeIndex = models.findIndex(item => item.provider === nativeModel?.provider && item.model === nativeModel.model);
   const chosenModel = modelOverride ?? (nativeIndex < 0 ? '' : String(nativeIndex));
-  const [templates, setTemplates] = useState<readonly { id: string; kind: string; name: string }[]>([]);
+  const [templates, setTemplates] = useState<readonly RoomCreateTemplate[]>([]);
+  const [organizationId, setOrganizationId] = useState('');
+  const [pipelineId, setPipelineId] = useState('');
   useEffect(() => {
     const controller = new AbortController();
     void client.query({ type: 'models' }, controller.signal).then(data => {
@@ -46,10 +60,7 @@ function RoomCreate({ client, nativeModel }: { client: RoomClient; nativeModel?:
           ...(typeof item.label === 'string' && { label: item.label }) }] : []));
     }).catch(error => { if (!controller.signal.aborted) setCatalogError(roomErrorText(error, t)); });
     void client.query({ type: 'templates' }, controller.signal).then(data => {
-      if (!Array.isArray(data)) return;
-      setTemplates(data.flatMap(item => item !== null && typeof item === 'object' && !Array.isArray(item) &&
-        typeof item.templateId === 'string' && typeof item.kind === 'string' && typeof item.name === 'string' ?
-        [{ id: item.templateId, kind: item.kind, name: item.name }] : []));
+      if (Array.isArray(data)) setTemplates(data.filter(isRoomCreateTemplate));
     }).catch(error => { if (!controller.signal.aborted) setCatalogError(roomErrorText(error, t)); });
     return () => controller.abort();
   }, [client]);
@@ -66,6 +77,17 @@ function RoomCreate({ client, nativeModel }: { client: RoomClient; nativeModel?:
     const pipelineTemplateId = String(fields.get('pipeline') ?? '');
     const summary = String(fields.get('summary') ?? '');
     const summarizationModel = summary === '' ? undefined : models[Number(summary)];
+    const advanced = readRoomAdvancedSettings(fields);
+    if (!advanced) { setFailure(t('高级设置超出允许范围，请检查输入')); return; }
+    const { maxMembers, ...limits } = advanced;
+    const config: RoomCreateSettings['config'] = {
+      ...limits,
+      ...(typeof maxMembers === 'number' && { maxMembers }),
+      ...(mode === 'supervisor' && { executionMode: fields.get('execution') === 'autonomous' ? 'autonomous' : 'approval-required' }),
+      ...(mode === 'roundtable' && summarizationModel && { summarizationModel: {
+        provider: summarizationModel.provider, model: summarizationModel.model,
+      } }),
+    };
     const settings: RoomCreateSettings = {
       mode, ...(title && { title }), model: Number(selected) === nativeIndex && nativeModel ? nativeModel :
         { provider: model.provider, model: model.model },
@@ -73,15 +95,14 @@ function RoomCreate({ client, nativeModel }: { client: RoomClient; nativeModel?:
       ...((organizationTemplateId || pipelineTemplateId) && { selection: {
         ...(organizationTemplateId && { organizationTemplateId }), ...(pipelineTemplateId && { pipelineTemplateId }),
       } }),
-      ...(mode === 'supervisor' && { config: { executionMode: fields.get('execution') === 'autonomous' ? 'autonomous' : 'approval-required' } }),
-      ...(mode === 'roundtable' && summarizationModel && { config: {
-        summarizationModel: { provider: summarizationModel.provider, model: summarizationModel.model },
-      } }),
+      ...(Object.keys(config).length > 0 && { config }),
     };
     setSaving(true);
     setFailure(undefined);
-    try { await client.action({ type: 'create', settings }); }
-    catch (error) { setFailure(roomErrorText(error, t)); }
+    try {
+      await client.action({ type: 'create', settings });
+      if (mode === 'roundtable') rememberRoundtableView(client.roomId);
+    } catch (error) { setFailure(roomErrorText(error, t)); }
     finally { setSaving(false); }
   }
 
@@ -89,7 +110,11 @@ function RoomCreate({ client, nativeModel }: { client: RoomClient; nativeModel?:
     <h2>{t('创建房间')}</h2>
     <label>{t('协作模式')}<select value={mode} onChange={event => {
       const value = event.currentTarget.value;
-      if (value === 'roundtable' || value === 'supervisor' || value === 'pipeline' || value === 'debate') setMode(value);
+      if (value === 'roundtable' || value === 'supervisor' || value === 'pipeline' || value === 'debate') {
+        setMode(value);
+        if (value !== 'pipeline') setPipelineId('');
+        if (value === 'debate') setOrganizationId('');
+      }
     }}>{Object.entries(modes).map(([value, label]) => <option key={value} value={value}>{t(label)}</option>)}</select></label>
     {mode === 'debate' ? <p>{t('对抗辩论目前仅供查看')}</p> : <>
       <p className="rm-muted">{t('同一工作区内，不同房间的写文件操作由用户或主控协调。')}</p>
@@ -102,21 +127,35 @@ function RoomCreate({ client, nativeModel }: { client: RoomClient; nativeModel?:
       {mode === 'supervisor' && <label>{t('执行模式')}<select name="execution">
         <option value="approval-required">{t('审批后执行')}</option><option value="autonomous">{t('自主执行')}</option>
       </select></label>}
-      {templates.some(template => template.kind === 'organization') && <label>{t('组织模板')}<select name="organization">
-        <option value="">{t('从空房间开始')}</option>
-        {templates.filter(template => template.kind === 'organization').map(template => <option key={template.id} value={template.id}>{template.name}</option>)}
-      </select></label>}
-      {mode === 'pipeline' && templates.some(template => template.kind === 'pipeline') && <label>{t('流水线模板')}<select name="pipeline">
-        <option value="">{t('从空房间开始')}</option>
-        {templates.filter(template => template.kind === 'pipeline').map(template => <option key={template.id} value={template.id}>{template.name}</option>)}
-      </select></label>}
+      {templates.some(template => template.kind === 'organization') && <label>{t('组织模板')}
+        <select name="organization" value={organizationId} onChange={event => setOrganizationId(event.currentTarget.value)}>
+          <option value="">{t('从空房间开始')}</option>
+          {templates.filter(template => template.kind === 'organization').map(template =>
+            <option key={template.templateId} value={template.templateId}>{template.name}</option>)}
+        </select>
+      </label>}
+      {mode === 'pipeline' && templates.some(template => template.kind === 'pipeline') && <label>{t('流水线模板')}
+        <select name="pipeline" value={pipelineId} onChange={event => setPipelineId(event.currentTarget.value)}>
+          <option value="">{t('从空房间开始')}</option>
+          {templates.filter(template => template.kind === 'pipeline').map(template =>
+            <option key={template.templateId} value={template.templateId}>{template.name}</option>)}
+        </select>
+      </label>}
+      <RoomTemplateSkillPreview client={client} templates={templates} organizationId={organizationId} pipelineId={pipelineId} />
       {mode === 'roundtable' && models.length > 0 && <label>{t('摘要模型')}<select name="summary">
         <option value="">{t('未配置')}</option>
         {models.map((model, index) => <option key={JSON.stringify([model.provider, model.model])} value={index}>
           {model.provider} / {model.label ?? model.model}</option>)}
       </select></label>}
-      <label>{t('房间总预算')}<input name="budget" type="number" min={1} step={1} required /></label>
+      <label>{t('房间总预算')}
+        <input name="budget" type="number" min={0} step={1} defaultValue={0} required aria-describedby={budgetHelpId} />
+      </label>
+      <small id={budgetHelpId} className="rm-muted">{t('0 表示不限预算')}</small>
       <label>{t('超限处理')}<select name="policy"><option value="alert">{t('提醒')}</option><option value="terminate">{t('终止')}</option></select></label>
+      <fieldset disabled={saving}>
+        <legend>{t('高级设置')}</legend>
+        <RoomAdvancedSettingsFields />
+      </fieldset>
       {models.length === 0 && <p>{t('请先在 DSH 设置中配置模型渠道')}</p>}
       <button type="submit" disabled={saving || models.length === 0}>{t('创建房间')}</button>
     </>}
@@ -148,30 +187,64 @@ function BudgetAlert({ label, limit, used, agentId, state, readOnly, change }: {
     {raising && !readOnly && <form onSubmit={event => {
       event.preventDefault();
       change({ type: 'raiseBudget', ...target, limit: Number(new FormData(event.currentTarget).get('limit')) });
-    }}><label>{t('新预算')}<input name="limit" type="number" min={Math.max(used ?? limit, limit) + 1} required /></label>
+    }}><label>{t('新预算')}<input name="limit" type="number" min={agentId === undefined ? 0 : Math.max(used ?? limit, limit) + 1}
+      step={1} required /></label>
+      {agentId === undefined && <small className="rm-muted">{t('0 表示不限预算')}</small>}
       <button type="submit">{t('保存预算')}</button></form>}
   </section>;
 }
 
-function RoomBody({ room, client, openTrajectory }: {
-  room: RoomReadView; client: RoomClient; openTrajectory: (ref: RoomTrajectoryRef) => void;
+function RoomBody({ room, client, openTrajectory, embedded, renderMessage }: {
+  room: RoomReadView; client: RoomClient; openTrajectory: (ref: RoomTrajectoryRef) => void; embedded: boolean;
+  renderMessage?: RoomMessageRenderer | undefined;
 }) {
   const t = useRoomText();
   const [panel, setPanel] = useState<'timeline' | 'drawer' | 'settings'>('timeline');
+  const [showRoomEvents, setShowRoomEvents] = useState(false);
   const [agentId, setAgentId] = useState<string>();
   const [failure, setFailure] = useState<string>();
   const [message, setMessage] = useState('');
   const [submitting, setSubmitting] = useState(false);
-  const [archiveConfirmation, setArchiveConfirmation] = useState(false);
+  const [confirmation, setConfirmation] = useState<'archiveRoom' | 'terminateAll'>();
+  const [lifecycleNotice, setLifecycleNotice] = useState('');
+  const lifecycle = useRoomOperation();
+  const [decidingRoundtable, setDecidingRoundtable] = useState(false);
   const readOnly = room.status === 'archived' || room.mode === 'debate';
   const change = (action: RoomAction) => {
     setFailure(undefined);
-    void client.action(action).catch(error => setFailure(roomErrorText(error, t)));
+    return client.action(action).then(result => {
+      if (action.type === 'raiseBudget' && result === false) setFailure(t('预算未更新'));
+    }).catch(error => setFailure(roomErrorText(error, t)));
   };
+
+  async function applyLifecycle(type: 'archiveRoom' | 'restoreRoom' | 'terminateAll') {
+    setLifecycleNotice('');
+    if (await lifecycle.perform(() => client.action({ type }))) {
+      setConfirmation(undefined);
+      if (type === 'terminateAll') setLifecycleNotice(t('房间运行已终止'));
+    }
+  }
+
+  function navigate(next: typeof panel) {
+    setConfirmation(undefined);
+    setPanel(next);
+  }
+
+  const decideRoundtable = (decision: 'continue' | 'finish') => {
+    setDecidingRoundtable(true);
+    void change({ type: 'roundtableDecision', decision }).finally(() => setDecidingRoundtable(false));
+  };
+  const roundtableDecision = !readOnly && room.roundtableWaiting && <div className="rm-alert">
+    <p role="status">{t('已达到圆桌轮次上限，请选择继续或结束。')}</p>
+    <div className="rm-actions">
+      <button type="button" disabled={decidingRoundtable} onClick={() => decideRoundtable('continue')}>{t('继续讨论')}</button>
+      <button type="button" disabled={decidingRoundtable} onClick={() => decideRoundtable('finish')}>{t('结束讨论')}</button>
+    </div>
+  </div>;
 
   async function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!room.rootAgentId || readOnly || !message.trim() || submitting) return;
+    if (!room.rootAgentId || readOnly || room.roundtableWaiting || !message.trim() || submitting) return;
     const text = message.trim();
     setSubmitting(true);
     setFailure(undefined);
@@ -182,38 +255,46 @@ function RoomBody({ room, client, openTrajectory }: {
 
   return <>
     <header className="rm-header">
-      <h2>{room.title || t('多智能体房间')}</h2>
+      {!embedded && <h2>{room.title || t('多智能体房间')}</h2>}
       <RoomBadge room={room} />
     </header>
     {room.status === 'archived' && <div className="rm-alert">{t('房间已归档，可只读查看。恢复后请手动继续。')}
-      <button type="button" onClick={() => change({ type: 'restoreRoom' })}>{t('恢复房间')}</button></div>}
-    {room.budgetAlertState === 'pending_ack' || room.budgetAlertState === 'terminate' ?
+      <button type="button" disabled={lifecycle.busy} onClick={() => void applyLifecycle('restoreRoom')}>{t('恢复房间')}</button></div>}
+    {lifecycle.error && <p role="alert">{lifecycle.error}</p>}
+    {lifecycleNotice && <p role="status">{lifecycleNotice}</p>}
+    {room.budget.limit > 0 && (room.budgetAlertState === 'pending_ack' || room.budgetAlertState === 'terminate') ?
       <BudgetAlert label={t('房间总预算')} state={room.budgetAlertState} limit={room.budget.limit} used={totalTokens(room.tokenUsage)}
         readOnly={readOnly} change={change} /> : null}
     {room.members.map(member => (member.budget && (member.budgetAlertState === 'pending_ack' || member.budgetAlertState === 'terminate')) &&
       <BudgetAlert key={member.agentId} label={member.name} state={member.budgetAlertState} limit={member.budget.limit} used={totalTokens(member.tokenUsage)}
         agentId={member.agentId} readOnly={readOnly} change={change} />)}
     <nav className="rm-actions" aria-label={t('房间导航')}>
-      <button type="button" aria-pressed={panel === 'timeline'} onClick={() => setPanel('timeline')}>{t('时间线')}</button>
-      <button type="button" aria-pressed={panel === 'drawer'} onClick={() => setPanel('drawer')}>{t('房间详情')}</button>
-      <button type="button" aria-pressed={panel === 'settings'} onClick={() => setPanel('settings')}>{t('房间设置')}</button>
+      <button type="button" aria-pressed={panel === 'timeline'} onClick={() => navigate('timeline')}>{t('时间线')}</button>
+      <button type="button" aria-pressed={panel === 'drawer'} onClick={() => navigate('drawer')}>{t('房间详情')}</button>
+      <button type="button" aria-pressed={panel === 'settings'} onClick={() => navigate('settings')}>{t('房间设置')}</button>
     </nav>
     {(room.pendingApprovalCount > 0 || room.pendingRecoveryCount > 0) && <p className="rm-line-meta" aria-live="polite">
       {room.pendingApprovalCount > 0 && <span className="rm-tag">{t('待审批')} {room.pendingApprovalCount}</span>}
       {room.pendingRecoveryCount > 0 && <span className="rm-tag">{t('待恢复')} {room.pendingRecoveryCount}</span>}
     </p>}
     {failure && <p role="alert">{failure}</p>}
+    {panel !== 'timeline' && roundtableDecision}
     {panel === 'timeline' && <>
       <MemberFilter room={room} readOnly={readOnly} change={change} />
-      <RoomTimeline room={room} openTrajectory={openTrajectory} />
+      <label><input type="checkbox" checked={showRoomEvents}
+        onChange={event => setShowRoomEvents(event.currentTarget.checked)} />{t('显示房间事件')}</label>
+      <RoomTimeline room={room} openTrajectory={openTrajectory} showRoomEvents={showRoomEvents} renderMessage={renderMessage} />
       {!readOnly && room.rootAgentId && <form className="rm-compose" onSubmit={event => void send(event)}>
-        <label>{t('房间消息')}<textarea rows={2} value={message} disabled={submitting} onChange={event => setMessage(event.currentTarget.value)} /></label>
-        <button type="submit" disabled={submitting || !message.trim()}>{t('发送')}</button>
+        {roundtableDecision}
+        <label>{t('房间消息')}<textarea rows={2} value={message} disabled={submitting || room.roundtableWaiting}
+          placeholder={room.mode === 'roundtable' ? t('可输入 @成员名 点名发言') : undefined}
+          onChange={event => setMessage(event.currentTarget.value)} /></label>
+        <button type="submit" disabled={submitting || room.roundtableWaiting || !message.trim()}>{t('发送')}</button>
       </form>}
     </>}
     {panel === 'drawer' && <RoomDrawer room={room} client={client} readOnly={readOnly} openAgent={setAgentId} openTrajectory={openTrajectory} />}
     {panel === 'settings' && <>
-      <ModeSettings room={room} client={client} readOnly={readOnly} onClose={() => setPanel('timeline')} openTrajectory={openTrajectory} />
+      <ModeSettings room={room} client={client} readOnly={readOnly} onClose={() => navigate('timeline')} openTrajectory={openTrajectory} />
       {!readOnly && <section aria-label={t('房间管理')}>
         <form key={room.title} onSubmit={event => {
           event.preventDefault();
@@ -222,11 +303,16 @@ function RoomBody({ room, client, openTrajectory }: {
         }}><label>{t('重命名房间')}<input name="title" defaultValue={room.title} required /></label>
           <button type="submit">{t('保存名称')}</button>
         </form>
+        {confirmation === 'terminateAll' && <p>{t('会终止房间内的运行，保留已经送达的待处理消息。')}</p>}
         <div className="rm-actions">
-          {archiveConfirmation ? <>
-            <button type="button" onClick={() => { setArchiveConfirmation(false); change({ type: 'archiveRoom' }); }}>{t('确认归档')}</button>
-            <button type="button" onClick={() => setArchiveConfirmation(false)}>{t('取消')}</button>
-          </> : <button type="button" onClick={() => setArchiveConfirmation(true)}>{t('归档房间')}</button>}
+          {confirmation ? <>
+            <button type="button" disabled={lifecycle.busy} onClick={() => void applyLifecycle(confirmation)}>
+              {t(confirmation === 'archiveRoom' ? '确认归档' : '确认终止全部')}</button>
+            <button type="button" disabled={lifecycle.busy} onClick={() => setConfirmation(undefined)}>{t('取消')}</button>
+          </> : <>
+            <button type="button" disabled={lifecycle.busy} onClick={() => setConfirmation('terminateAll')}>{t('终止全部')}</button>
+            <button type="button" disabled={lifecycle.busy} onClick={() => setConfirmation('archiveRoom')}>{t('归档房间')}</button>
+          </>}
         </div>
       </section>}
     </>}
@@ -235,19 +321,38 @@ function RoomBody({ room, client, openTrajectory }: {
   </>;
 }
 
-/** 原生右侧栏中的房间主视图。 */
-export function RoomView({ client, openTrajectory, nativeModel }: {
-  client: RoomClient; openTrajectory: (ref: RoomTrajectoryRef) => void; nativeModel?: ModelReference | null | undefined;
+/** 房间界面可显示在右侧栏，也可嵌入自由圆桌的原生会话主体。 */
+export function RoomView({ client, openTrajectory, nativeModel, surface = 'sidebar', renderMessage }: {
+  client: RoomClient;
+  openTrajectory: (ref: RoomTrajectoryRef) => void;
+  renderMessage?: RoomMessageRenderer | undefined;
+  nativeModel?: ModelReference | null | undefined;
+  /** 原生圆桌页只接纳已建立的自由圆桌房间。 */
+  surface?: 'sidebar' | 'roundtable';
 }) {
   const t = useRoomText();
   const state = useRoomView(client);
+  const room = state?.room;
+  const embedded = surface === 'roundtable';
+  const showRoom = room !== undefined && (!embedded || room.mode === 'roundtable');
   let inner: ReactNode = <p role="status">{t('正在读取房间')}</p>;
-  if (state?.room) inner = <RoomBody key={client.roomId} room={state.room} client={client} openTrajectory={openTrajectory} />;
-  else if (state?.error instanceof RoomClientError && state.error.code === 'room/setup-required') inner = <RoomCreate client={client} nativeModel={nativeModel} />;
-  else if (state?.error) inner = <p role="alert">{roomErrorText(state.error, t)}</p>;
-  return <div className="rm-root" data-testid="multiagent-room">
+  if (showRoom) {
+    inner = embedded
+      ? <RoomChat key={client.roomId} room={room} client={client} openTrajectory={openTrajectory}
+          renderMessage={renderMessage} badge={<RoomBadge room={room} />} />
+      : <RoomBody key={client.roomId} room={room} client={client} openTrajectory={openTrajectory} embedded={false}
+          renderMessage={renderMessage} />;
+  } else if (room) {
+    inner = <p role="status">{t('此视图仅用于自由圆桌房间')}</p>;
+  } else if (state?.error instanceof RoomClientError && state.error.code === 'room/setup-required') {
+    inner = embedded ? <p role="status">{t('请在房间侧栏创建自由圆桌房间')}</p> : <RoomCreate client={client} nativeModel={nativeModel} />;
+  } else if (state?.error) {
+    inner = <p role="alert">{roomErrorText(state.error, t)}</p>;
+  }
+  return <div className={embedded ? 'rm-root rm-conversation' : 'rm-root'}
+    data-testid={embedded ? 'multiagent-roundtable-view' : 'multiagent-room'} data-room-composer={embedded && showRoom ? '' : undefined}>
     <style>{styles}</style>
-    {state?.room && state.error !== undefined && <p role="status">{t('暂时无法刷新房间')} · {roomErrorText(state.error, t)}</p>}
+    {showRoom && state?.error !== undefined && <p role="status">{t('暂时无法刷新房间')} · {roomErrorText(state.error, t)}</p>}
     {inner}
   </div>;
 }
@@ -270,10 +375,18 @@ const styles = `
 .rm-header {align-items:baseline; justify-content:space-between;}
 .rm-line-meta time {margin-inline-start:auto; white-space:nowrap;}
 .rm-line-meta time,.rm-muted {color:var(--dsw-alias-label-secondary);}
+.rm-root .rm-skill-options {list-style:none; padding:0; margin:0; max-block-size:15rem; overflow:auto;}
+.rm-skill-options > li {padding-block:5px;}
+.rm-skill-options label + .rm-muted {padding-inline-start:22px;}
+.rm-skill-unavailable {color:var(--dsw-alias-state-error-primary);}
 .rm-root summary {cursor:pointer;}
 .rm-alert {margin-block:10px; background:var(--dsw-alias-bg-layer-2); border-inline-start:3px solid var(--dsw-alias-state-warn-primary);}
 .rm-tag {padding:1px 6px; border-radius:5px; background:var(--dsw-alias-bg-layer-2);}
 .rm-root .rm-timeline {list-style:none; padding:0;}
 .rm-timeline>li {padding:8px 0; border-bottom:1px solid var(--dsw-alias-border-l1);}
 .rm-message,.rm-root pre {white-space:pre-wrap; overflow-wrap:anywhere;} .rm-compose {margin-block:14px;}
+.rm-root.rm-conversation {display:flex; flex-direction:column; flex:1; height:auto; overflow:visible; width:min(100%, calc(var(--dsh-chat-content-width, 920px) + 32px)); margin-inline:auto; background:transparent;}
+.rm-conversation .rm-compose {position:sticky; bottom:0; margin-block:auto 0; padding-block:12px; background:var(--dsw-alias-bg-base);}
+/* DSH 将当前视图和原生输入区放在同一滚动容器，只有实际挂载圆桌页时隐藏原生输入。 */
+[data-conversation-scroll]:has(.rm-conversation[data-room-composer]) > [data-composer-seat] {display:none;}
 `;

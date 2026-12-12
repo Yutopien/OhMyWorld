@@ -1,18 +1,21 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { eligibleTarget } from '../bus';
 import type { RoomDeliverySignal, RoomPublishReceipt, RoomPublishRequest } from '../bus';
 import { artifactDirectory, ExecutionGraph } from '../domain';
 import type { TaskManager, TaskScope } from '../domain';
 import { transitionApproval, transitionCheckpoint, transitionRun, transitionTask } from '../state-machines';
 import type { TaskState, TaskStatus } from '../state-machines';
 import type { LedgerReader, RunLedger } from '../storage';
-import { TopologyEngine, validatePipeline } from '../topology';
+import { TopologyEngine, toTopologyPipeline, validatePipeline } from '../topology';
 import type {
-  TopologyAgent, TopologyApproval, TopologyContext, TopologyPipeline, TopologyReport, TopologyStep, TopologyTask,
+  TopologyAgent, TopologyApproval, TopologyContext, TopologyReport, TopologyStep, TopologyTask,
 } from '../topology';
 import type {
   AgentRecord, ApprovalRecord, CheckpointRecord, JsonObject, MailboxRecord, PipelineNode, PipelineRecord, PipelineStepRecord,
   RoomRecord, RunRecord, TaskRecord,
 } from '../types';
+import type { RoundtableDiscussion } from './roundtable-discussion';
+import type { RoundtableScheduling } from './roundtable-scheduling';
 
 /** 模型回合结束的四种异常原因与正常完成。 */
 export type SessionTurnOutcome = 'completed' | 'aborted' | 'error' | 'max-tokens' | 'interrupted';
@@ -33,8 +36,6 @@ export interface CoordinatorNotice {
 /** 临时执行者的运行原语，由入口用 AgentRuntime 装配。 */
 export interface TemporaryAgentPort {
   create(member: AgentRecord, parent: AgentRecord): Promise<void>;
-  /** 直接向临时执行者派发任务；不可用时由上层显式拒绝点对点总线。 */
-  dispatch?(member: AgentRecord, task: TaskRecord): Promise<{ messageId?: string } | undefined>;
   archive(member: AgentRecord): Promise<void>;
 }
 
@@ -46,6 +47,12 @@ export interface RunCoordinatorOptions {
   notify?: (notice: CoordinatorNotice) => void | Promise<void>;
   /** 从 DSH Session 日志取证；事件先到时可补查正常收轮。 */
   readTurnOutcome?: (sessionId: string, turn: string) => Promise<SessionTurnOutcome | undefined>;
+  /** 观察圆桌正常收轮并刷新共享三栏快照。 */
+  roundtable?: Pick<RoundtableDiscussion, 'onTurnEnd'>;
+  /** 接入圆桌策略，正常与异常收轮都回到同一发言调度入口。 */
+  roundtableScheduling?: Pick<RoundtableScheduling, 'onTurnEnd'>;
+  /** 区分圆桌广播、主持人点名与成员私聊。 */
+  readTurnInputSources?: (sessionId: string, turn: string) => readonly Record<string, unknown>[];
   now?(): number;
   newId?(): string;
   /** 等待回复的提醒间隔，默认 24 小时。 */
@@ -77,10 +84,11 @@ export interface InboxClaimedInput {
   messageId?: string;
 }
 
+/** 派发成功以消息总线写入的消息编号为凭据。 */
 export interface DispatchReceipt {
   readonly subjectId: string;
   readonly agentId: string;
-  readonly messageId?: string;
+  readonly messageId: string;
 }
 
 export interface ReconcileSummary {
@@ -311,6 +319,9 @@ export class RunCoordinator {
       if (taskId === undefined) continue;
       const subject = this.findSubject(snapshot, taskId);
       if (!subject || subject.row.attempt !== (message.payload?.executionAttempt ?? 1)) continue;
+      if (subject.type === 'task' && subject.row.execution === 'temporary-agent' &&
+          (subject.row.assigneeId !== agent.agentId || subject.row.taskVersion !== message.taskVersion ||
+            eligibleTarget(this.options.ledger, scope.roomId, agent.agentId)?.status !== 'active')) continue;
       if (subject.row.status !== 'assigned' && subject.row.status !== 'ready') continue;
       const at = this.now();
       await this.options.ledger.transaction(tx => this.claimSubject(tx, scope, agent, subject, turn, at));
@@ -323,8 +334,22 @@ export class RunCoordinator {
 
   /** 原生 turn/end 结算：缺结果时按已送达提问决定等待回复或待核验。 */
   async onTurnEnd(input: TurnEndInput): Promise<{ settled: readonly { subjectId: string; state: string }[] }> {
-    const scope = this.scopeFor(input);
     const turn = String(input.turn);
+    const room = this.options.ledger.get('rooms', input.roomId);
+    if (room?.mode === 'roundtable') {
+      if (room.status === 'active') {
+        try {
+          if (input.outcome === 'completed') await Promise.all([
+            this.options.roundtable?.onTurnEnd(room.roomId, input.sessionId, turn),
+            this.reportRoundtableTurn(room.roomId, input.sessionId, turn),
+          ]);
+        } finally {
+          this.options.roundtableScheduling?.onTurnEnd(input);
+        }
+      }
+      return { settled: [] };
+    }
+    const scope = this.scopeFor(input);
     this.turnOutcomes.set(`${input.sessionId}:${turn}`, input.outcome);
     const snapshot = this.snapshot(scope);
     if (!snapshot || snapshot.room.status !== 'active' || ['cancelled', 'archived'].includes(snapshot.run.status)) return { settled: [] };
@@ -336,7 +361,59 @@ export class RunCoordinator {
       if (state !== undefined) settled.push({ subjectId: subject.type === 'task' ? subject.row.taskId : subject.row.stepRunId, state });
     }
     await this.reconcile(scope);
+    if (input.outcome === 'completed') await this.reportNodeCompletions(snapshot, agent, turn);
     return { settled };
+  }
+
+  private async reportRoundtableTurn(roomId: string, sessionId: string, turn: string): Promise<void> {
+    const members = this.options.ledger.list('agents').filter(member =>
+      member.roomId === roomId && member.inRoster && member.status === 'active');
+    const root = members.find(member => member.parentAgentId === undefined);
+    const speaker = members.find(member => member.sessionId === sessionId && member.lifecycle === 'resident');
+    if (!root || !speaker || speaker.agentId === root.agentId) return;
+    const input = this.options.readTurnInputSources?.(sessionId, turn).find(source => {
+      if (source.kind !== 'multiagent-room') return false;
+      if (source.broadcast === true && source.roomId === roomId && typeof source.originalMessageId === 'string') return true;
+      if (source.from !== root.agentId || typeof source.messageId !== 'string') return false;
+      const message = this.options.ledger.get('mailbox', source.messageId);
+      return message?.roomId === roomId && message.senderSessionId === root.sessionId && message.targetId === speaker.agentId &&
+        (message.kind === 'question' || message.kind === 'notice');
+    });
+    if (!input) return;
+    await this.publishCompletion(root, speaker, turn, {
+      content: `【圆桌回合完成】${speaker.name}已完成本轮发言。`,
+      idempotencyKey: JSON.stringify(['roundtable/turn-completed', turn]),
+    });
+  }
+
+  private async reportNodeCompletions(snapshot: RunSnapshot, agent: AgentRecord, turn: string): Promise<void> {
+    if (snapshot.run.mode !== 'supervisor' && snapshot.run.mode !== 'pipeline') return;
+    const root = snapshot.agents.find(member => member.parentAgentId === undefined && member.inRoster && member.status === 'active');
+    if (!root || root.agentId === agent.agentId) return;
+    for (const subject of this.allSubjects(snapshot)) {
+      if (subject.row.status !== 'completed' || subject.row.completionSource === 'manual' ||
+        subject.row.claimedTurn !== turn || subjectAssignee(subject, snapshot) !== agent.agentId) continue;
+      const result = this.resultForTurn(snapshot, subject, agent.sessionId, turn);
+      const version = subject.type === 'task' ? subject.row.taskVersion : 1;
+      if (result?.payload?.status !== 'completed' || result.taskVersion !== version ||
+        subject.row.outputDigest === undefined || result.payload.outputDigest !== subject.row.outputDigest) continue;
+      const label = subject.type === 'task' ? `任务「${subject.row.title}」` : `工序「${subject.node.nodeId}」`;
+      await this.publishCompletion(root, agent, turn, {
+        runId: snapshot.run.runId,
+        content: `【节点完成回执】${agent.name}已提交${label}的完成结果。\n${result.content.slice(0, 1000)}`,
+        idempotencyKey: JSON.stringify(['node/result-completed', result.messageId]),
+        correlationId: result.messageId,
+      });
+    }
+  }
+
+  private async publishCompletion(root: AgentRecord, member: AgentRecord, turn: string,
+    notice: Pick<RoomPublishRequest, 'content' | 'idempotencyKey' | 'runId' | 'correlationId'>): Promise<void> {
+    await this.options.bus.publish({
+      ...notice, roomId: root.roomId, senderSessionId: member.sessionId, senderTurn: turn, to: root.agentId,
+      actor: { source: 'system', actorId: 'orchestrator' }, kind: 'system_notice', deliveryIntent: 'progress',
+      payload: { agentId: member.agentId, sessionId: member.sessionId, turn },
+    });
   }
 
   /** 结果写入回调只触发核对；推进仍以已提交结果、收轮与审批三项为准。 */
@@ -427,19 +504,20 @@ export class RunCoordinator {
     if (!task || task.roomId !== scope.roomId || task.runId !== scope.runId || task.execution !== 'temporary-agent') return false;
     if (!this.temporaryTerminal(task, scope)) return false;
     const member = task.assigneeId === undefined ? undefined : this.options.ledger.get('agents', task.assigneeId);
-    if (!member || member.status === 'archived') return false;
+    if (!member || member.roomId !== scope.roomId || member.lifecycle !== 'temporary' || member.status === 'archived' ||
+        (member.currentTaskId !== undefined && member.currentTaskId !== taskId)) return false;
     const at = this.now();
+    const archived: AgentRecord = { ...member, status: 'archived', inRoster: false };
+    delete archived.currentTaskId;
     await this.options.ledger.transaction(tx => {
       this.cancelPendingApprovals(tx, scope, taskId, 'temporary_agent_release', at);
-      const archived: AgentRecord = { ...member, status: 'archived', inRoster: false };
-      delete archived.currentTaskId;
       tx.put('agents', archived);
       tx.put('audit', {
         auditId: this.newId(), roomId: scope.roomId, actorId: 'orchestrator', action: 'temporary_agent/release',
         targetType: 'agent', targetId: member.agentId, createdAt: at, detail: { runId: scope.runId, taskId },
       }, 'missing');
     });
-    await this.options.temporary?.archive({ ...member, status: 'archived', inRoster: false });
+    await this.options.temporary?.archive(archived);
     await this.notify({
       kind: 'temporary_agent_released', roomId: scope.roomId, runId: scope.runId, subjectId: taskId,
       recipients: ['root', 'user'], content: `临时执行者「${member.name}」已释放并归档`, createdAt: at,
@@ -451,7 +529,7 @@ export class RunCoordinator {
     if (task.status === 'cancelled' || task.status === 'skipped') return true;
     if (task.status !== 'completed') return false;
     const approvals = this.options.ledger.list('approvals').filter(card => card.roomId === scope.roomId &&
-      card.runId === scope.runId && card.gateType === 'node_exit' && card.taskId === task.taskId);
+      card.runId === scope.runId && card.gateType === 'node_exit' && card.taskId === task.taskId && card.attempt === task.attempt);
     return !approvals.some(card => card.status === 'pending' || card.status === 'rejected');
   }
 
@@ -469,51 +547,59 @@ export class RunCoordinator {
     const current = this.options.ledger.get(subject.type === 'task' ? 'tasks' : 'pipeline_steps',
       subject.type === 'task' ? subject.row.taskId : subject.row.stepRunId);
     if (!current) return { kind: 'skipped' };
-    const fresh = subject.type === 'task'
-      ? { type: 'task' as const, row: current as TaskRecord }
-      : { type: 'pipeline_step' as const, row: current as PipelineStepRecord, node: (subject as { node: PipelineNode }).node };
+    let fresh: SubjectRef = subject.type === 'task'
+      ? { type: 'task', row: current as TaskRecord }
+      : { type: 'pipeline_step', row: current as PipelineStepRecord, node: subject.node };
     if (!['pending', 'ready', 'assigned'].includes(fresh.row.status)) return { kind: 'skipped' };
     if ((fresh.row.blockedByApprovalIds?.length ?? 0) > 0) return { kind: 'skipped' };
     const snapshot = this.snapshot(scope);
     if (!snapshot) return { kind: 'skipped' };
+    const ledger = this.options.ledger;
     let agentId = subjectAssignee(fresh, snapshot);
-    if (fresh.type === 'task' && fresh.row.execution === 'temporary-agent') {
+    const root = snapshot.agents.find(member => member.parentAgentId === undefined && member.inRoster);
+    let senderSessionId = root?.sessionId ?? scope.roomId;
+    const temporary = fresh.type === 'task' && fresh.row.execution === 'temporary-agent';
+    if (fresh.type === 'task' && temporary) {
       const ensured = await this.ensureTemporaryAgent(scope, fresh.row);
-      if (ensured === undefined) {
-        await this.markAssigneeUnavailable(scope, fresh, 'temporary_role_unavailable');
+      const updated = ledger.get('tasks', fresh.row.taskId);
+      if (!updated || !['pending', 'ready', 'assigned'].includes(updated.status) || updated.blockedByApprovalIds?.length) {
+        return { kind: 'skipped' };
+      }
+      fresh = { type: 'task', row: updated };
+      agentId = ensured?.agentId;
+      const parentId = updated.temporaryParentAgentId ?? root?.agentId;
+      const parent = parentId === undefined ? undefined : eligibleTarget(ledger, scope.roomId, parentId);
+      if (!ensured || parent?.status !== 'active' || ensured.parentAgentId !== parent.agentId) {
+        await this.markAssigneeUnavailable(scope, fresh, 'temporary_executor_unavailable');
         return { kind: 'unavailable' };
       }
-      agentId = ensured.agentId;
+      senderSessionId = parent.sessionId;
     }
     if (agentId === undefined) return { kind: 'skipped' };
-    const agent = snapshot.agents.find(member => member.agentId === agentId) ?? this.options.ledger.get('agents', agentId);
-    if (!agent) {
-      await this.markAssigneeUnavailable(scope, { ...fresh, row: fresh.row } as SubjectRef, 'assignee_missing');
+    const agent = eligibleTarget(ledger, scope.roomId, agentId);
+    if (agent?.status === 'creating') return { kind: 'skipped' };
+    if (!agent || (agent.status !== 'active' && !(temporary && agent.status === 'orphaned'))) {
+      await this.markAssigneeUnavailable(scope, fresh, agent ? 'assignee_unavailable' : 'assignee_missing');
       return { kind: 'unavailable' };
-    }
-    if (agent.status === 'creating') return { kind: 'skipped' };
-    if (agent.status !== 'active' || (agent.lifecycle === 'resident' && !agent.inRoster)) {
-      await this.markAssigneeUnavailable(scope, fresh, 'assignee_unavailable');
-      return { kind: 'unavailable' };
-    }
-    if (fresh.type === 'task' && fresh.row.execution === 'temporary-agent') {
-      const dispatched = await this.options.temporary?.dispatch?.(agent, fresh.row);
-      return { kind: 'dispatched', receipt: { subjectId: fresh.row.taskId, agentId: agent.agentId,
-        ...(dispatched?.messageId === undefined ? {} : { messageId: dispatched.messageId }) } };
     }
     await this.transitionToAssigned(scope, fresh);
-    const receipt = await this.options.bus.publish(this.assignmentRequest(scope, snapshot, fresh, agent.agentId));
-    return { kind: 'dispatched', receipt: { subjectId: fresh.type === 'task' ? fresh.row.taskId : fresh.row.stepRunId,
-      agentId: agent.agentId, messageId: receipt.messageId } };
+    try {
+      const receipt = await this.options.bus.publish(this.assignmentRequest(scope, snapshot, fresh, agentId, senderSessionId));
+      return { kind: 'dispatched', receipt: { subjectId: fresh.type === 'task' ? fresh.row.taskId : fresh.row.stepRunId,
+        agentId, messageId: receipt.messageId } };
+    } catch (error) {
+      if (!temporary) throw error;
+      await this.markAssigneeUnavailable(scope, fresh, 'temporary_dispatch_failed');
+      return { kind: 'unavailable' };
+    }
   }
 
-  private assignmentRequest(scope: TaskScope, snapshot: RunSnapshot, subject: SubjectRef, agentId: string): RoomPublishRequest {
-    const root = snapshot.agents.find(member => member.parentAgentId === undefined && member.inRoster);
-    const at = this.now();
+  private assignmentRequest(scope: TaskScope, snapshot: RunSnapshot, subject: SubjectRef, agentId: string,
+    senderSessionId: string): RoomPublishRequest {
     if (subject.type === 'task') {
       return {
         roomId: scope.roomId, runId: scope.runId, actor: { source: 'system', actorId: 'orchestrator' },
-        senderSessionId: root?.sessionId ?? snapshot.room.roomId, to: agentId, kind: 'task_assign',
+        senderSessionId, to: agentId, kind: 'task_assign',
         content: subject.row.objective,
         payload: {
           title: subject.row.title, acceptance: [...subject.row.acceptance], writeScope: [...subject.row.writeScope],
@@ -532,7 +618,7 @@ export class RunCoordinator {
     const manifest = `${artifactDirectory(scope.runId, stepId, subject.node.nodeId)}/manifest.json`;
     return {
       roomId: scope.roomId, runId: scope.runId, actor: { source: 'system', actorId: 'orchestrator' },
-      senderSessionId: root?.sessionId ?? snapshot.room.roomId, to: agentId, kind: 'task_assign',
+      senderSessionId, to: agentId, kind: 'task_assign',
       content: `${objective}\n${JSON.stringify({ taskId: stepId, attempt: subject.row.attempt, nodeId: subject.node.nodeId,
         runId: scope.runId, params: snapshot.pipelineRun?.params ?? {}, manifest, upstreamManifest })}`,
       payload: {
@@ -565,12 +651,11 @@ export class RunCoordinator {
     const lockKey = `temporary:${scope.roomId}:${scope.runId}:${task.taskId}`;
     return this.serialize(lockKey, async () => {
       if (task.assigneeId !== undefined) {
-        const existing = this.options.ledger.get('agents', task.assigneeId);
-        if (existing && existing.status !== 'archived') {
-          if (existing.status === 'creating') return this.activateTemporary(scope, task, existing);
-          return existing;
-        }
+        const existing = eligibleTarget(this.options.ledger, scope.roomId, task.assigneeId);
+        return existing?.lifecycle === 'temporary' && existing.currentTaskId === task.taskId ? existing : undefined;
       }
+      const port = this.options.temporary;
+      if (!port) return undefined;
       const room = this.options.ledger.get('rooms', scope.roomId);
       if (!room) return undefined;
       const agents = this.options.ledger.list('agents').filter(member => member.roomId === scope.roomId);
@@ -578,57 +663,66 @@ export class RunCoordinator {
       if (!root) return undefined;
       const parent = task.temporaryParentAgentId === undefined ? root
         : agents.find(member => member.agentId === task.temporaryParentAgentId);
-      if (!parent) return undefined;
-      const existing = agents.find(member => member.lifecycle === 'temporary' && member.currentTaskId === task.taskId &&
-        member.status !== 'archived');
-      if (existing) return existing.status === 'creating' ? this.activateTemporary(scope, task, existing) : existing;
-      const at = this.now();
+      if (parent?.lifecycle !== 'resident' || !parent.inRoster || parent.status !== 'active') return undefined;
+      const existing = agents.find(member => member.lifecycle === 'temporary' && member.currentTaskId === task.taskId);
+      if (existing) return existing.status === 'creating' ? existing : undefined;
       const agentId = this.newId();
-      const prompt = task.temporaryRolePrompt ?? `执行任务「${task.title}」`;
+      const role = task.temporaryRoleTemplateId === undefined ? undefined : room.configSnapshot.members?.find(item =>
+        item.promptProfile?.templateId === task.temporaryRoleTemplateId);
+      const prompt = task.temporaryRolePrompt ?? role?.promptProfile?.rolePrompt ?? `执行任务「${task.title}」`;
       const model = room.configSnapshot.model ?? root;
       const member: AgentRecord = {
-        agentId, sessionId: agentId, roomId: scope.roomId, name: `${task.title}执行者`, role: task.temporaryRoleTemplateId ?? 'temporary',
+        agentId, sessionId: agentId, roomId: scope.roomId, name: `${task.title}执行者`, role: role?.role ?? task.temporaryRoleTemplateId ?? 'temporary',
         lifecycle: 'temporary', inRoster: false, status: 'creating', promptProfile: { rolePrompt: prompt },
         provider: model.provider, model: model.model, tools: { deny: ['bash', 'write'], allowTemporaryOverride: false },
-        skills: [], exitGate: 'none', parentAgentId: parent.agentId, currentTaskId: task.taskId,
+        skills: [...(task.temporaryRoleSkills ?? role?.skills ?? [])], exitGate: 'none',
+        parentAgentId: parent.agentId, currentTaskId: task.taskId,
       };
       await this.options.ledger.transaction(tx => tx.put('agents', member, 'missing'));
       try {
-        await this.options.temporary?.create(member, parent);
-      } catch (error) {
-        await this.options.ledger.transaction(tx => {
-          const stored = tx.get('agents', agentId);
-          if (stored) {
-            const archived: AgentRecord = { ...stored, status: 'archived' };
-            delete archived.currentTaskId;
-            tx.put('agents', archived);
-          }
-        });
-        throw error;
+        await port.create(member, parent);
+      } catch {
+        await this.archiveUnboundTemporary(member);
+        return undefined;
       }
-      return this.activateTemporary(scope, task, member);
+      const active = await this.activateTemporary(scope, task, member);
+      if (!active) {
+        await this.archiveUnboundTemporary(member);
+        await port.archive(member);
+      }
+      return active;
     });
   }
 
-  private async activateTemporary(scope: TaskScope, task: TaskRecord, member: AgentRecord): Promise<AgentRecord> {
+  private archiveUnboundTemporary(member: AgentRecord): Promise<void> {
+    return this.options.ledger.transaction(tx => {
+      const stored = tx.get('agents', member.agentId);
+      if (stored?.status !== 'creating') return;
+      const archived: AgentRecord = { ...stored, status: 'archived' };
+      delete archived.currentTaskId;
+      tx.put('agents', archived);
+    });
+  }
+
+  private async activateTemporary(scope: TaskScope, task: TaskRecord, member: AgentRecord): Promise<AgentRecord | undefined> {
     const at = this.now();
     return this.options.ledger.transaction(tx => {
-      const storedTask = tx.get('tasks', task.taskId) ?? task;
-      const storedMember = tx.get('agents', member.agentId) ?? member;
-      const assigned = storedTask.status === 'pending' || storedTask.status === 'ready'
-        ? transitionTask(taskState(storedTask), { type: 'assign' }) : undefined;
-      const updatedTask: TaskRecord = {
-        ...storedTask, assigneeId: member.agentId, updatedAt: at,
-        ...(assigned === undefined ? {} : { status: assigned.state.status }),
-      };
-      tx.put('tasks', updatedTask, storedTask.taskVersion);
-      tx.put('agents', { ...storedMember, status: 'active' });
+      const storedTask = tx.get('tasks', task.taskId);
+      const storedMember = tx.get('agents', member.agentId);
+      if (!storedTask || storedMember?.status !== 'creating' || storedTask.assigneeId !== undefined ||
+          storedTask.attempt !== task.attempt || storedTask.blockedByApprovalIds?.length ||
+          tx.get('rooms', scope.roomId)?.status !== 'active') return undefined;
+      const assigned = transitionTask(taskState(storedTask), { type: 'assign' });
+      if (!assigned) return undefined;
+      const active: AgentRecord = { ...storedMember, status: 'active' };
+      tx.put('tasks', { ...storedTask, assigneeId: active.agentId, status: assigned.state.status, updatedAt: at }, storedTask.taskVersion);
+      tx.put('agents', active);
       tx.put('audit', {
         auditId: this.newId(), roomId: scope.roomId, actorId: 'orchestrator', action: 'temporary_agent/create',
         targetType: 'task', targetId: task.taskId, createdAt: at,
         detail: { runId: scope.runId, agentId: member.agentId, parentAgentId: member.parentAgentId ?? '' },
       }, 'missing');
-      return { ...storedMember, status: 'active' as const };
+      return active;
     });
   }
 
@@ -681,6 +775,9 @@ export class RunCoordinator {
     if (!snapshot) return;
     const subject = this.findSubject(snapshot, message.taskId);
     if (!subject) return;
+    if (subject.type === 'task' && subject.row.execution === 'temporary-agent' && message.kind === 'task_assign' &&
+        (message.targetId !== subject.row.assigneeId || message.taskVersion !== subject.row.taskVersion ||
+          (message.payload?.executionAttempt ?? 1) !== subject.row.attempt)) return;
     await this.markAssigneeUnavailable(scope, subject, 'assignee_unavailable');
   }
 
@@ -734,12 +831,16 @@ export class RunCoordinator {
     return tx.put('checkpoints', checkpoint, current ? undefined : 'missing');
   }
 
+  private resultForTurn(snapshot: RunSnapshot, subject: SubjectRef, sessionId: string, turn: string): MailboxRecord | undefined {
+    const id = subject.type === 'task' ? subject.row.taskId : subject.row.stepRunId;
+    return snapshot.mailbox.find(row => row.kind === 'node_result' && row.taskId === id && row.attempt === subject.row.attempt &&
+      row.senderSessionId === sessionId && row.senderTurn === turn && row.status === 'completed');
+  }
+
   private async settleSubject(scope: TaskScope, snapshot: RunSnapshot, subject: SubjectRef, agent: AgentRecord,
     turn: string, outcome: SessionTurnOutcome, failure?: TurnEndInput['failure']): Promise<string | undefined> {
     const id = subject.type === 'task' ? subject.row.taskId : subject.row.stepRunId;
-    const result = snapshot.mailbox.find(row => row.kind === 'node_result' && row.roomId === scope.roomId &&
-      row.runId === scope.runId && row.taskId === id && row.attempt === subject.row.attempt &&
-      row.senderSessionId === agent.sessionId && row.senderTurn === turn && row.status === 'completed');
+    const result = this.resultForTurn(snapshot, subject, agent.sessionId, turn);
     const kind = failure ?? (subject.row.status === 'blocked' ? 'blocked'
       : outcome === 'interrupted' ? 'interrupted'
         : outcome !== 'completed' || subject.row.status === 'failed' ? 'ordinary_error' : undefined);
@@ -876,7 +977,7 @@ export class RunCoordinator {
       for (const task of snapshot.tasks) {
         if (task.execution !== 'temporary-agent' || task.status === 'running' || task.status === 'completed' ||
             task.status === 'failed' || task.status === 'needs_review' || task.status === 'cancelled' || task.status === 'skipped') continue;
-        if (!dependencyReleased({ type: 'task', row: task }, snapshot, effective)) continue;
+        if (!this.visibleTask(snapshot, task) || !dependencyReleased({ type: 'task', row: task }, snapshot, effective)) continue;
         if ((task.blockedByApprovalIds?.length ?? 0) > 0) continue;
         if (!result.some(item => item.type === 'task' && item.row.taskId === task.taskId)) result.push({ type: 'task', row: task });
       }
@@ -1058,6 +1159,11 @@ export class RunCoordinator {
   private scopeFor(input: { roomId: string; runId?: string; sessionId: string }): TaskScope {
     if (input.runId !== undefined) return { roomId: input.roomId, runId: input.runId };
     const agent = this.options.ledger.list('agents').find(member => member.roomId === input.roomId && member.sessionId === input.sessionId);
+    const temporaryTask = agent?.lifecycle === 'temporary' && agent.currentTaskId !== undefined
+      ? this.options.ledger.get('tasks', agent.currentTaskId) : undefined;
+    if (temporaryTask?.roomId === input.roomId && temporaryTask.assigneeId === agent?.agentId) {
+      return { roomId: input.roomId, runId: temporaryTask.runId };
+    }
     const run = this.options.ledger.list('runs').filter(row => row.roomId === input.roomId &&
       (agent === undefined || row.status === 'running' || row.status === 'waiting_approval'))
       .sort((left, right) => right.updatedAt - left.updatedAt)[0];
@@ -1098,20 +1204,4 @@ function topologyAgents(agents: readonly AgentRecord[]): TopologyAgent[] {
     ...(agent.parentAgentId === undefined ? {} : { parentAgentId: agent.parentAgentId }),
     lifecycle: agent.lifecycle, inRoster: agent.inRoster, status: agent.status,
   }));
-}
-
-function toTopologyPipeline(pipeline: PipelineRecord): TopologyPipeline {
-  return {
-    pipelineId: pipeline.pipelineId,
-    nodes: pipeline.nodes.map(node => ({
-      nodeId: node.nodeId, role: node.role,
-      ...(typeof node.outputContract.objective === 'string' ? { objective: node.outputContract.objective } : {}),
-      inputContract: node.inputContract,
-      outputContract: node.outputContract,
-      completionCriteria: node.completionCriteria,
-      ...(node.reworkTo === undefined ? {} : { reworkTo: node.reworkTo }),
-    })),
-    edges: pipeline.edges.map(edge => ({ from: edge.from, to: edge.to })),
-    agentBindings: { ...pipeline.agentBindings },
-  };
 }

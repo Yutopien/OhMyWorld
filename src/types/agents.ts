@@ -4,6 +4,7 @@ import {
 } from './configuration';
 import { boolean, defineTable, listOf, nonblank, oneOf, shape } from './schema';
 import type { Infer } from './schema';
+import type { TaskRecord } from './tasks';
 
 /** 成员档案状态与从运行事实派生的界面活动分开。 */
 export const AGENT_STATUSES = ['creating', 'active', 'archived', 'orphaned'] as const;
@@ -33,3 +34,13 @@ export const agentSchema = defineTable('agentId', shape({
 }), agent => agent.lifecycle !== 'temporary' || !agent.inRoster);
 
 export type AgentRecord = Infer<typeof agentSchema.is>;
+
+/** 核对点对点投递的档案与任务绑定，创建中和失联的目标交给调用方分流。 */
+export function isDeliveryEligible(member: AgentRecord, task?: TaskRecord): boolean {
+  if (member.status === 'archived') return false;
+  if (member.lifecycle === 'resident') return member.inRoster;
+  return task !== undefined && task.taskId === member.currentTaskId && task.roomId === member.roomId &&
+    task.execution === 'temporary-agent' &&
+    (task.assigneeId === member.agentId || (member.status === 'creating' && task.assigneeId === undefined)) &&
+    !['completed', 'failed', 'cancelled', 'skipped', 'invalidated'].includes(task.status);
+}

@@ -12,15 +12,20 @@ export type RoomTemplateSelection = {
   reportingStyle?: ReportingStyle;
 };
 
+/** 建房时可指定的成员、重试、返工和节点超时限制。 */
+export type RoomAdvancedSettings = Pick<RoomConfigSnapshot, 'maxDepth' | 'maxMembers' | 'retryLimit' | 'reworkLimit' | 'timeoutMinutes'>;
+
+/** 只更新请求中提供的字段，成员上限为 null 时恢复为不限。 */
+export type RoomAdvancedSettingsPatch = Omit<RoomAdvancedSettings, 'maxMembers'> & { maxMembers?: number | null };
+
 export interface RoomCreateSettings {
   mode: 'roundtable' | 'supervisor' | 'pipeline';
   title?: string;
   model: ModelReference;
-  budget: BudgetConfig;
+  budget?: BudgetConfig;
   rootBudget?: BudgetConfig;
   selection?: RoomTemplateSelection;
-  config?: Pick<RoomConfigSnapshot, 'executionMode' | 'maxDepth' | 'maxMembers' | 'maxRounds' |
-    'summarizationModel' | 'retryLimit' | 'reworkLimit' | 'timeoutMinutes'>;
+  config?: Pick<RoomConfigSnapshot, 'executionMode' | 'maxRounds' | 'summarizationModel'> & RoomAdvancedSettings;
   deliveryPolicy?: 'conservative' | 'responsive';
 }
 
@@ -84,7 +89,11 @@ export type RoomAction =
   | { type: 'create'; settings: RoomCreateSettings }
   | { type: 'rename'; title: string }
   | { type: 'display'; memberId?: string; visible?: boolean; onlyRoot?: boolean }
-  | { type: 'settings'; executionMode?: 'approval-required' | 'autonomous'; deliveryPolicy?: 'conservative' | 'responsive'; maxRounds?: number }
+  | ({ type: 'settings'; executionMode?: 'approval-required' | 'autonomous'; deliveryPolicy?: 'conservative' | 'responsive'; maxRounds?: number;
+    /** 圆桌摘要模型引用，传 null 恢复使用房间模型。 */
+    summarizationModel?: ModelReference | null;
+  } & RoomAdvancedSettingsPatch)
+  | { type: 'roundtableDecision'; decision: 'continue' | 'finish' }
   | { type: 'createTask'; runId: string; input: TaskDraft }
   | { type: 'updateTask'; runId: string; input: TaskUpdate }
   | { type: 'rework'; runId: string; taskId: string; attempt: number; reason: string }
@@ -109,8 +118,17 @@ export type RoomAction =
   | { type: 'savePipeline'; definition: PipelineDefinition; pipelineId?: string }
   | { type: 'startPipeline'; pipelineId: string; params?: JsonObject };
 
+/** 可供房间配置选择的 DSH 技能元数据，以及已有配置的失效状态。 */
+export type RoomSkillOption = {
+  name: string;
+  description: string;
+  whenToUse?: string;
+  modelInvocable: boolean;
+  installed: boolean;
+};
+
 export type RoomQuery =
-  | { type: 'room' | 'timeline' | 'models' }
+  | { type: 'room' | 'timeline' | 'models' | 'skills' }
   | { type: 'approvals'; filter?: RoomApprovalFilter }
   | { type: 'report'; reportId: string }
   | { type: 'templates'; kind?: RoomTemplateKind }

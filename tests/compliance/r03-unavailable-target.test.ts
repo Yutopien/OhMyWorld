@@ -110,7 +110,7 @@ async function fixture(mode: ExecutionMode = 'supervisor') {
     llm: { listModels: async () => [{ id: model.model }] },
   };
   const runtime = new AgentRuntime(native, {
-    readMember: id => ledger.get('agents', id), scopeOf: agent => agent.id,
+    readMember: id => ledger.get('agents', id), readTask: id => ledger.get('tasks', id), scopeOf: agent => agent.id,
     environment: () => ({ workingDirectory: directory, modePrompt: '房间协作规则', sandbox: 'read-only' }),
     composePreset: async () => {}, setSandbox: () => {}, restrictableTools: () => new Set(),
     installGuard: () => {}, taskPrompt: () => '', onConfigurationError: vi.fn(),
@@ -180,12 +180,106 @@ function expectReview(ledger: RunLedger, mode: ExecutionMode, reason: 'session_m
   expect(ledger.get('checkpoints', 'checkpoint')?.status).toBe('needs_review');
 }
 
+describe('R-03 临时执行者投递资格', () => {
+  const temporary = { ...target, lifecycle: 'temporary', inRoster: false, currentTaskId: subjectId } as const;
+
+  async function temporaryFixture(status: AgentRecord['status'] = 'active') {
+    const f = await fixture();
+    await seedExecution(f.ledger, 'supervisor');
+    await f.ledger.update('tasks', subjectId, task => ({ ...task, execution: 'temporary-agent' }));
+    await f.ledger.put('agents', { ...temporary, status });
+    return f;
+  }
+
+  it('活跃临时执行者按持久会话单飞恢复，收到创建者的任务', async () => {
+    const f = await temporaryFixture();
+    f.sessions.add(temporary.sessionId);
+    const [first] = await Promise.all([f.publish(dispatch), f.publish({ idempotencyKey: 'next' })]);
+    await f.bus.flush();
+    const agent = f.live.get(targetId);
+    expect(f.resume).toHaveBeenCalledOnce();
+    expect(agent?.followup).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      source: expect.objectContaining({ messageId: first.messageId, from: root.agentId }),
+    }));
+    const evidence = agent?.followup.mock.calls[0]?.[0];
+    await f.bus.onInboxReceipt({ kind: 'inserted', sessionId: temporary.sessionId, evidence });
+    await f.bus.flush();
+    expect(agent?.followup).toHaveBeenCalledTimes(2);
+    expect(f.resume).toHaveBeenCalledOnce();
+  });
+
+  it('创建中的临时目标保留队列，激活后投递', async () => {
+    const f = await temporaryFixture('creating');
+    const { messageId } = await f.publish(dispatch);
+    await f.bus.flush();
+    expect(f.ledger.get('mailbox', messageId)?.status).toBe('queued');
+    expect(f.forDelivery).not.toHaveBeenCalled();
+    const agent = f.bringOnline();
+    await f.ledger.put('agents', temporary);
+    f.bus.onAgentCreated();
+    await f.bus.flush();
+    expect(agent.followup).toHaveBeenCalledOnce();
+    expect(f.resume).not.toHaveBeenCalled();
+  });
+
+  it('新 attempt 的派活不会被上一次未送达的派活压住', async () => {
+    const f = await temporaryFixture();
+    await f.ledger.put('rooms', { ...f.room, deliveryPolicy: 'conservative' });
+    const agent = f.bringOnline();
+    const first = await f.publish(dispatch);
+    await f.bus.flush();
+    expect(f.ledger.get('mailbox', first.messageId)?.status).toBe('queued');
+    await f.ledger.update('tasks', subjectId, task => ({ ...task, attempt: 2 }));
+    const retry = await f.publish({ ...dispatch, executionAttempt: 2, idempotencyKey: 'retry', senderTurn: 'retry-turn' });
+    await f.bus.onSenderTurnEnd(root.sessionId, 'retry-turn', 'completed');
+    await f.bus.flush();
+    expect(f.ledger.get('mailbox', first.messageId)?.status).toBe('failed');
+    expect(agent.followup).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      source: expect.objectContaining({ messageId: retry.messageId }),
+    }));
+  });
+
+  it('释放后，原有排队消息转死信，新的消息直接拒投', async () => {
+    const f = await temporaryFixture();
+    f.sessions.add(temporary.sessionId);
+    const { messageId } = await f.publish({ kind: 'question' });
+    await f.bus.flush();
+    expect(f.ledger.get('mailbox', messageId)?.status).toBe('queued');
+    await f.ledger.update('agents', targetId, member => ({ ...member, status: 'archived' }));
+    await f.bus.flush();
+    await expect(f.publish({ idempotencyKey: 'after-release' })).rejects.toMatchObject({ code: 'room/unknown-target' });
+    expect(f.ledger.get('mailbox', messageId)?.status).toBe('dead_letter');
+    expect(f.forDelivery).not.toHaveBeenCalled();
+    expect(f.resume).not.toHaveBeenCalled();
+  });
+
+  it('任务已终局时，即使临时档案仍为活跃也不允许恢复或投递', async () => {
+    const f = await temporaryFixture();
+    f.sessions.add(temporary.sessionId);
+    await f.ledger.update('tasks', subjectId, row => ({ ...row, status: 'cancelled' }));
+    await expect(f.publish()).rejects.toMatchObject({ code: 'room/unknown-target' });
+    expect(f.forDelivery).not.toHaveBeenCalled();
+    expect(f.resume).not.toHaveBeenCalled();
+  });
+
+  it('临时执行者会话缺失时，点对点通知也能使绑定任务和运行转待核验', async () => {
+    const f = await temporaryFixture();
+    const { messageId } = await f.publish();
+    await f.bus.flush();
+    expect(f.ledger.get('agents', targetId)?.status).toBe('orphaned');
+    expect(f.ledger.get('mailbox', messageId)?.status).toBe('dead_letter');
+    expectReview(f.ledger, 'supervisor', 'session_missing');
+    expect(f.resume).not.toHaveBeenCalled();
+  });
+});
+
 describe('R-03 总线目标可用性', () => {
   it.each([
     { label: '缺档', member: undefined },
     { label: '跨房间', member: { ...target, roomId: 'other-room', parentAgentId: 'other-room' } },
     { label: '已归档', member: { ...target, status: 'archived' } },
-    { label: '不在名单', member: { ...target, lifecycle: 'temporary', inRoster: false } },
+    { label: '已移出名单的常驻成员', member: { ...target, inRoster: false } },
+    { label: '已释放的临时执行者', member: { ...target, lifecycle: 'temporary', inRoster: false } },
   ] as const)('$label的目标即使有在线实例也直接拒投', async ({ member }) => {
     const f = await fixture();
     await f.ledger.put('rooms', { ...f.room, roomId: 'other-room' });

@@ -92,6 +92,8 @@ export interface RoomMessageBusOptions {
   startupReconciliation?: boolean;
   /** 完整原生证据可确认已插入或缺失。证据不完整时返回 undefined。 */
   readInboxEvidence?(message: MailboxRecord, sessionId: string): Promise<readonly unknown[] | undefined>;
+  /** 圆桌可为已放行的讨论消息保留当前发言席位。 */
+  allowDelivery?(message: MailboxRecord): boolean;
   onSignal?(signal: RoomDeliverySignal): void;
   onError?(error: unknown): void;
   now?(): number;
@@ -134,6 +136,13 @@ function actorId(actor: RoomMessageActor): string {
   return actor.source === 'user' ? actor.userId : actor.actorId;
 }
 
+function staleTemporaryAssignment(reader: LedgerReader, message: MailboxRecord, target: AgentRecord): boolean {
+  if (message.kind !== 'task_assign' || target.lifecycle !== 'temporary') return false;
+  const task = message.taskId === undefined ? undefined : reader.get('tasks', message.taskId);
+  return !task || task.taskId !== target.currentTaskId || task.runId !== message.runId ||
+    task.taskVersion !== message.taskVersion || task.attempt !== (message.payload?.executionAttempt ?? 1);
+}
+
 function orderAllows(message: MailboxRecord, mailbox: readonly MailboxRecord[]): boolean {
   const sameQueue = mailbox.some(row => row.senderSessionId === message.senderSessionId && row.targetId === message.targetId &&
     waitsForInbox(row) && (row.sequenceNo ?? 0) < (message.sequenceNo ?? 0));
@@ -174,7 +183,7 @@ export class RoomMessageBus {
     this.creationTimeout = options.timeoutMs?.creation ?? 30_000;
     this.unsubscribe = options.ledger.subscribe(changes => {
       if (changes.some(({ table }) => table === 'mailbox' || table === 'tasks' ||
-          table === 'runs' || table === 'pipeline_steps' || table === 'pipeline_runs')) this.wake();
+          table === 'runs' || table === 'pipeline_steps' || table === 'pipeline_runs' || table === 'agents')) this.wake();
     });
   }
 
@@ -200,7 +209,8 @@ export class RoomMessageBus {
     let actor = request.actor;
     if (actor.source === 'model') {
       const agent = tx.get('agents', actor.agent.agentId);
-      if (agent?.roomId !== room.roomId || agent.sessionId !== request.senderSessionId || agent.status !== 'active' || !request.senderTurn) {
+      if (agent?.roomId !== room.roomId || agent.sessionId !== request.senderSessionId || agent.status !== 'active' || !request.senderTurn ||
+          (agent.lifecycle === 'temporary' && !eligibleTarget(tx, room.roomId, agent.agentId))) {
         throw new RoomMessageError('room/forbidden-target', '发送成员或回合与房间不匹配');
       }
       actor = { source: 'model', agent };
@@ -223,6 +233,16 @@ export class RoomMessageBus {
     const deliveryMode = intent.deliveryIntent === 'final' ||
       (intent.deliveryIntent === 'dispatch' && room.deliveryPolicy !== 'responsive') ? 'barrier' : 'immediate';
     const payload = request.executionAttempt === undefined ? request.payload : { ...request.payload, executionAttempt: request.executionAttempt };
+    let from = actorId(actor);
+    const firstTarget = targets[0];
+    if (actor.source === 'system' && kind === 'task_assign' && firstTarget?.lifecycle === 'temporary') {
+      // 系统身份负责授权，信封来源仍是临时执行者的直属创建者。
+      const parent = firstTarget.parentAgentId && eligibleTarget(tx, room.roomId, firstTarget.parentAgentId);
+      if (!parent || parent.status !== 'active' || parent.sessionId !== request.senderSessionId) {
+        throw new RoomMessageError('room/forbidden-target', '临时任务派发必须使用创建者的会话');
+      }
+      from = parent.agentId;
+    }
     const drafts: LedgerMessageDraft[] = targets.map(target => ({
       ...intent, deliveryMode, kind, messageId: this.newId(), roomId: room.roomId,
       ...(request.runId === undefined ? {} : { runId: request.runId }),
@@ -232,7 +252,7 @@ export class RoomMessageBus {
       ...(request.senderTurn === undefined ? {} : { senderTurn: request.senderTurn }),
       ...(request.artifacts === undefined ? {} : { artifacts: request.artifacts }),
       ...(payload === undefined ? {} : { payload }),
-      idempotencyKey: request.idempotencyKey, from: actorId(actor), to: request.to === 'broadcast' ? 'broadcast' : target.agentId,
+      idempotencyKey: request.idempotencyKey, from, to: request.to === 'broadcast' ? 'broadcast' : target.agentId,
       targetId: target.agentId, senderSessionId: request.senderSessionId,
       content: request.content, status: 'queued', attempt: 1, createdAt: this.now(),
     }));
@@ -259,11 +279,20 @@ export class RoomMessageBus {
       if (targets.length) return targets;
     } else {
       const to = request.to === 'supervisor' ? (actor.source === 'model' ? actor.agent.parentAgentId : rootId) : request.to;
-      const matches = tx.list('agents').filter(agent => agent.roomId === request.roomId && (agent.agentId === to || agent.name === to));
-      const exact = matches.find(agent => agent.agentId === to);
-      const id = exact?.agentId ?? (matches.length === 1 ? matches[0]?.agentId : undefined);
-      const target = id === undefined ? undefined : eligibleTarget(tx, request.roomId, id);
-      if (target) return [target];
+      if (to !== undefined) {
+        const exact = tx.get('agents', to);
+        if (exact?.roomId === request.roomId) {
+          const target = eligibleTarget(tx, request.roomId, to);
+          if (target) return [target];
+        } else {
+          const matches = tx.list('agents').flatMap(agent => {
+            if (agent.name !== to) return [];
+            const target = eligibleTarget(tx, request.roomId, agent.agentId);
+            return target ? [target] : [];
+          });
+          if (matches.length === 1) return matches;
+        }
+      }
     }
     throw new RoomMessageError('room/unknown-target', '找不到可用的房间目标');
   }
@@ -362,6 +391,16 @@ export class RoomMessageBus {
     return this.flush();
   }
 
+  /** 返回已通过屏障和队列检查的圆桌讨论消息，供策略选择下一位。 */
+  readyDiscussionMessages(roomId: string): readonly MailboxRecord[] {
+    const { ledger } = this.options;
+    if (!this.canSweep(roomId) || ledger.get('rooms', roomId)?.mode !== 'roundtable') return [];
+    const rows = ledger.list('mailbox');
+    const now = this.now();
+    return rows.filter(row => row.roomId === roomId && (row.kind === 'question' || row.kind === 'notice') &&
+      row.status === 'queued' && this.roomAllowsDelivery(row, ledger) && this.readyToStart(row, rows, now));
+  }
+
   /** 执行当前已到点的投递和告警，多个唤醒可合并。 */
   flush(): Promise<void> {
     if (this.closed) return Promise.resolve();
@@ -405,6 +444,17 @@ export class RoomMessageBus {
         await this.unavailable(message, target ? 'session_missing' : 'ineligible');
         return;
       }
+      if (staleTemporaryAssignment(ledger, message, target)) {
+        await ledger.transaction(tx => {
+          const row = tx.get('mailbox', message.messageId);
+          const current = row && eligibleTarget(tx, row.roomId, row.targetId ?? row.to);
+          if (row?.status !== 'queued' || !current || !staleTemporaryAssignment(tx, row, current)) return;
+          const failed = transitionMailbox(row.status, { type: 'fail' });
+          const { nextAttemptAt: _retry, ...record } = row;
+          if (failed) tx.put('mailbox', { ...record, status: failed.status });
+        });
+        return;
+      }
       const outcome = this.outbox.outcome(message);
       if (outcome && outcome !== 'completed' && !hasApprovedSenderTurnRelease(message)) {
         const suspended = await ledger.transaction(tx => {
@@ -418,7 +468,7 @@ export class RoomMessageBus {
         if (message.createdAt + this.creationTimeout <= now) this.alertOnce(message, 'creation_timeout');
         return;
       }
-      if ((message.nextAttemptAt ?? now) <= now && orderAllows(message, rows) && this.canRelease(message, ledger)) {
+      if (this.readyToStart(message, rows, now) && this.options.allowDelivery?.(message) !== false) {
         await this.startDelivery(message);
       }
     }));
@@ -439,6 +489,12 @@ export class RoomMessageBus {
     return this.outbox.canRelease(message, dispatch);
   }
 
+  private readyToStart(message: MailboxRecord, rows: readonly MailboxRecord[], now: number): boolean {
+    const outcome = this.outbox.outcome(message);
+    return (message.nextAttemptAt ?? now) <= now && orderAllows(message, rows) &&
+      (!outcome || outcome === 'completed' || hasApprovedSenderTurnRelease(message)) && this.canRelease(message, this.options.ledger);
+  }
+
   private async startDelivery(message: MailboxRecord): Promise<void> {
     const { ledger } = this.options;
     const resolution = await resolveDeliveryTarget(ledger, message, this.options.runtime);
@@ -450,8 +506,9 @@ export class RoomMessageBus {
     const current = await ledger.transaction(tx => {
       const row = tx.get('mailbox', message.messageId);
       if (!row || this.closed || !this.canSweep(row.roomId) || !this.roomAllowsDelivery(row, tx) ||
-          !this.canRelease(row, tx) || !orderAllows(row, tx.list('mailbox')) ||
-          eligibleTarget(tx, row.roomId, row.targetId ?? row.to)?.sessionId !== agent.session.id) return undefined;
+          !this.canRelease(row, tx) || !orderAllows(row, tx.list('mailbox')) || this.options.allowDelivery?.(row) === false) return undefined;
+      const target = eligibleTarget(tx, row.roomId, row.targetId ?? row.to);
+      if (target?.sessionId !== agent.session.id || staleTemporaryAssignment(tx, row, target)) return undefined;
       const next = transitionMailbox(row.status, {
         type: 'begin_delivery', now: this.now(), ...(row.nextAttemptAt === undefined ? {} : { nextAttemptAt: row.nextAttemptAt }),
       });
@@ -525,7 +582,12 @@ export class RoomMessageBus {
       const member = eligibleTarget(tx, row.roomId, row.targetId ?? row.to);
       if (reason === 'session_missing' && member && member.status !== 'creating') {
         if (member.status !== 'orphaned') tx.put('agents', { ...member, status: 'orphaned' });
-        recordDeliveryReview(tx, row, reason, this.now());
+        const boundTask = member.lifecycle === 'temporary' && member.currentTaskId !== undefined && row.kind !== 'task_assign'
+          ? tx.get('tasks', member.currentTaskId) : undefined;
+        recordDeliveryReview(tx, boundTask ? {
+          ...row, runId: boundTask.runId, taskId: boundTask.taskId, taskVersion: boundTask.taskVersion,
+          payload: { ...row.payload, executionAttempt: boundTask.attempt },
+        } : row, reason, this.now());
       }
       const { nextAttemptAt: _retry, ...record } = row;
       return tx.put('mailbox', { ...record, status: 'dead_letter' });

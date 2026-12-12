@@ -24,6 +24,8 @@ export interface BudgetNotice extends BudgetTarget {
 export interface BudgetMonitorOptions {
   ledger: Pick<RunLedger, 'get' | 'list' | 'transaction'>;
   readUsage(sessionId: string): Promise<TokenUsage | undefined>;
+  /** 重算不归属于任何成员的带外模型用量。 */
+  readRoomUsage?(roomId: string): Promise<TokenUsage | undefined>;
   stop(notice: BudgetNotice): Promise<void>;
   notify?(notice: BudgetNotice): void | Promise<void>;
   now?(): number;
@@ -54,7 +56,7 @@ function totalTokens(usage: TokenUsage | undefined): number {
 
 /** 熔断后须提额到当前用量之上，才能发起新的模型请求或继续执行。 */
 export function budgetBlocksExecution(row: BudgetRecord | undefined): boolean {
-  return row?.budget?.policy === 'terminate' &&
+  return row?.budget?.policy === 'terminate' && row.budget.limit > 0 &&
     (row.budgetAlertState === 'terminate' || totalTokens(row.tokenUsage) >= row.budget.limit);
 }
 
@@ -143,6 +145,15 @@ export class BudgetMonitor {
   async admitRequest(sessionId: string): Promise<void> {
     const target = this.sessionTarget(sessionId);
     if (!target) return;
+    await this.admitTarget(target);
+  }
+
+  /** 带外模型请求只消耗房间总预算。 */
+  async admitRoomRequest(roomId: string): Promise<void> {
+    await this.admitTarget({ roomId });
+  }
+
+  private async admitTarget(target: BudgetTarget): Promise<void> {
     await this.queued.get(target.roomId);
     const { ledger } = this.options;
     if (budgetBlocksExecution(ledger.get('rooms', target.roomId)) ||
@@ -173,7 +184,11 @@ export class BudgetMonitor {
       const members = memberRows(ledger, roomId);
       const sessions = this.sessions(ledger, roomId);
       const ids = new Set([...members.map(member => member.sessionId), ...sessions.keys()]);
-      const projected = new Map(await Promise.all([...ids].map(async id => [id, await readUsage(id)] as const)));
+      const [sessionUsage, roomUsage] = await Promise.all([
+        Promise.all([...ids].map(async id => [id, await readUsage(id)] as const)),
+        this.options.readRoomUsage?.(roomId),
+      ]);
+      const projected = new Map(sessionUsage);
       await ledger.transaction(tx => {
         const room = tx.get('rooms', roomId);
         if (!room) return;
@@ -199,7 +214,7 @@ export class BudgetMonitor {
         });
         const roomOnly = auxiliary.filter(item => item.row.targetType === 'room' ||
           !currentMembers.some(member => member.agentId === item.row.targetId));
-        const usage = combine([...memberUsage, ...roomOnly.map(item => item.current)]);
+        const usage = combine([...memberUsage, ...roomOnly.map(item => item.current), roomUsage ?? emptyUsage]);
         const next = this.evaluate(tx, { ...room, tokenUsage: usage }, room, currentMembers, at);
         if (next !== undefined || !sameUsage(room.tokenUsage, usage)) tx.put('rooms', { ...(next ?? { ...room, tokenUsage: usage }), updatedAt: at });
       });
@@ -236,7 +251,7 @@ export class BudgetMonitor {
     return this.applyUserAction(target, userId, { type: 'acknowledge', actor: 'user' });
   }
 
-  /** 提高额度只清理本次耗尽标记，任务仍按恢复入口由用户继续。 */
+  /** 提额或切换房间限额后，已停止的任务仍按恢复入口由用户继续。 */
   raiseLimit(target: BudgetTarget, userId: string, limit: number): Promise<boolean> {
     return this.applyUserAction(target, userId, { type: 'raise_limit', actor: 'user', previousLimit: 0, limit });
   }
@@ -252,7 +267,7 @@ export class BudgetMonitor {
     const used = totalTokens(row.tokenUsage);
     const state = status(row);
     // 即使投影回调时下修了用量，已执行的停止仍须用户提额并继续。
-    if (state.budgetAlertState === 'terminate') return undefined;
+    if (row.budget.limit > 0 && state.budgetAlertState === 'terminate') return undefined;
     const next = transitionBudget(state, { type: 'usage_checked', used, ...row.budget, now: at });
     if (!next) return undefined;
     if (next.notify) {
@@ -316,13 +331,20 @@ export class BudgetMonitor {
       if (event.type === 'raise_limit' && targetRows.some(item => item.action === 'budget/exceeded' &&
         item.detail.policy === 'terminate' && item.detail.delivered === false && item.detail.stopped !== true)) return false;
       const limit = row.budget.limit;
-      const next = transitionBudget(status(row), event.type === 'raise_limit' ? { ...event, previousLimit: limit } : event);
+      if (event.type === 'acknowledge' && limit === 0) return false;
+      const next = transitionBudget(status(row), event.type === 'raise_limit'
+        ? { ...event, previousLimit: limit, allowUnlimited: target.agentId === undefined } : event);
       if (!next) return false;
       const at = this.now();
       const changed = withState(row, next.state);
       if (event.type === 'raise_limit') changed.budget = { ...row.budget, limit: event.limit };
       if ('agentId' in changed) tx.put('agents', changed);
-      else tx.put('rooms', { ...changed, updatedAt: at });
+      else {
+        const updated = { ...changed, updatedAt: at };
+        const enabledLimit = limit === 0 && updated.budget.limit > 0;
+        const evaluated = enabledLimit ? this.evaluate(tx, updated, updated, memberRows(tx, room.roomId), at) : undefined;
+        tx.put('rooms', evaluated ?? updated);
+      }
       // 已确认或提额的旧告警从此停止补发，待执行的熔断仍由停止操作补齐。
       for (const audit of targetRows.filter(item => (item.action === 'budget/exceeded' || item.action === 'budget/reminder') &&
         item.detail.policy === 'alert' && item.detail.delivered === false)) {

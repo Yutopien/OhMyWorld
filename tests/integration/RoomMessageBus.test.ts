@@ -4,11 +4,14 @@ import { join } from 'node:path';
 import { DomainFacility } from '@deepseek-ai/dsh-storage-domain';
 import { JsonStorageBackend } from '@deepseek-ai/dsh-storage-json';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { DeliveryContext } from '../../src/application';
+import type { DeliveryContextOptions } from '../../src/application';
 import { messageLanding, PeerTransport, RoomMessageBus } from '../../src/bus';
 import type { RoomDeliverySignal, RoomMessageBusOptions, RoomPublishRequest, SenderTurnOutcome } from '../../src/bus';
 import type { NativeAgent } from '../../src/runtime';
 import { RunLedger } from '../../src/storage';
-import type { AgentRecord, MailboxRecord, RoomMode, RoomRecord, TaskRecord } from '../../src/types';
+import type { AgentRecord, MailboxRecord, PipelineStepRecord, RoomMode, RoomRecord, TaskRecord } from '../../src/types';
+import { RoomEventLogView } from '../../src/views';
 
 const start = 10_000;
 const model = { provider: 'provider', model: 'model' };
@@ -38,7 +41,8 @@ const task: TaskRecord = {
   priority: 'normal', createdBy: root.agentId, createdAt: start, updatedAt: start,
 };
 
-async function setup(mode: RoomMode = 'supervisor', overrides: Partial<RoomMessageBusOptions> = {}) {
+async function setup(mode: RoomMode = 'supervisor', overrides: Partial<RoomMessageBusOptions> = {},
+  routing?: Pick<DeliveryContextOptions, 'snapshotFor' | 'onError'>) {
   const dir = await mkdtemp(join(tmpdir(), 'room-bus-'));
   cleanups.push(() => rm(dir, { recursive: true, force: true }));
   const open = async () => {
@@ -76,11 +80,13 @@ async function setup(mode: RoomMode = 'supervisor', overrides: Partial<RoomMessa
   const signals: RoomDeliverySignal[] = [];
   const turns = new Map<string, SenderTurnOutcome>();
   const bindings = vi.fn((_request: RoomPublishRequest) => worker.agentId as string | undefined);
+  const routerFor = (storage: RunLedger) => new DeliveryContext({ ledger: storage, events: new RoomEventLogView({ ledger: storage }), ...routing });
   const configure = (storage: RunLedger) => {
+    const router = routing && routerFor(storage);
     const bus = new RoomMessageBus({
       ledger: storage, runtime, authorize: () => true, systemBinding: bindings,
       dispatchCommitted: (message, reader) => !!message.taskId && reader.get('tasks', message.taskId)?.assigneeId === message.targetId,
-      canReadReport: () => true, buildContext: message => message.content,
+      canReadReport: () => true, buildContext: message => router ? router.buildContext(message) : message.content,
       readSenderTurn: (sessionId, turn) => turns.get(`${sessionId}:${turn}`), now: () => now,
       timeoutMs: { insertion: 100, claim: 200, creation: 400 },
       onSignal: signal => signals.push(signal), onError: error => errors.push(error), ...overrides,
@@ -98,7 +104,7 @@ async function setup(mode: RoomMode = 'supervisor', overrides: Partial<RoomMessa
     kind: 'notice', content: '房间里的消息', to: worker.name, idempotencyKey: `request-${++requests}`, ...overrides,
   });
   const row = (messageId: string) => ledger.get('mailbox', messageId);
-  return { dir, ledger, room, bus, configure, row, request, attempts, followup, signals, turns, bindings, open,
+  return { dir, ledger, room, bus, configure, router: routerFor(ledger), row, request, attempts, followup, signals, turns, bindings, open,
     advance: (ms: number) => { now += ms; } };
 }
 
@@ -392,5 +398,151 @@ describe('Task 4.1 消息总线和原生回执', () => {
     await newBus.onInboxReceipt({ kind: 'inserted', sessionId: worker.sessionId, evidence });
     expect(reopened.get('mailbox', messageId)?.status).toBe('delivered');
     expect(s.attempts).toHaveLength(1);
+  });
+});
+
+describe('v0.2.1 任务 1.2 生产投递上下文', () => {
+  it('主管派发指定任务时，原生 Inbox 收到任务合同和已放行的上游引用', async () => {
+    const s = await setup('supervisor', {}, {});
+    const upstream = { ...task, taskId: 'upstream', status: 'completed' as const, assigneeId: peer.agentId, artifactRef: 'out/upstream.md' };
+    const assignment = { ...task, dependsOn: [upstream.taskId], acceptance: ['验收内容'], writeScope: ['out/main.md'] };
+    await s.ledger.transaction(tx => {
+      tx.put('rooms', { ...s.room, deliveryPolicy: 'responsive' });
+      tx.put('tasks', upstream);
+      tx.put('tasks', { ...task, taskId: 'unrelated', title: '不相干的任务', status: 'running', artifactRef: 'out/unrelated.md' });
+      tx.put('tasks', assignment);
+    });
+    const receipt = await s.bus.publish(s.request({ kind: 'task_assign', taskId: task.taskId, taskVersion: 1, content: '完成本次交付' }));
+    await s.bus.flush();
+    expect(s.attempts).toHaveLength(1);
+    expect(s.attempts[0]).toMatchObject({ agentId: worker.agentId, message: { source: { messageId: receipt.messageId }, content: [{
+      type: 'text', text: expect.stringContaining('完成本次交付\n\n'),
+    }] } });
+    const outgoing = JSON.stringify(s.attempts[0]?.message);
+    expect(outgoing).toContain('验收内容');
+    expect(outgoing).toContain('out/main.md');
+    expect(outgoing).toContain('out/upstream.md');
+    expect(outgoing).not.toContain('unrelated');
+    expect(s.row(receipt.messageId)?.content).toBe('完成本次交付');
+    await insert(s, receipt.messageId);
+    expect(s.row(receipt.messageId)?.status).toBe('delivered');
+  });
+
+  it('过期任务版本或 attempt 及另一个运行的产物都不会被追加', async () => {
+    const s = await setup('supervisor', {}, {});
+    await s.ledger.transaction(tx => tx.put('tasks', task));
+    const receipt = await s.bus.publish(s.request({ kind: 'task_assign', taskId: task.taskId, taskVersion: 1 }));
+    const message = s.row(receipt.messageId)!;
+    expect(s.router.planFor(message)?.task?.taskVersion).toBe(1);
+    await s.ledger.transaction(tx => tx.put('tasks', { ...task, taskVersion: 2 }));
+    expect(s.router.planFor(message)?.task).toBeUndefined();
+    await s.ledger.transaction(tx => tx.put('tasks', { ...task, attempt: 2 }));
+    expect(s.router.planFor(message)?.task).toBeUndefined();
+    await s.ledger.transaction(tx => {
+      tx.put('tasks', { ...task, taskId: 'foreign-output', runId: 'another-run', status: 'completed', artifactRef: 'out/foreign.md' });
+      tx.put('tasks', { ...task, dependsOn: ['foreign-output'] });
+    });
+    expect(s.router.planFor(message)).toMatchObject({ artifacts: [] });
+    expect(s.router.buildContext(message)).toBe(message.content);
+  });
+
+  it('汇报只进入原定收件人的 Inbox，后续通知不重放汇报或正文', async () => {
+    const s = await setup('supervisor', {}, {});
+    const report = await s.bus.publish(s.request({ actor: { source: 'model', agent: worker }, senderSessionId: worker.sessionId,
+      to: 'supervisor', kind: 'task_report', content: '仅主管可读的汇报', artifacts: [{ path: 'out/report.md' }],
+    }));
+    await s.bus.flush();
+    const message = s.row(report.messageId)!;
+    expect(s.ledger.get('reports', report.messageId)).toMatchObject({ toAgentId: root.agentId });
+    expect(s.router.planFor(message)).toMatchObject({
+      messages: [{ kind: 'report', contentRef: report.messageId }], reports: [{ reportId: report.messageId }],
+    });
+    expect(s.router.planFor({ ...message, targetId: peer.agentId })).toBeUndefined();
+    expect(s.attempts[0]?.agentId).toBe(root.agentId);
+    expect(JSON.stringify(s.attempts[0]?.message)).toContain('out/report.md');
+    await insert(s, report.messageId, root.sessionId);
+    await s.bus.publish(s.request({ to: peer.agentId, content: '这是另一条通知' }));
+    await s.bus.flush();
+    expect(s.attempts[1]).toMatchObject({ agentId: peer.agentId, message: { content: [{ text: '这是另一条通知' }] } });
+  });
+
+  it('圆桌屏障放行后逐成员投递共享新消息，定向此前的私信不会被重放', async () => {
+    const snapshot = { revision: 4, settled: ['一致方案'], disputes: ['未决问题'], stances: { worker: '支持' } };
+    const s = await setup('roundtable', {}, { snapshotFor: () => snapshot });
+    const direct = await s.bus.publish(s.request({ to: peer.agentId, content: '定向指令' }));
+    await s.bus.flush();
+    await insert(s, direct.messageId, peer.sessionId);
+    const broadcast = await s.bus.publish(s.request({ to: 'broadcast', content: '全员新增发言' }));
+    await s.bus.flush();
+    expect(s.attempts).toHaveLength(1);
+    await s.bus.onSenderTurnEnd(root.sessionId, 'sender-1', 'completed');
+    await s.bus.flush();
+    expect(s.attempts.slice(1)).toEqual(expect.arrayContaining([worker.agentId, peer.agentId].map(agentId =>
+      expect.objectContaining({ agentId, message: expect.objectContaining({ content: [{ type: 'text', text: '全员新增发言' }] }) }),
+    )));
+    expect(s.attempts).toHaveLength(3);
+    for (const id of broadcast.messageIds) {
+      expect(s.router.planFor(s.row(id)!)).toMatchObject({ messages: [{ contentRef: id }], snapshot });
+    }
+    for (const member of [root, worker, peer]) {
+      expect(s.router.roundtablePrompt(member)).toBe(JSON.stringify({ roundtable: { consensus: snapshot } }));
+    }
+  });
+
+  it('沿用临时执行者提问的明确回复方式，保持原消息 ID', async () => {
+    const s = await setup('supervisor', {}, {});
+    const temporary: AgentRecord = { ...worker, lifecycle: 'temporary', inRoster: false, currentTaskId: task.taskId };
+    const tempTask = { ...task, status: 'running' as const, execution: 'temporary-agent' as const,
+      temporaryParentAgentId: root.agentId, temporaryRolePrompt: '临时任务' };
+    await s.ledger.transaction(tx => {
+      tx.put('agents', temporary);
+      tx.put('tasks', tempTask);
+    });
+    const { messageId } = await s.bus.publish(s.request({ actor: { source: 'model', agent: temporary }, senderSessionId: temporary.sessionId,
+      to: 'supervisor', kind: 'question', taskId: task.taskId, content: '需要确认输入',
+    }));
+    await s.bus.onSenderTurnEnd(temporary.sessionId, 'sender-1', 'completed');
+    await s.bus.flush();
+    expect(s.attempts).toMatchObject([{ agentId: root.agentId, message: { source: { messageId }, content: [{
+      type: 'text', text: `需要确认输入\n\n请用 room_message 向 ${temporary.agentId} 发送 notice 回复，correlationId 填写 ${messageId}。`,
+    }] } }]);
+  });
+
+  it.each([true, false])('流水线只交接前序清单和同一次执行的文件引用，清单身份匹配=%s', async valid => {
+    const errors = vi.fn();
+    const s = await setup('pipeline', { dispatchCommitted: () => true }, { onError: errors });
+    const manifest = 'upstream-manifest.json';
+    const outputFile = 'upstream.md';
+    await writeFile(join(s.dir, outputFile), '上游产物');
+    await writeFile(join(s.dir, manifest), JSON.stringify({ runId, stepRunId: 'step-a', nodeId: 'A', attempt: valid ? 2 : 1,
+      status: 'completed', summary: '上游已完成', artifacts: [{ path: outputFile, role: 'draft' }], createdAt: start,
+    }));
+    const step = { runId, lastEventSeq: 0, attempt: 2, retryCount: 1, reworkCount: 0 };
+    const upstream: PipelineStepRecord = { ...step, stepRunId: 'step-a', nodeId: 'A', status: 'completed', outputRef: manifest };
+    await s.ledger.transaction(tx => {
+      tx.put('rooms', { ...s.room, configSnapshot: { ...s.room.configSnapshot, workingDirectory: s.dir } });
+      tx.put('pipelines', { roomId, pipelineId: 'pipeline', agentBindings: { A: peer.agentId, B: worker.agentId, C: peer.agentId },
+        nodes: ['A', 'B', 'C'].map(nodeId => ({ nodeId, role: nodeId, inputContract: {}, outputContract: { objective: `执行 ${nodeId}` },
+          completionCriteria: `完成 ${nodeId}` })), edges: [{ from: 'A', to: 'B' }, { from: 'B', to: 'C' }],
+      });
+      tx.put('pipeline_runs', { roomId, runId, pipelineId: 'pipeline', status: 'running', params: {}, currentStepId: 'step-b', updatedAt: start });
+      tx.put('pipeline_steps', upstream);
+      tx.put('pipeline_steps', { ...step, stepRunId: 'step-b', nodeId: 'B', status: 'assigned' });
+      tx.put('pipeline_steps', { ...step, stepRunId: 'step-c', nodeId: 'C', status: 'pending', outputRef: 'downstream-private.json' });
+    });
+    const { messageId } = await s.bus.publish({ roomId, runId, actor: { source: 'system', actorId: 'orchestrator' },
+      senderSessionId: root.sessionId, to: worker.agentId, kind: 'task_assign', taskId: 'step-b', taskVersion: 1,
+      executionAttempt: 2, idempotencyKey: 'assign-step-b', content: '开始本工序',
+    });
+    await s.bus.flush();
+    expect(s.attempts[0]).toMatchObject({ agentId: worker.agentId, message: { source: { messageId } } });
+    const outgoing = JSON.stringify(s.attempts[0]?.message);
+    expect(outgoing).toContain('开始本工序');
+    expect(outgoing).toContain('完成 B');
+    expect(outgoing).toContain(manifest);
+    expect(outgoing.includes(outputFile)).toBe(valid);
+    expect(outgoing).not.toContain('downstream-private');
+    expect(outgoing).not.toContain('完成 C');
+    expect(errors).toHaveBeenCalledTimes(valid ? 0 : 1);
   });
 });

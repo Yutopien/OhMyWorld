@@ -224,6 +224,19 @@ describe('配置、消息及界面边界', () => {
     expect(tableSchemas.rooms.is({ ...room, budget: { ...budget, reminderMinutes: 61 } })).toBe(false);
   });
 
+  it('只允许房间总预算使用零限额', () => {
+    const room = fixtures.rooms;
+    const unlimited = { ...budget, limit: 0 };
+    expect(tableSchemas.rooms.is({ ...room, budget: unlimited })).toBe(true);
+    expect(tableSchemas.agents.is({ ...fixtures.agents, budget: unlimited })).toBe(false);
+    expect(tableSchemas.rooms.is({ ...room, configSnapshot: { ...room.configSnapshot, members: [
+      { localId: 'worker', name: '专员', role: '测试', budget: unlimited },
+    ] } })).toBe(false);
+    for (const limit of [-1, 0.5, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(tableSchemas.rooms.is({ ...room, budget: { ...budget, limit } })).toBe(false);
+    }
+  });
+
   it('阻止非 JSON 数据进入开放字段，包括循环引用、稀疏数组和非有限数', () => {
     const cyclic: Record<string, unknown> = {};
     cyclic['self'] = cyclic;

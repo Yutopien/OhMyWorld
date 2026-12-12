@@ -1,15 +1,16 @@
-import { createContext, useContext, useEffect, useState } from 'react';
+import { createContext, useContext, useEffect, useRef, useState } from 'react';
 import { ROOM_HOST_PATH } from '../src/contracts';
 import type {
   RoomAction, RoomApprovalView, RoomChangeCursor, RoomChangePoll, RoomHostRequest, RoomHostResult,
-  RoomQuery, RoomQueryValue, RoomReadView, RoomReportDetailView, RoomTimelineEventView,
+  RoomQuery, RoomQueryValue, RoomReadView, RoomReportDetailView, RoomSkillOption, RoomTimelineEventView,
 } from '../src/contracts';
 import type { JsonValue } from '../src/types';
 
 type QueryResult<Query extends RoomQuery> = Query extends { type: 'room' } ? RoomReadView :
   Query extends { type: 'timeline' } ? readonly RoomTimelineEventView[] :
   Query extends { type: 'approvals' } ? readonly RoomApprovalView[] :
-  Query extends { type: 'report' } ? RoomReportDetailView : JsonValue;
+  Query extends { type: 'report' } ? RoomReportDetailView :
+  Query extends { type: 'skills' } ? readonly RoomSkillOption[] : JsonValue;
 
 type ActionResult<Action extends RoomAction> = Action extends { type: 'openReport' | 'markReportRead' }
   ? RoomReportDetailView : JsonValue;
@@ -78,9 +79,36 @@ export function roomErrorText(error: unknown, translate: (key: string) => string
   return error instanceof Error ? error.message : String(error);
 }
 
+/** 串行提交界面操作，保留失败反馈供用户重试。 */
+export function useRoomOperation() {
+  const t = useRoomText();
+  const running = useRef(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  async function perform(work: () => Promise<unknown>): Promise<boolean> {
+    if (running.current) return false;
+    running.current = true;
+    setBusy(true);
+    setError('');
+    try {
+      await work();
+      return true;
+    } catch (error) {
+      setError(roomErrorText(error, t));
+      return false;
+    } finally {
+      running.current = false;
+      setBusy(false);
+    }
+  }
+  return { busy, error, perform, setError };
+}
+
 const roomErrorLabels: Readonly<Record<string, string>> = {
   'room/forbidden': '当前用户无权访问此房间或工作区',
   'room/model-unavailable': '模型或渠道不可用，请检查 DSH 的提供商设置。',
+  'room/skill-catalog-incomplete': 'DSH 技能目录暂未读取完整，请重试',
+  'room/skill-catalog-unavailable': '当前 Host 无法读取 DSH 技能目录',
   'task/version-conflict': '任务版本已变化，请重新打开编辑表单',
   'task/plan-required': '请先批准计划并等待任务创建完成',
 };

@@ -8,6 +8,7 @@ import { modelReference } from '../types/configuration';
 import type { BudgetConfig, ModelReference } from '../types/configuration';
 import { pipelineDefinition } from '../types/pipelines';
 import type { PipelineDefinition, PipelineNode, PipelineRecord } from '../types/pipelines';
+import { ROOM_ADVANCED_DEFAULTS } from '../types';
 import { roomSchema } from '../types/rooms';
 import type { RoomConfigSnapshot, RoomRecord } from '../types/rooms';
 import { dictionary, jsonObject, nonblank, oneOf, shape } from '../types/schema';
@@ -38,7 +39,7 @@ export interface CreateRoomInput {
   workspace: string;
   title: string;
   mode: LiveRoomMode;
-  budget: BudgetConfig;
+  budget?: BudgetConfig;
   rootBudget?: BudgetConfig;
   model: ModelReference;
   selection?: TemplateSelection;
@@ -166,9 +167,9 @@ function proposedMembers(room: RoomRecord, config: readonly SnapshotMember[], ro
   for (const member of orderOrganization(config)) {
     const parent = member.parentLocalId === undefined ? undefined : records.get(member.parentLocalId);
     const depth = parent === undefined ? 0 : (depths.get(member.parentLocalId!) ?? 0) + 1;
-    if (depth > (room.configSnapshot.maxDepth ?? 2)) invalid('模板成员层级超过房间上限');
+    if (depth > (room.configSnapshot.maxDepth ?? ROOM_ADVANCED_DEFAULTS.maxDepth)) invalid('模板成员层级超过房间上限');
     depths.set(member.localId, depth);
-    if (member.budget && member.budget.limit > room.budget.limit) invalid('成员子预算超过房间总预算');
+    if (room.budget.limit > 0 && member.budget && member.budget.limit > room.budget.limit) invalid('成员子预算超过房间总预算');
     validateTemplateTools(member.tools, parent === undefined);
     const agentId = parent === undefined ? rootId : newId();
     const model = member.model ?? room.configSnapshot.model;
@@ -231,7 +232,7 @@ export class RoomSetup {
   }
 
   private async createRoom(request: CreateRoomInput): Promise<CreateRoomResult> {
-    const { rootSessionId, workspace, mode, title, budget, selection = {} } = request;
+    const { rootSessionId, workspace, mode, title, budget = { limit: 0, policy: 'alert' }, selection = {} } = request;
     const at = this.now();
     const room = roomRecord({
       roomId: rootSessionId, mode, title, status: 'active', budget, lastEventSeq: 0, createdAt: at, updatedAt: at,
@@ -330,7 +331,7 @@ export class RoomSetup {
       validateTemplateTools(member.tools, member.parentLocalId === undefined);
       if (member.model) await this.validateModel(member.model);
       if (member.tools) await this.options.validateTools?.(member.tools);
-      if (member.budget && member.budget.limit > current.budget.limit) invalid('成员子预算超过房间总预算');
+      if (current.budget.limit > 0 && member.budget && member.budget.limit > current.budget.limit) invalid('成员子预算超过房间总预算');
     }
     for (const node of definition?.nodes ?? []) {
       if (node.model) await this.validateModel(node.model);
@@ -369,11 +370,17 @@ export class RoomSetup {
   async resolveRole(room: RoomRecord, templateId: string): Promise<ResolvedMemberRole | undefined> {
     const copied = room.configSnapshot.members?.find(member =>
       member.promptProfile?.templateId === templateId && nonblank(member.promptProfile.rolePrompt));
-    if (copied?.promptProfile?.rolePrompt) return { role: copied.role, rolePrompt: copied.promptProfile.rolePrompt };
+    if (copied?.promptProfile?.rolePrompt) {
+      return { role: copied.role, rolePrompt: copied.promptProfile.rolePrompt,
+        ...(copied.skills === undefined ? {} : { skills: [...copied.skills] }),
+      };
+    }
     const workspace = room.configSnapshot.workingDirectory;
     if (workspace === undefined) return undefined;
     const template = await this.options.catalog.get(workspace, 'role', templateId);
-    return template === undefined ? undefined : { role: template.role.role, rolePrompt: template.role.rolePrompt };
+    if (!template) return undefined;
+    const { role, rolePrompt, skills } = template.role;
+    return { role, rolePrompt, ...(skills === undefined ? {} : { skills: [...skills] }) };
   }
 
   async saveOrganization(
@@ -515,7 +522,8 @@ export class RoomSetup {
     return { room, ...(pipeline ? { pipeline } : {}) };
   }
 
-  private async validateModel(model: ModelReference): Promise<void> {
+  /** 核验房间配置引用的 DSH 模型，给出统一的渠道设置提示。 */
+  async validateModel(model: ModelReference): Promise<void> {
     try {
       await this.options.validateModel(model);
     } catch (cause) {
