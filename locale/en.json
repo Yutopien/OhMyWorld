@@ -373,6 +373,8 @@
     "已保存模式设置": "Saved mode settings",
     "模式设置": "Mode settings",
     "轮次上限": "Turn limit",
+    "主持人参与讨论": "Host joins the discussion",
+    "默认由程序调度点名和轮转，主持人只负责开题与收轮，不参与轮流发言。": "The scheduler assigns mentions and rotation by rule. The host only opens and closes the round and does not take a turn by default.",
     "任务投递策略": "Task delivery policy",
     "保守投递（本轮结束后）": "After the current turn",
     "即时投递": "Deliver immediately",

@@ -66,6 +66,7 @@ const actionSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('display'), memberId: id.optional(), visible: z.boolean().optional(), onlyRoot: z.boolean().optional() }),
   z.strictObject({ type: z.literal('settings'), ...advancedSettings, maxMembers: advancedSettings.maxMembers.nullable(),
     executionMode: executionMode.optional(), deliveryPolicy: deliveryPolicy.optional(), maxRounds: count.optional(),
+    hostParticipates: z.boolean().optional(),
     summarizationModel: model.nullish(),
   }),
   z.strictObject({ type: z.literal('roundtableDecision'), decision: z.enum(['continue', 'finish']) }),

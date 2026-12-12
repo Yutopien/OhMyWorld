@@ -61,7 +61,8 @@ export function ModeSettings({ room, client, readOnly, onClose, openTrajectory }
   const execution = room.configSnapshot.executionMode ?? 'approval-required';
   const delivery = room.deliveryPolicy ?? 'conservative';
   const rounds = room.configSnapshot.maxRounds ?? 10;
-  const configKey = JSON.stringify([room.roomId, execution, delivery, rounds]);
+  const hostParticipates = room.configSnapshot.hostParticipates === true;
+  const configKey = JSON.stringify([room.roomId, execution, delivery, rounds, hostParticipates]);
 
   const budgetLimit = room.budget.limit;
   const budgetHelpId = useId();
@@ -104,7 +105,9 @@ export function ModeSettings({ room, client, readOnly, onClose, openTrajectory }
       }
       const executionMode = data.get('execution') === 'autonomous' ? 'autonomous' : 'approval-required';
       const deliveryPolicy = data.get('delivery') === 'responsive' ? 'responsive' : 'conservative';
-      void apply({ type: 'settings', deliveryPolicy, ...(room.mode === 'roundtable' ? { maxRounds } : {}),
+      const hostParticipates = data.get('hostParticipates') === 'on';
+      void apply({ type: 'settings', deliveryPolicy,
+        ...(room.mode === 'roundtable' ? { maxRounds, hostParticipates } : {}),
         ...(room.mode === 'supervisor' ? { executionMode } : {}) }, t('已保存模式设置'));
     }}>
       <fieldset disabled={locked || pending}>
@@ -118,6 +121,13 @@ export function ModeSettings({ room, client, readOnly, onClose, openTrajectory }
         {room.mode === 'roundtable' && <label>{t('轮次上限')}
           <input name="rounds" type="number" min={1} step={1} defaultValue={rounds} required />
         </label>}
+        {room.mode === 'roundtable' && <label>
+          <input name="hostParticipates" type="checkbox" defaultChecked={hostParticipates} />
+          {t('主持人参与讨论')}
+        </label>}
+        {room.mode === 'roundtable' && <small className="rm-muted">
+          {t('默认由程序调度点名和轮转，主持人只负责开题与收轮，不参与轮流发言。')}
+        </small>}
         <label>{t('任务投递策略')}
           <select name="delivery" defaultValue={delivery}>
             <option value="conservative">{t('保守投递（本轮结束后）')}</option>

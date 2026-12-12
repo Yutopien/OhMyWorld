@@ -90,6 +90,8 @@ export type RoomAction =
   | { type: 'rename'; title: string }
   | { type: 'display'; memberId?: string; visible?: boolean; onlyRoot?: boolean }
   | ({ type: 'settings'; executionMode?: 'approval-required' | 'autonomous'; deliveryPolicy?: 'conservative' | 'responsive'; maxRounds?: number;
+    /** 圆桌主持人是否参与轮转发言。 */
+    hostParticipates?: boolean;
     /** 圆桌摘要模型引用，传 null 恢复使用房间模型。 */
     summarizationModel?: ModelReference | null;
   } & RoomAdvancedSettingsPatch)

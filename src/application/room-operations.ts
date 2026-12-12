@@ -456,6 +456,10 @@ export class RoomOperations {
           }
           if (action.executionMode !== undefined) configSnapshot.executionMode = action.executionMode;
           if (action.maxRounds !== undefined) configSnapshot.maxRounds = action.maxRounds;
+          if (action.hostParticipates !== undefined) {
+            if (room.mode !== 'roundtable') throw new RoomOperationError('room/forbidden', '仅圆桌房间可以设置主持人是否参与讨论');
+            configSnapshot.hostParticipates = action.hostParticipates;
+          }
           if (action.summarizationModel === null) delete configSnapshot.summarizationModel;
           else if (action.summarizationModel !== undefined) configSnapshot.summarizationModel = action.summarizationModel;
           if (action.maxDepth !== undefined) configSnapshot.maxDepth = action.maxDepth;

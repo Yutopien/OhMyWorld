@@ -197,7 +197,11 @@ export class RoundtableScheduling {
   private members(roomId: string): AgentRecord[] {
     const joined = new Map(this.options.ledger.list('audit').filter(record => record.roomId === roomId &&
       record.action === 'create' && record.targetType === 'agent').map(record => [record.targetId, record.createdAt]));
-    return this.options.ledger.list('agents').filter(member => member.roomId === roomId && member.parentAgentId !== undefined &&
+    // 主持人默认不参与轮转；房间显式开启后才纳入，与常驻成员同一套调度规则。
+    const room = this.room(roomId);
+    const hostParticipates = room?.configSnapshot.hostParticipates === true;
+    return this.options.ledger.list('agents').filter(member => member.roomId === roomId &&
+      (member.parentAgentId !== undefined || (hostParticipates && member.sessionId === roomId)) &&
       member.inRoster && member.lifecycle === 'resident' && member.status === 'active')
       .sort((left, right) => (joined.get(left.agentId) ?? 0) - (joined.get(right.agentId) ?? 0));
   }
@@ -206,7 +210,10 @@ export class RoundtableScheduling {
     if (message.kind !== 'question' && message.kind !== 'notice') return false;
     const sender = this.options.ledger.get('agents', message.from);
     const target = message.targetId && this.options.ledger.get('agents', message.targetId);
-    return Boolean(sender?.lifecycle === 'resident' && target && target.lifecycle === 'resident' && target.parentAgentId !== undefined);
+    if (sender?.lifecycle !== 'resident' || !target || target.lifecycle !== 'resident') return false;
+    // 常驻成员始终可投；主持人在开启参与讨论后同样接受定向消息。
+    if (target.parentAgentId !== undefined) return true;
+    return this.room(message.roomId)?.configSnapshot.hostParticipates === true && target.sessionId === message.roomId;
   }
 
   private hands(roomId: string, state: RoundtableState, ready = this.options.bus.readyDiscussionMessages(roomId)): Map<string, MailboxRecord> {

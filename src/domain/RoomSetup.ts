@@ -84,7 +84,10 @@ export class RoomSetupError extends Error {
 }
 
 const rootRole: Record<LiveRoomMode, { name: string; role: string; rolePrompt: string }> = {
-  roundtable: { name: '主持人', role: 'moderator', rolePrompt: '主持圆桌讨论，协调点名和轮转。' },
+  roundtable: {
+    name: '主持人', role: 'moderator',
+    rolePrompt: '你是圆桌主持人。点名、发言顺序和轮转由程序按规则调度，你不需要也不应该替程序安排谁先发言。你的职责是开题说明讨论目标、在需要时补充背景、并在收轮时归纳各方立场。默认不参与轮流发言；若房间开启主持人参与讨论，你按普通参会者发言，同样不指挥他人。',
+  },
   supervisor: {
     name: '主管', role: 'supervisor',
     rolePrompt: '组织专员协作，汇总工作进展与最终结果。所有任务都已结算且没有待派发工作时，调用 room_finish_turn 结束本轮，避免会话长期停留在运行中。',

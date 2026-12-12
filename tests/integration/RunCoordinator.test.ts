@@ -724,6 +724,53 @@ describe('Task 6.2 圆桌广播与共识快照', () => {
     return { ...f, root, charlie, scheduling, bus, events, end, send, broadcasts, completeBroadcast, deliveries, errors, onChange };
   }
 
+  it('主持人默认不参与轮转，房间开启后纳入参与者集合', async () => {
+    // 默认配置：主持人（无 parentAgentId）不进入轮转。
+    const off = await schedulingFixture();
+    off.send('topic');
+    expect(off.broadcasts().map(item => item.sessionId)).not.toContain(roomId);
+
+    // 新房间开启 hostParticipates：主持人成为参与者，轮到时会收到广播。
+    const on = await schedulingFixture();
+    await on.ledger.update('rooms', roomId, row => ({ ...row,
+      configSnapshot: { ...row.configSnapshot, hostParticipates: true } }));
+    on.send('topic-host');
+    const sessions = on.broadcasts().map(item => item.sessionId);
+    // 主持人已进入参与者集合，随着轮转推进会轮到它。
+    for (let turn = 1; turn <= 4 && !sessions.includes(roomId); turn += 1) {
+      const index = on.broadcasts().length - 1;
+      await on.completeBroadcast(index, turn);
+      sessions.push(...on.broadcasts().slice(index + 1).map(item => item.sessionId));
+    }
+    expect(sessions).toContain(roomId);
+    expect(on.errors).not.toHaveBeenCalled();
+    expect(off.errors).not.toHaveBeenCalled();
+  });
+
+  it('主持人参与讨论时其定向消息纳入圆桌调度，关闭时按普通消息处理', async () => {
+    // 关闭时：给主持人的定向消息不属于讨论消息，不会占用发言席位。
+    const off = await schedulingFixture();
+    await off.bus.publish({ roomId, actor: { source: 'model', agent: off.alpha }, senderSessionId: off.alpha.sessionId,
+      senderTurn: '1', kind: 'notice', to: off.root.agentId, content: '关闭时的定向消息', idempotencyKey: 'mention-off' });
+    off.send('topic');
+    expect(off.broadcasts().map(item => item.sessionId)).not.toContain(roomId);
+
+    // 开启时：主持人属于参与者集合，轮转推进会轮到它。
+    const on = await schedulingFixture();
+    await on.ledger.update('rooms', roomId, row => ({ ...row,
+      configSnapshot: { ...row.configSnapshot, hostParticipates: true } }));
+    on.send('topic-host');
+    const seen = on.broadcasts().map(item => item.sessionId);
+    for (let turn = 1; turn <= 4 && !seen.includes(roomId); turn += 1) {
+      const index = on.broadcasts().length - 1;
+      await on.completeBroadcast(index, turn);
+      seen.push(...on.broadcasts().slice(index + 1).map(item => item.sessionId));
+    }
+    expect(seen).toContain(roomId);
+    expect(off.errors).not.toHaveBeenCalled();
+    expect(on.errors).not.toHaveBeenCalled();
+  });
+
   it('生产调度优先安排用户点名者，之后按加入顺序接续且不会被私聊或重复收轮推进', async () => {
     const f = await schedulingFixture();
     f.send('topic', '@alpha 请先发言');

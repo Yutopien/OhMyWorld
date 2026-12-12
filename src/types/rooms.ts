@@ -40,6 +40,8 @@ const configSnapshot = shape({ configVersion: positiveInteger }, {
   retryLimit: integerBetween(1, 5),
   reworkLimit: integerBetween(1, 5),
   timeoutMinutes: positiveInteger,
+  /** 圆桌主持人是否参与轮转发言；省略时按默认不参与处理。 */
+  hostParticipates: boolean,
 });
 export type RoomConfigSnapshot = Infer<typeof configSnapshot>;
 
