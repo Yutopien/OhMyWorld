@@ -70,6 +70,7 @@ function fixture(
   };
   const deps = {
     records,
+    resolvePluginTemplate: vi.fn<NonNullable<MemberManagerDependencies['resolvePluginTemplate']>>(),
     resolveRole: vi.fn<MemberManagerDependencies['resolveRole']>((_room, templateId) => templateId === 'reviewer'
       ? { role: '核验专员', rolePrompt: '核验交付结果', skills: ['office', 'office-docx'] } : undefined),
     validateModel: vi.fn<MemberManagerDependencies['validateModel']>(reference => {
@@ -106,6 +107,89 @@ async function created(setup: ReturnType<typeof fixture>, agentId: string) {
   await vi.waitFor(() => expect(setup.deps.emit).toHaveBeenCalledWith('agent/created', expect.objectContaining({ agentId })));
   expect(setup.agent(agentId)?.status).toBe('active');
 }
+
+describe('常驻成员插件模板', () => {
+  const plugin = { kind: 'plugin', templateId: 'office', version: 1, name: '文档', presetId: 'writer' } as const;
+  const input = { ...reviewer, pluginTemplateId: plugin.templateId };
+  const binding = { pluginTemplateId: plugin.templateId, presetId: plugin.presetId };
+
+  it('成员显式配置优先于插件，其次为角色，空数组可清空默认值', async () => {
+    const f = fixture();
+    f.deps.resolveRole.mockReturnValue({ role: '审查', rolePrompt: '检查', tools: { allow: ['read'] }, skills: ['role'] });
+    f.deps.resolvePluginTemplate.mockResolvedValueOnce({ ...plugin, skills: ['plugin'], tools: { allow: ['edit'] } })
+      .mockResolvedValueOnce({ ...plugin, skills: [], tools: { allow: ['edit'] } }).mockResolvedValueOnce(plugin);
+    const explicit = await f.manager.create(roomId, user, { ...input, tools: [], skills: [] });
+    const defaults = await f.manager.create(roomId, user, { ...input, name: '插件默认' });
+    const fallback = await f.manager.create(roomId, user, { ...input, name: '角色默认' });
+    await created(f, fallback.agentId);
+    expect(f.agent(explicit.agentId)).toMatchObject({ ...binding, skills: [], tools: { allow: [] } });
+    expect(f.agent(defaults.agentId)).toMatchObject({ ...binding, skills: [], tools: { allow: ['edit'], deny: ['bash', 'write'] } });
+    expect(f.agent(fallback.agentId)).toMatchObject({ ...binding, skills: ['role'], tools: { allow: ['read'] } });
+    expect(f.deps.resolvePluginTemplate).toHaveBeenCalledWith('/room-work', 'office');
+  });
+
+  it('模型不能指定插件、直传预设或借角色默认工具提权', async () => {
+    const f = fixture();
+    await expect(f.manager.create(roomId, rootActor, input)).rejects.toMatchObject({ code: 'forbidden' });
+    const direct = { ...reviewer, presetId: 'writer' };
+    for (const actor of [rootActor, user]) {
+      await expect(f.manager.create(roomId, actor, direct)).rejects.toMatchObject({ code: 'forbidden' });
+    }
+    f.deps.resolveRole.mockReturnValue({ role: '写入', rolePrompt: '写作', tools: { allow: ['write'], allowTemporaryOverride: true } });
+    const { agentId } = await f.manager.create(roomId, rootActor, reviewer);
+    await created(f, agentId);
+    expect(f.agent(agentId)?.tools).toEqual({ deny: ['bash', 'write'], allowTemporaryOverride: false });
+    expect(f.deps.resolvePluginTemplate).not.toHaveBeenCalled();
+  });
+
+  it('模板不可用、返回错误标识或缺少工作区时不预留成员', async () => {
+    const f = fixture();
+    f.deps.resolvePluginTemplate.mockResolvedValueOnce(undefined).mockResolvedValueOnce({ ...plugin, templateId: 'other' });
+    for (const pluginTemplateId of ['office', 'office', ' ']) {
+      await expect(f.manager.create(roomId, user, { ...input, pluginTemplateId })).rejects.toMatchObject({ code: 'invalid-config' });
+    }
+    delete f.room.configSnapshot.workingDirectory;
+    await expect(f.manager.create(roomId, user, input)).rejects.toMatchObject({ code: 'invalid-config' });
+    expect(f.deps.resolvePluginTemplate).toHaveBeenCalledTimes(2);
+    expect(f.records.listAgents(roomId)).toEqual([root]);
+    expect(f.deps.createRuntime).not.toHaveBeenCalled();
+  });
+
+  it('解析模板期间工作区变更时取消创建', async () => {
+    const f = fixture();
+    f.deps.resolvePluginTemplate.mockImplementationOnce(async () => {
+      f.room.configSnapshot.workingDirectory = '/other';
+      return plugin;
+    });
+    await expect(f.manager.create(roomId, user, input)).rejects.toThrow(/工作区已变化/u);
+    expect(f.records.listAgents(roomId)).toEqual([root]);
+    expect(f.deps.createRuntime).not.toHaveBeenCalled();
+  });
+
+  it('成员保存独立快照，后续编辑不回读模板且禁止更换绑定', async () => {
+    const f = fixture();
+    const template = { ...plugin, tools: { allow: ['read'] }, skills: ['plugin'] };
+    f.deps.resolvePluginTemplate.mockResolvedValueOnce(template);
+    const { agentId } = await f.manager.create(roomId, user, input);
+    await created(f, agentId);
+    template.skills.length = template.tools.allow.length = 0;
+    for (const change of [{ presetId: 'other' }, { pluginTemplateId: 'other' }]) {
+      await expect(f.manager.updateConfig(roomId, user, agentId, { rolePrompt: '修改', ...change }))
+        .rejects.toMatchObject({ code: 'forbidden' });
+    }
+    await f.manager.updateConfig(roomId, user, agentId, { rolePrompt: '新的职责' });
+    expect(f.agent(agentId)).toMatchObject({ ...binding, tools: { allow: ['read'] }, skills: ['plugin'] });
+    expect(f.deps.resolvePluginTemplate).toHaveBeenCalledTimes(1);
+  });
+
+  it('绑定字段仅允许非根常驻成员成对持久化，旧档案仍可读', () => {
+    const child = resident('child');
+    expect(tableSchemas.agents.is(child)).toBe(true);
+    expect(tableSchemas.agents.is({ ...child, ...binding })).toBe(true);
+    for (const record of [{ ...root, ...binding }, { ...child, ...binding, lifecycle: 'temporary', inRoster: false },
+      { ...child, presetId: 'only' }, { ...child, pluginTemplateId: 'only' }]) expect(tableSchemas.agents.is(record)).toBe(false);
+  });
+});
 
 describe('常驻成员管理', () => {
   it('先返回创建回执，再原子写入 active 和创建审计并发送事件，创建不派活', async () => {

@@ -1,12 +1,16 @@
 import { useEffect, useState } from 'react';
 import type { RoomAction, RoomReadView, RoomTemplateKind } from '../../src/contracts';
-import type { JsonObject, JsonValue } from '../../src/types';
+import type { AgentRecord, JsonObject, JsonValue } from '../../src/types';
+import { ToolFields, forbiddenTool, toolDraft, toolsFromDraft } from '../agent-detail/ToolSettings';
 import { roomErrorText, useRoomText } from '../room-client';
 import type { RoomClient } from '../room-client';
 import { SkillPicker, readSkillNames } from '../skills';
 import { isJsonObject, jsonText, readJsonObject } from './PipelineSettings';
 
-const kinds = { role: '角色模板', organization: '组织模板', pipeline: '流水线模板' } as const;
+const kinds = { role: '角色模板', plugin: '插件模板', organization: '组织模板', pipeline: '流水线模板' } as const;
+
+type Preset = { id: string; name: string };
+type PluginConfig = { presetId: string; tools?: AgentRecord['tools']; skills?: string[] };
 
 interface TemplateEntry extends JsonObject {
   kind: RoomTemplateKind;
@@ -23,7 +27,8 @@ type Confirmation = { action: RoomAction; prompt: string; preview?: JsonObject }
 function isTemplate(value: JsonValue): value is TemplateEntry {
   return isJsonObject(value) && typeof value.templateId === 'string' && typeof value.name === 'string' &&
     typeof value.version === 'number' && (value.source === 'builtin' || value.source === 'workspace') &&
-    (value.kind === 'role' || value.kind === 'organization' || value.kind === 'pipeline');
+    (value.kind === 'role' || value.kind === 'organization' || value.kind === 'pipeline' ||
+      (value.kind === 'plugin' && value.source === 'workspace' && typeof value.presetId === 'string'));
 }
 
 function templateBody(entry: TemplateEntry): JsonObject {
@@ -32,6 +37,7 @@ function templateBody(entry: TemplateEntry): JsonObject {
 }
 
 function newDraft(kind: RoomTemplateKind): Draft {
+  if (kind === 'plugin') return { kind, templateId: '', name: '', body: jsonText({ presetId: '' }) };
   const body = kind === 'role' ? { role: { role: '', rolePrompt: '' } } : kind === 'organization'
     ? { members: [{ localId: 'root', name: '', roleTemplateId: '' }] }
     : { definition: { nodes: [{ nodeId: 'step-1', role: '', inputContract: {}, outputContract: {}, completionCriteria: '' }], edges: [] } };
@@ -95,6 +101,29 @@ export function TemplateLibrary({ client, room, readOnly }: TemplateLibraryProps
   const [error, setError] = useState('');
   const [status, setStatus] = useState('');
   const roleSkills = editableRoleSkills(draft);
+  const [presets, setPresets] = useState<Preset[]>();
+  const [presetError, setPresetError] = useState('');
+  const [retry, setRetry] = useState(0);
+  const [presetId, setPresetId] = useState('');
+  const [pluginTools, setPluginTools] = useState<ReturnType<typeof toolDraft>>();
+  const [pluginSkills, setPluginSkills] = useState<string[]>();
+  const hasPreset = presets?.some(item => item.id === presetId);
+
+  useEffect(() => {
+    if (draft?.kind !== 'plugin' || readOnly) return;
+    let active = true;
+    setPresetError('');
+    setPresets(undefined);
+    void client.query({ type: 'presets' }).then(value => {
+      if (!active) return;
+      if (!Array.isArray(value)) throw new Error(t('预设目录暂不可用'));
+      setPresets(value.flatMap(item => isJsonObject(item) && typeof item.id === 'string' && typeof item.name === 'string'
+        ? [{ id: item.id, name: item.name }] : []));
+    }).catch((reason: unknown) => {
+      if (active) setPresetError(roomErrorText(reason));
+    });
+    return () => { active = false; };
+  }, [client, draft?.kind, readOnly, retry, t]);
 
   useEffect(() => {
     let active = true;
@@ -110,6 +139,12 @@ export function TemplateLibrary({ client, room, readOnly }: TemplateLibraryProps
   }, [client, version, t]);
 
   function openEditor(value?: Draft) {
+    if (value?.kind === 'plugin') {
+      const config = JSON.parse(value.body) as PluginConfig;
+      setPresetId(config.presetId);
+      setPluginTools(config.tools === undefined ? undefined : toolDraft(config.tools));
+      setPluginSkills(config.skills);
+    }
     setDraft(value);
     setSnapshot(undefined);
     setReselection(undefined);
@@ -139,7 +174,17 @@ export function TemplateLibrary({ client, room, readOnly }: TemplateLibraryProps
     try {
       const metadata = { templateId: draft.templateId.trim(), name: draft.name.trim(), kind: draft.kind };
       if (!metadata.templateId || !metadata.name) throw new Error(t('请填写模板标识和名称'));
-      const body = readJsonObject(draft.body, t('模板配置必须是 JSON 对象'));
+      const body = draft.kind === 'plugin' ? {} as JsonObject : readJsonObject(draft.body, t('模板配置必须是 JSON 对象'));
+      if (draft.kind === 'plugin') {
+        if (!hasPreset) throw new Error(t('请选择可用的 DSH 预设'));
+        body.presetId = presetId;
+        if (pluginTools) {
+          const forbidden = forbiddenTool(pluginTools, false);
+          if (forbidden) throw new Error(`${t('成员不可使用此工具')} · ${forbidden}`);
+          body.tools = toolsFromDraft(pluginTools);
+        }
+        if (pluginSkills !== undefined) body.skills = pluginSkills;
+      }
       if (draft.kind === 'role') {
         if (!isJsonObject(body.role)) throw new Error(t('角色模板必须包含 role 对象'));
         if (body.role.skills !== undefined && !readSkillNames(body.role.skills)) {
@@ -228,12 +273,30 @@ export function TemplateLibrary({ client, room, readOnly }: TemplateLibraryProps
           <input required readOnly={draft.version !== undefined} value={draft.templateId} onChange={event => setDraft({ ...draft, templateId: event.target.value })} />
         </label>
         <label>{t('模板名称')} <input required value={draft.name} onChange={event => setDraft({ ...draft, name: event.target.value })} /></label>
-        <label>{t('模板配置（JSON）')} <textarea required rows={8} value={draft.body} onChange={event => setDraft({ ...draft, body: event.target.value })} /></label>
+        {draft.kind === 'plugin' ? <>
+          <label>{t('DSH 预设')} <select required value={presetId} disabled={!presets?.length}
+            onChange={event => setPresetId(event.target.value)}>
+            <option value="">{t('请选择预设')}</option>
+            {presetId && !hasPreset && <option disabled value={presetId}>{presetId} · {t('不可用')}</option>}
+            {presets?.map(item => <option key={item.id} value={item.id}>{item.name} · {item.id}</option>)}
+          </select></label>
+          {presetError || presets?.length === 0 ? <p role="alert">{presetError || t('没有可用的 DSH 预设')}
+            <button type="button" onClick={() => setRetry(current => current + 1)}>{t('重试')}</button>
+          </p> : !presets ? <p role="status">{t('正在读取预设')}</p>
+            : presetId && !hasPreset && <p role="alert">{t('原预设已不可用，请重新选择。')}</p>}
+          <p className="rm-muted">{t('未覆盖的项目沿用角色模板。覆盖后保留空技能列表可禁用全部技能。')}</p>
+          <label><input type="checkbox" checked={!!pluginTools}
+            onChange={event => setPluginTools(event.target.checked ? toolDraft() : undefined)} />{t('覆盖角色工具')}</label>
+          {pluginTools && <ToolFields value={pluginTools} onChange={setPluginTools} disabled={pending} />}
+          <label><input type="checkbox" checked={pluginSkills !== undefined}
+            onChange={event => setPluginSkills(event.target.checked ? [] : undefined)} />{t('覆盖角色技能')}</label>
+          {pluginSkills && <SkillPicker client={client} value={pluginSkills} onChange={setPluginSkills} />}
+        </> : <label>{t('模板配置（JSON）')} <textarea required rows={8} value={draft.body} onChange={event => setDraft({ ...draft, body: event.target.value })} /></label>}
         {roleSkills && <SkillPicker client={client} value={roleSkills.skills} onChange={skills => {
           setDraft({ ...draft, body: jsonText({ ...roleSkills.body, role: { ...roleSkills.role, skills } }) });
         }} />}
         {draft.kind === 'pipeline' && <p>{t('可粘贴与 Agent 讨论得到的草案，工序角色填写角色模板标识。')}</p>}
-        <button type="submit">{t(draft.kind === 'pipeline' ? '预览模板草案' : '保存用户模板')}</button>
+        <button type="submit" disabled={draft.kind === 'plugin' && !hasPreset}>{t(draft.kind === 'pipeline' ? '预览模板草案' : '保存用户模板')}</button>
         <button type="button" onClick={() => openEditor()}>{t('取消')}</button>
       </fieldset>
     </form>}

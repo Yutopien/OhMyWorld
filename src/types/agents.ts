@@ -26,12 +26,19 @@ export const agentSchema = defineTable('agentId', shape({
   exitGate,
 }, {
   parentAgentId: nonblank,
+  presetId: nonblank,
+  pluginTemplateId: nonblank,
   ...modelParameterFields,
   exitGateConfig,
   currentTaskId: nonblank,
   budget,
   ...budgetTrackingFields,
-}), agent => agent.lifecycle !== 'temporary' || !agent.inRoster);
+}), agent => {
+  if (agent.lifecycle === 'temporary' && agent.inRoster) return false;
+  if (agent.presetId === undefined && agent.pluginTemplateId === undefined) return true;
+  return agent.lifecycle === 'resident' && agent.parentAgentId !== undefined && agent.sessionId !== agent.roomId &&
+    agent.presetId !== undefined && agent.pluginTemplateId !== undefined;
+});
 
 export type AgentRecord = Infer<typeof agentSchema.is>;
 

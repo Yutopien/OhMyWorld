@@ -1,6 +1,9 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { RoomMemberView } from '../contracts';
 import { ROOM_ADVANCED_DEFAULTS, tableSchemas } from '../types';
+import { nonblank } from '../types/schema';
+import { validateTemplateTools } from './TemplateCatalog';
+import type { TemplateOfKind } from './TemplateCatalog';
 import type { AgentRecord, AuditRecord, BudgetConfig, JsonObject, ModelReference, RoomRecord } from '../types';
 
 /** 身份由调用入口传入，不能由模型参数指定。 */
@@ -9,6 +12,7 @@ export type MemberActor = { readonly kind: 'user' | 'agent'; readonly id: string
 export interface CreateMemberInput extends Partial<ModelReference> {
   readonly name: string;
   readonly parentAgentId?: string;
+  readonly pluginTemplateId?: string;
   readonly roleTemplateId?: string;
   readonly rolePrompt?: string;
   readonly tools?: readonly string[] | AgentRecord['tools'];
@@ -40,7 +44,7 @@ export interface UpdateMemberConfigInput {
 export interface ResolvedMemberRole {
   readonly role: string;
   readonly rolePrompt: string;
-  /** 角色模板的默认技能，以显式成员配置为准。 */
+  readonly tools?: AgentRecord['tools'];
   readonly skills?: readonly string[];
 }
 
@@ -69,8 +73,11 @@ export interface MemberManagerDependencies {
   readonly records: MemberRecords;
   readonly resolveRole: (room: RoomRecord, templateId: string) => ResolvedMemberRole | undefined |
     Promise<ResolvedMemberRole | undefined>;
+  readonly resolvePluginTemplate?: (workspace: string, id: string) => TemplateOfKind<'plugin'> | undefined |
+    Promise<TemplateOfKind<'plugin'> | undefined>;
   /** 校验不通过时抛出错误，提示用户检查 DSH 设置。 */
   readonly validateModel: (model: ModelReference) => void | Promise<void>;
+  readonly validateMemberTools?: (member: AgentRecord) => Promise<void>;
   /** 使用档案中预分配的 Agent / Session ID，继承房间和父级提供的运行环境。 */
   readonly createRuntime: (member: AgentRecord, room: RoomRecord, parent: AgentRecord) => Promise<unknown>;
   readonly discardCreation: (member: AgentRecord) => Promise<void>;
@@ -225,6 +232,9 @@ export class MemberManager {
   constructor(private readonly deps: MemberManagerDependencies) {}
 
   async create(roomId: string, actor: MemberActor, input: CreateMemberInput): Promise<CreateMemberReceipt> {
+    if ('presetId' in input || (actor.kind !== 'user' && 'pluginTemplateId' in input)) {
+      throw new MemberError('forbidden', '仅用户可通过插件模板指定成员预设');
+    }
     const request = structuredClone(input);
     return this.writeRoom(roomId, async () => {
       const room = requireRoom(this.deps.records, roomId, true);
@@ -242,7 +252,10 @@ export class MemberManager {
       this.checkCreation(room, members, parent, root, name, budget);
       const resolved = await this.resolveRole(room, request.roleTemplateId, request.rolePrompt);
       const model = modelForCreation(request, room.configSnapshot.model ?? root);
-      const tools = toolConfig(request.tools);
+      const plugin = await this.resolvePlugin(room, request.pluginTemplateId);
+      // 角色的工具默认值仅供用户创建时选用，模型创建保持原有权限。
+      const tools = toolConfig(request.tools ?? plugin?.tools ?? (actor.kind === 'user' ? resolved.tools : undefined));
+      validateTemplateTools(tools, false);
       if (actor.kind === 'agent' && tools.allowTemporaryOverride) {
         throw new MemberError('forbidden', '临时越权须由用户开启');
       }
@@ -250,12 +263,17 @@ export class MemberManager {
       const member = validateRecord({
         ...model, roomId, agentId, sessionId: agentId, name, role: resolved.role ?? name,
         parentAgentId: parent.agentId, lifecycle: 'resident', inRoster: true, status: 'creating',
-        promptProfile: resolved.promptProfile, tools, skills: [...(request.skills ?? resolved.skills ?? [])], exitGate: 'none',
+        promptProfile: resolved.promptProfile, tools, skills: [...(request.skills ?? plugin?.skills ?? resolved.skills ?? [])], exitGate: 'none',
+        ...(plugin ? { pluginTemplateId: plugin.templateId, presetId: plugin.presetId } : {}),
         ...(budget === undefined ? {} : { budget }),
       });
       await this.deps.validateModel(model);
+      await this.deps.validateMemberTools?.(member);
       const reservation = await this.deps.records.transaction(records => {
         const currentRoom = requireRoom(records, roomId, true);
+        if (plugin && currentRoom.configSnapshot.workingDirectory !== room.configSnapshot.workingDirectory) {
+          throw new MemberError('invalid-config', '房间工作区已变化，请重新选择插件模板');
+        }
         const currentMembers = records.listAgents(roomId);
         const currentParent = requireMember(currentMembers, parent.agentId);
         this.checkCreation(currentRoom, currentMembers, currentParent, requireRoot(currentRoom, currentMembers), name, budget);
@@ -309,6 +327,7 @@ export class MemberManager {
     roomId: string, actor: MemberActor, agentId: string, input: UpdateMemberConfigInput,
   ): Promise<AgentRecord> {
     if (actor.kind !== 'user') throw new MemberError('forbidden', '成员配置只允许用户修改');
+    if ('pluginTemplateId' in input || 'presetId' in input) throw new MemberError('forbidden', '已建成员不能修改插件绑定');
     const request = structuredClone(input);
     return this.writeRoom(roomId, async () => {
       const room = requireRoom(this.deps.records, roomId, true);
@@ -387,8 +406,20 @@ export class MemberManager {
     return { mode: 'reassign', successor };
   }
 
+  private async resolvePlugin(room: RoomRecord, id: string | undefined): Promise<TemplateOfKind<'plugin'> | undefined> {
+    if (id === undefined) return undefined;
+    const workspace = room.configSnapshot.workingDirectory;
+    if (!nonblank(id) || !nonblank(workspace)) throw new MemberError('invalid-config', '插件模板或工作区标识无效');
+    const plugin = await this.deps.resolvePluginTemplate?.(workspace, id);
+    if (plugin?.kind !== 'plugin' || plugin.templateId !== id || !nonblank(plugin.presetId)) {
+      throw new MemberError('invalid-config', '工作区插件模板不可用');
+    }
+    return plugin;
+  }
+
   private async resolveRole(room: RoomRecord, templateId: string | undefined, prompt: string | undefined): Promise<{
     role?: string;
+    tools?: AgentRecord['tools'];
     promptProfile: AgentRecord['promptProfile'];
     skills?: readonly string[];
   }> {
@@ -399,6 +430,7 @@ export class MemberManager {
     if (!rolePrompt?.trim()) throw new MemberError('invalid-role', '须选择角色模板或填写角色提示词');
     return {
       ...(template ? { role: template.role } : {}),
+      ...(template?.tools === undefined ? {} : { tools: template.tools }),
       ...(template?.skills === undefined ? {} : { skills: template.skills }),
       promptProfile: { rolePrompt, ...(templateId === undefined ? {} : { templateId }) },
     };

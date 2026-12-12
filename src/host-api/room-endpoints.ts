@@ -16,7 +16,7 @@ const count = z.int().positive();
 const text = z.string().min(1).max(64 * 1024).refine(value => value.trim().length > 0);
 const stringList = z.array(id);
 const jsonObject = z.record(z.string(), z.json());
-const templateKind = z.enum(['role', 'organization', 'pipeline']);
+const templateKind = z.enum(['role', 'organization', 'pipeline', 'plugin']);
 const executionMode = z.enum(['approval-required', 'autonomous']);
 const deliveryPolicy = z.enum(['conservative', 'responsive']);
 const exitGate = z.enum(['none', 'user']);
@@ -73,7 +73,7 @@ const actionSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('createTask'), runId: id, input: taskDraft }),
   z.strictObject({ type: z.literal('updateTask'), runId: id, input: taskUpdate }),
   z.strictObject({ type: z.literal('rework'), runId: id, taskId: id, attempt: count, reason: text }),
-  z.strictObject({ type: z.literal('createMember'), input: z.strictObject({ name: text, parentAgentId: id.optional(), ...role,
+  z.strictObject({ type: z.literal('createMember'), input: z.strictObject({ name: text, parentAgentId: id.optional(), pluginTemplateId: id.optional(), ...role,
     provider: id.optional(), model: id.optional(), ...modelParams, tools: z.union([stringList, tools]).optional(),
     skills: stringList.optional(), budgetTokens: count.optional(),
   }) }),
@@ -104,7 +104,7 @@ const actionSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('startPipeline'), pipelineId: id, params: jsonObject.optional() }),
 ]);
 const querySchema = z.discriminatedUnion('type', [
-  z.strictObject({ type: z.enum(['room', 'timeline', 'models', 'skills']) }),
+  z.strictObject({ type: z.enum(['room', 'timeline', 'models', 'skills', 'presets']) }),
   z.strictObject({ type: z.literal('approvals'), filter: z.strictObject({ runId: id.optional(),
     subjectType: z.enum(['task', 'pipeline_step']).optional(), subjectId: id.optional(), agentId: id.optional(), attempt: count.optional(),
   }).optional() }),
@@ -130,6 +130,8 @@ export interface RoomHostSession {
 export interface RoomHostPorts {
   resolveSession(user: RoomHostUser, roomId: string, access: 'read' | 'write' | 'create'): Promise<RoomHostSession | undefined>;
   listModels?(): readonly { provider: string; model: string; label?: string }[] | Promise<readonly { provider: string; model: string; label?: string }[]>;
+  /** 仅返回可选预设的标识与名称，不向客户端发送插件声明。 */
+  listPresets?(): Promise<readonly { id: string; name: string }[]>;
   /** 读取此根 Session 工作区内的 DSH 技能元数据。 */
   listSkills?(session: RoomHostSession): Promise<readonly Omit<RoomSkillOption, 'installed'>[]>;
   previewPrompt?(member: AgentRecord): Promise<readonly { layer: 'L0' | 'L1' | 'L2' | 'L3' | 'L4'; order: number; text: string; estimatedTokens: number }[]>;
@@ -223,12 +225,14 @@ export class RoomEndpoints {
           return views.listApprovals(roomId, query.filter);
         case 'report': return views.getReport(roomId, query.reportId) ?? fail('room/unknown-target', '此汇报不存在');
         case 'templates': return templates.list(session.workspace, query.kind);
+        case 'presets': return await this.options.listPresets?.() ?? [];
         case 'models': return await this.options.listModels?.() ?? [];
         case 'skills': return this.skills(session, room);
         case 'memberSettings': {
           const member = this.member(roomId, query.agentId);
           const { provider, model, reasoningEffort, maxTokens, tools, skills, promptProfile, budget, exitGate } = member;
           return { provider, model, reasoningEffort, maxTokens, tools, skills, promptProfile, budget, exitGate,
+            ...(member.presetId && { presetId: member.presetId, pluginTemplateId: member.pluginTemplateId }),
             prompt: await this.options.previewPrompt?.(member) ?? [],
           };
         }
@@ -284,8 +288,14 @@ export class RoomEndpoints {
       }
       case 'saveOrganization': return setup.saveOrganization(roomId, session.workspace, actor,
         { templateId: action.templateId, name: action.name }, action.expectedVersion);
-      case 'saveTemplate': return templates.save(session.workspace, actor, action.input, action.expectedVersion);
-      case 'confirmTemplate': return templates.confirmDraft(session.workspace, actor, action.input, action.confirmed, action.expectedVersion);
+      case 'saveTemplate':
+      case 'confirmTemplate':
+        if (action.input.kind === 'plugin' && !(await this.options.listPresets?.())?.some(item => item.id === action.input.presetId)) {
+          fail('template/invalid', '所选 DSH 预设不存在或不可用');
+        }
+        return action.type === 'saveTemplate'
+          ? templates.save(session.workspace, actor, action.input, action.expectedVersion)
+          : templates.confirmDraft(session.workspace, actor, action.input, action.confirmed, action.expectedVersion);
       case 'deleteTemplate': return templates.remove(session.workspace, actor, action.kind, action.templateId, action.expectedVersion);
       case 'savePipeline': return setup.savePipeline(roomId, session.workspace, action.definition, action.pipelineId);
       default: return operations.performUserAction(roomId, userId, action);

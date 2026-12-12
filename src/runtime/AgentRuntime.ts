@@ -13,7 +13,7 @@ export interface AgentRuntimeContext<A extends NativeAgent, Scope> {
     get(agentId: string): A | undefined;
     create(options: {
       sessionId: string;
-      meta: { cwd: string; parentSession?: string };
+      meta: { cwd: string; parentSession?: string; agentPreset?: string };
       agentOptions: ModelReference;
       setup: Setup<A, Scope>;
     }): Promise<NativeHandle<A>>;
@@ -87,7 +87,8 @@ export class AgentRuntime<A extends NativeAgent, Scope> {
     const room = await this.adapters.environment(member.roomId);
     const agent = await this.publish(member, room, setup => this.ctx.agents.create({
       sessionId: member.sessionId,
-      meta: { cwd: room.workingDirectory, ...(parent === undefined ? {} : { parentSession: parent.sessionId }) },
+      meta: { cwd: room.workingDirectory, ...(member.presetId && { agentPreset: member.presetId }),
+        ...(parent === undefined ? {} : { parentSession: parent.sessionId }) },
       agentOptions: modelOptions(member),
       setup: (context, agent) => {
         this.freshSessions.add(member.sessionId);

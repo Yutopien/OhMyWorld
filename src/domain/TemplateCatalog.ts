@@ -1,3 +1,4 @@
+import { nativeMessagingTools } from '../contracts/native-tools';
 import { readFile } from 'node:fs/promises';
 import { parse } from 'yaml';
 import { z } from 'zod';
@@ -17,6 +18,9 @@ const unboundPipeline = (value: unknown): value is Pick<PipelineDefinition, 'nod
   shape({ nodes: Array.isArray, edges: Array.isArray })(value) &&
   pipelineDefinition({ ...value, agentBindings: {} });
 const roleTemplate = shape({ kind: (value): value is 'role' => value === 'role', role: roleFields });
+const pluginTemplate = shape({
+  kind: (value): value is 'plugin' => value === 'plugin', presetId: nonblank,
+}, { tools, skills: listOf(nonblank) });
 const organizationTemplate = shape({
   kind: (value): value is 'organization' => value === 'organization', members: listOf(organizationMember),
 });
@@ -28,9 +32,9 @@ const templateHeader = shape({ ...templateMetadata, version: positiveInteger });
 
 export type RoleTemplateConfig = Infer<typeof roleFields>;
 export type OrganizationTemplateMember = Infer<typeof organizationMember>;
-export type TemplateKind = 'role' | 'organization' | 'pipeline';
+export type TemplateKind = 'role' | 'organization' | 'pipeline' | 'plugin';
 export type TemplateDraft = { templateId: string; name: string } & (
-  Infer<typeof roleTemplate> | Infer<typeof organizationTemplate> | Infer<typeof pipelineTemplate>
+  Infer<typeof roleTemplate> | Infer<typeof organizationTemplate> | Infer<typeof pipelineTemplate> | Infer<typeof pluginTemplate>
 );
 export type WorkspaceTemplate = TemplateDraft & { version: number };
 export type TemplateOfKind<Kind extends TemplateKind> = Extract<WorkspaceTemplate, { kind: Kind }>;
@@ -70,6 +74,7 @@ const builtinResources: Readonly<Record<TemplateKind, ReadonlyMap<string, string
     .map(id => [id, `roles/${id}.yaml`])),
   organization: new Map([['supervisor-specialists', 'organizations/supervisor-specialists.yaml']]),
   pipeline: new Map([['delivery', 'pipelines/delivery.yaml']]),
+  plugin: new Map(),
 };
 const reportingResources = new Map([
   ['milestone', 'reporting-prompts/milestone.md'],
@@ -97,7 +102,7 @@ export function isWorkspaceTemplate(value: unknown): value is WorkspaceTemplate 
   if (!jsonObject(value)) return false;
   const { templateId, name, version, ...body } = value;
   return templateHeader({ templateId, name, version }) &&
-    (roleTemplate(body) || organizationTemplate(body) || pipelineTemplate(body));
+    (roleTemplate(body) || organizationTemplate(body) || pipelineTemplate(body) || pluginTemplate(body));
 }
 
 export function orderOrganization<T extends { localId: string; name: string; parentLocalId?: string }>(members: readonly T[]): T[] {
@@ -122,7 +127,6 @@ export function orderOrganization<T extends { localId: string; name: string; par
   return ordered;
 }
 
-const nativeMessagingTools = new Set(['send_message', 'subagent', 'wait_agent', 'interrupt_agent']);
 export function validateTemplateTools(config: RoleTemplateConfig['tools'], root: boolean): void {
   if (config?.allow?.some(tool => nativeMessagingTools.has(tool) || (!root && tool === 'ask_user_question'))) {
     invalid('模板工具白名单包含房间禁止的原生工具');
@@ -281,6 +285,9 @@ export class TemplateCatalog {
 
   private validate(record: WorkspaceTemplate): void {
     switch (record.kind) {
+      case 'plugin':
+        validateTemplateTools(record.tools, false);
+        break;
       case 'role':
         validateTemplateTools(record.role.tools, true);
         break;

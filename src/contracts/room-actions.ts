@@ -3,7 +3,7 @@ import type { RoomApprovalFilter, RoomApprovalView, RoomReadView, RoomReportDeta
 
 /** 由网页发送的请求标识；用户、工作区和原生成员身份由 Host 核验。 */
 export const ROOM_HOST_PATH = '/api/multiagent-room';
-export type RoomTemplateKind = 'role' | 'organization' | 'pipeline';
+export type RoomTemplateKind = 'role' | 'organization' | 'pipeline' | 'plugin';
 export type ReportingStyle = 'milestone' | 'fully-automatic' | 'live-stream';
 export type RoomTemplateSelection = {
   organizationTemplateId?: string;
@@ -30,6 +30,7 @@ export interface RoomCreateSettings {
 }
 
 export interface MemberCreateSettings extends Partial<ModelReference> {
+  pluginTemplateId?: string;
   name: string;
   parentAgentId?: string;
   roleTemplateId?: string;
@@ -131,7 +132,7 @@ export type RoomSkillOption = {
 };
 
 export type RoomQuery =
-  | { type: 'room' | 'timeline' | 'models' | 'skills' }
+  | { type: 'room' | 'timeline' | 'models' | 'skills' | 'presets' }
   | { type: 'approvals'; filter?: RoomApprovalFilter }
   | { type: 'report'; reportId: string }
   | { type: 'templates'; kind?: RoomTemplateKind }

@@ -13,6 +13,8 @@ import { ToolSettings } from './ToolSettings';
 
 interface MemberSettings extends Pick<AgentRecord, 'provider' | 'model' | 'reasoningEffort' | 'maxTokens' | 'tools' | 'skills' | 'promptProfile' | 'budget'> {
   prompt: PromptLayer[];
+  presetId?: string;
+  pluginTemplateId?: string;
 }
 
 interface AgentDetailDrawerProps {
@@ -107,6 +109,10 @@ function AgentDetail({ room, member, gate, client, readOnly, openTrajectory }: A
     {member.currentTaskId && <p>{t('当前任务')} {task ? ('title' in task ? task.title : task.nodeId) : member.currentTaskId}</p>}
     {used !== undefined && <p>{t('累计 token')} {used.toLocaleString()}</p>}
     {member.lastActivityAt !== undefined && <p>{t('最后活动')} {new Date(member.lastActivityAt).toLocaleString()}</p>}
+    {settings && <dl aria-label={t('插件绑定（只读）')}>
+      <dt>{t('DSH 预设')}</dt><dd>{settings.presetId ?? 'multiagent-room'}</dd>
+      <dt>{t('插件模板')}</dt><dd>{settings.pluginTemplateId ?? t('未绑定')}</dd>
+    </dl>}
     <AgentTrajectory trajectory={member.trajectory} openTrajectory={openTrajectory} />
     <NodeExitGate node={gate} client={client} readOnly={readOnly || pending} />
     {error && <p role="alert">{error}</p>}

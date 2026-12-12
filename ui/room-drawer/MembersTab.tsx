@@ -148,11 +148,23 @@ function CreateMemberForm({ client, parents, close }: {
   const [catalogError, setCatalogError] = useState('');
   const [modelIndex, setModelIndex] = useState('');
   const [template, setTemplate] = useState('');
-  const [skills, setSkills] = useState<string[]>([]);
+  const [pluginTemplateId, setPluginTemplateId] = useState('');
+  const [skillOverride, setSkillOverride] = useState<string[]>();
+  const [toolOverride, setToolOverride] = useState<string>();
+  const roles = catalog?.templates.filter(item => item.kind === 'role');
+  const plugins = catalog?.templates.filter(item => item.kind === 'plugin' && item.source === 'workspace');
+  const role = roles?.find(item => item.templateId === template)?.role;
+  const defaults = role && jsonRecord(role) ? role : undefined;
+  const plugin = plugins?.find(item => item.templateId === pluginTemplateId);
+  const skills = skillOverride ?? readSkillNames(plugin?.skills ?? defaults?.skills) ?? [];
+  const tools = plugin?.tools ?? defaults?.tools;
+  const inherited = tools && jsonRecord(tools) ? tools : undefined;
+  const allowed = Array.isArray(inherited?.allow) ? inherited.allow.join('\n') : '';
+  const denied = Array.isArray(inherited?.deny) ? inherited.deny.join('、') : '';
   useEffect(() => {
     let stale = false;
     const records = (value: JsonValue) => Array.isArray(value) ? value.filter(jsonRecord) : [];
-    void Promise.allSettled([client.query({ type: 'models' }), client.query({ type: 'templates', kind: 'role' })]).then(([models, templates]) => {
+    void Promise.allSettled([client.query({ type: 'models' }), client.query({ type: 'templates' })]).then(([models, templates]) => {
       if (stale) return;
       setCatalog({ models: models.status === 'fulfilled' ? records(models.value) : [],
         templates: templates.status === 'fulfilled' ? records(templates.value) : [] });
@@ -161,12 +173,6 @@ function CreateMemberForm({ client, parents, close }: {
     });
     return () => { stale = true; };
   }, [client]);
-
-  function changeTemplate(templateId: string) {
-    const role = catalog?.templates.find(item => item.templateId === templateId)?.role;
-    setTemplate(templateId);
-    setSkills(role !== undefined && jsonRecord(role) ? readSkillNames(role.skills) ?? [] : []);
-  }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -189,7 +195,9 @@ function CreateMemberForm({ client, parents, close }: {
     if (template) input.roleTemplateId = template;
     if (rolePrompt) input.rolePrompt = rolePrompt;
     if (text('budget')) input.budgetTokens = Number(text('budget'));
-    if (text('tools')) input.tools = splitLines(text('tools'));
+    if (pluginTemplateId) input.pluginTemplateId = pluginTemplateId;
+    // 不回传继承的白名单，以便 Host 保留完整的 deny 和临时越权设置。
+    if (toolOverride !== undefined) input.tools = splitLines(toolOverride);
     if (await perform(() => client.action({ type: 'createMember', input }))) close();
   }
 
@@ -201,9 +209,9 @@ function CreateMemberForm({ client, parents, close }: {
         <option value="">{t('主控')}</option>
         {parents.map(member => <option key={member.agentId} value={member.agentId}>{member.name}</option>)}
       </select></label>
-      <label>{t('角色模板')} <select value={template} onChange={event => changeTemplate(event.target.value)}>
+      <label>{t('角色模板')} <select value={template} onChange={event => setTemplate(event.target.value)}>
         <option value="">{t('自定义角色')}</option>
-        {catalog?.templates.map(item => typeof item.templateId === 'string' && typeof item.name === 'string'
+        {roles?.map(item => typeof item.templateId === 'string' && typeof item.name === 'string'
           ? <option key={item.templateId} value={item.templateId}>{item.name}</option> : null)}
       </select></label>
       <label>{t('角色提示词')} <textarea name="rolePrompt" required={!template} /></label>
@@ -213,8 +221,19 @@ function CreateMemberForm({ client, parents, close }: {
           ? <option key={index} value={index}>{typeof model.label === 'string' ? model.label : `${model.provider}/${model.model}`}</option> : null)}
       </select></label>
       <label>{t('成员预算（token）')} <input name="budget" type="number" min={1} step={1} /></label>
-      <label>{t('允许的工具（每行一项）')} <textarea name="tools" /></label>
-      <SkillPicker client={client} value={skills} onChange={setSkills} />
+      <label>{t('插件模板')} <select value={pluginTemplateId} onChange={event => setPluginTemplateId(event.target.value)}>
+        <option value="">{t('不绑定插件模板')}</option>
+        {plugins?.map(item => typeof item.templateId === 'string' && typeof item.name === 'string'
+          ? <option key={item.templateId} value={item.templateId}>{item.name}</option> : null)}
+      </select></label>
+      <p className="rm-muted">{t('DSH 预设')} · {typeof plugin?.presetId === 'string' ? plugin.presetId : 'multiagent-room'}</p>
+      <p className="rm-muted">{t('工具和技能优先使用手动配置，其次采用插件模板，最后沿用角色模板。')}</p>
+      <label>{t('允许的工具（每行一项）')} <textarea name="tools" value={toolOverride ?? allowed}
+        onChange={event => setToolOverride(event.target.value)} /></label>
+      {toolOverride === undefined && denied && <p className="rm-muted">{t('模板禁用的工具')} · {denied}</p>}
+      {toolOverride !== undefined && <button type="button" onClick={() => setToolOverride(undefined)}>{t('恢复默认工具')}</button>}
+      <SkillPicker client={client} value={skills} onChange={setSkillOverride} />
+      {skillOverride !== undefined && <button type="button" onClick={() => setSkillOverride(undefined)}>{t('恢复默认技能')}</button>}
       {catalogError && <p role="alert">{catalogError}</p>}
       {error && <p role="alert">{error}</p>}
       <button type="submit" disabled={!catalog}>{t('创建成员')}</button>

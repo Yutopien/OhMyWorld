@@ -1,3 +1,4 @@
+import { nativeMessagingTools } from '../contracts/native-tools';
 import type { AgentRecord, ModelReference } from '../types';
 import { setupPrompt } from './prompt-sections';
 import type { RuntimePrompt } from './prompt-sections';
@@ -54,15 +55,15 @@ export interface RuntimeRoomEnvironment {
 /** 由上层装配的 DSH 能力和房间任务上下文提供函数。 */
 export interface AgentSetupAdapters<A extends NativeAgent, Scope> {
   scopeOf(agent: A): Scope;
-  composePreset(context: NativeAgentContext<A, Scope>, agent: A, roomId: string): Promise<void>;
-  configureFileTools?(context: NativeAgentContext<A, Scope>, member: AgentRecord): Promise<void>;
+  composePreset(context: NativeAgentContext<A, Scope>, agent: A, roomId: string, presetId?: string): Promise<void>;
+  configureFileTools?(context: NativeAgentContext<A, Scope>, member: AgentRecord, inherited: ReadonlySet<string>): Promise<void>;
+  defaultMemberTools?(): string[];
   setSandbox(agent: A, mode: RuntimeSandbox): void;
   restrictableTools(context: NativeAgentContext<A, Scope>, agent: A): ReadonlySet<string>;
   installGuard(context: NativeAgentContext<A, Scope>, agent: A, member: AgentRecord): void | Promise<void>;
   taskPrompt(member: AgentRecord): string;
 }
 
-const NATIVE_MESSAGE_TOOLS = ['send_message', 'subagent', 'wait_agent', 'interrupt_agent'];
 
 export function modelOptions(member: AgentRecord): ModelReference {
   const { provider, model, reasoningEffort, maxTokens } = member;
@@ -87,12 +88,14 @@ export async function setupAgent<A extends NativeAgent, Scope>(
   context: NativeAgentContext<A, Scope>, agent: A, member: AgentRecord,
   room: RuntimeRoomEnvironment, adapters: AgentSetupAdapters<A, Scope>, onIdle: () => void,
 ): Promise<LiveConfiguration> {
-  await adapters.composePreset(context, agent, member.roomId);
+  await adapters.composePreset(context, agent, member.roomId, member.presetId);
   adapters.setSandbox(agent, room.sandbox);
-  await adapters.configureFileTools?.(context, member);
+  // DSH 只允许 restrict 命名继承的工具，成员自身注册的文件工具由安装配置控制。
   const known = adapters.restrictableTools(context, agent);
-  const allow = member.tools.allow;
-  const deny = new Set([...NATIVE_MESSAGE_TOOLS, ...(member.tools.deny ?? [])]);
+  await adapters.configureFileTools?.(context, member, known);
+  // 新预设附带的终端、调度等能力必须显式授权，默认沿用房间基础工具范围。
+  const allow = member.tools.allow ?? (member.presetId ? adapters.defaultMemberTools?.() ?? [] : undefined);
+  const deny = new Set([...nativeMessagingTools, ...(member.tools.deny ?? [])]);
   if (member.parentAgentId !== undefined) deny.add('ask_user_question');
   for (const name of ['bash', 'write']) if (!allow?.includes(name)) deny.add(name);
   const allowedSkills = new Set(member.skills);

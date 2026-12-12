@@ -1,6 +1,6 @@
+import { nativeMessagingTools } from '../contracts/native-tools';
 import type { RoomModelCall, RoomModelServices, RoomOperations } from '../application';
 
-const nativeMessaging = new Set(['send_message', 'subagent', 'wait_agent', 'interrupt_agent']);
 
 /** DSH 原生工具从 Agent 与 Session 提供的身份。 */
 export interface RoomToolAgent {
@@ -53,7 +53,7 @@ export class ToolGuard {
   check(agent: RoomToolAgent | undefined, name: string): RoomToolError | undefined {
     const location = agent && this.operations.findToolMember(identity(agent));
     if (location) {
-      if (nativeMessaging.has(name)) {
+      if (nativeMessagingTools.has(name)) {
         return new RoomToolError('room/native-message-forbidden', '房间成员须使用房间业务工具通信');
       }
       const { member, room } = location;

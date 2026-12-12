@@ -156,7 +156,9 @@ function fixture(transform: (assembly: Assembly) => Assembly = assembly => assem
     scopeOf: agent => agent.id,
     environment: roomId => ({ workingDirectory: `C:/workspace/${roomId}`, sandbox: 'workspace-write', modePrompt: '房间协作规则' }),
     readMember: id => records.get(id), composePreset, setSandbox: sandbox,
-    restrictableTools: () => new Set(['read', 'write', 'bash', 'send_message', 'subagent', 'wait_agent', 'interrupt_agent', 'ask_user_question']),
+    defaultMemberTools: () => ['read', 'node_result'],
+    restrictableTools: () => new Set(['read', 'write', 'bash', 'send_message', 'subagent', 'wait_agent', 'interrupt_agent', 'ask_user_question',
+      'subagent_fork', 'workflow', 'node_result', 'schedule_create', 'pwsh']),
     installGuard: (_context, agent, record) => { guards.set(agent.id, record); },
     taskPrompt: record => task.get(record.agentId) ?? '',
     onConfigurationError: error,
@@ -181,6 +183,32 @@ function fixture(transform: (assembly: Assembly) => Assembly = assembly => assem
 const role = (sections: Assembly['sections']) => sections.find(section => section.name === 'multiagent.l2.role')?.text;
 
 describe('成员运行时', () => {
+  it('创建和冷恢复使用同一成员预设，预设缺失时不降级到默认组合', async () => {
+    const record = member({ presetId: 'minimal', pluginTemplateId: 'reader' });
+    const f = fixture();
+    const agent = await f.runtime.create(record, f.root);
+    expect(f.ctx.agents.create).toHaveBeenCalledWith(expect.objectContaining({
+      meta: expect.objectContaining({ agentPreset: 'minimal', parentSession: 'root' }),
+    }));
+    expect(f.composePreset).toHaveBeenCalledWith(expect.anything(), agent, 'root', 'minimal');
+    const restart = fixture();
+    restart.cold(record);
+    const error = new Error('预设已卸载');
+    restart.composePreset.mockRejectedValueOnce(error);
+    expect(await restart.runtime.forDelivery(record)).toEqual({ kind: 'resume-failed', error });
+    expect(restart.composePreset).toHaveBeenCalledExactlyOnceWith(expect.anything(), expect.anything(), 'root', 'minimal');
+    expect(restart.live.size).toBe(0);
+  });
+
+  it('预设未指定白名单时保留基础能力，不自动授予预设附带的调度和终端工具', async () => {
+    const f = fixture();
+    const record = member({ presetId: 'standard', pluginTemplateId: 'basic', tools: { allowTemporaryOverride: false } });
+    await f.runtime.create(record, f.root);
+    expect(f.restriction).toHaveBeenCalledWith('member', {
+      allow: ['read', 'node_result'], deny: expect.arrayContaining(['subagent_fork', 'workflow', 'ask_user_question']),
+    });
+  });
+
   it('仅加入根会话所在工作区，导航写入失败仍保留可用成员', async () => {
     const f = fixture();
     const unrelated = vi.fn();

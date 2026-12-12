@@ -76,6 +76,43 @@ function createInput(rootSessionId: string, overrides: Partial<CreateRoomInput> 
 }
 
 describe('TemplateCatalog', () => {
+  const plugin = { kind: 'plugin', templateId: 'builder', name: '文档插件', presetId: 'writer',
+    tools: { allow: ['read'], deny: ['bash'] }, skills: ['docx'] } satisfies TemplateDraft;
+
+  it('插件模板没有内置项，与同名角色和其他工作区独立，沿用版本控制', async () => {
+    const { catalog } = templates();
+    expect(await catalog.list(workspace, 'plugin')).toEqual([]);
+    await catalog.save(workspace, user, modelRole);
+    await catalog.save(workspace, user, plugin);
+    expect(await catalog.list(workspace, 'plugin')).toEqual([{ ...plugin, source: 'workspace', version: 1 }]);
+    expect(await catalog.get(otherWorkspace, 'plugin', plugin.templateId)).toBeUndefined();
+    await catalog.save(workspace, user, { ...plugin, presetId: 'other' }, 1);
+    await expect(catalog.remove(workspace, user, 'plugin', plugin.templateId, 1)).rejects.toMatchObject({ code: 'template/version-conflict' });
+    await catalog.remove(workspace, user, 'plugin', plugin.templateId, 2);
+    expect(await catalog.get(workspace, 'plugin', plugin.templateId)).toBeUndefined();
+    expect(await catalog.get(workspace, 'role', plugin.templateId)).toMatchObject(modelRole);
+  });
+
+  it('拒绝模型写入、非法预设、额外字段、无效技能和子成员禁用工具', async () => {
+    const { catalog, store } = templates();
+    await expect(catalog.save(workspace, agent, plugin)).rejects.toMatchObject({ code: 'template/forbidden' });
+    for (const invalid of [{ presetId: ' ' }, { presetId: 42 }, { skills: [''] }, { model }, { tools: { allow: ['ask_user_question'] } },
+      { tools: { allow: ['send_message'] } }, { provider: 'other' }, { plugins: [] }]) {
+      await expect(catalog.save(workspace, user, { ...plugin, ...invalid })).rejects.toMatchObject({ code: 'template/invalid' });
+    }
+    expect(store.put).not.toHaveBeenCalled();
+  });
+
+  it('组织导出无法保留预设时明确拒绝，避免静默丢失绑定', async () => {
+    const { rooms, ledger, store } = await setup();
+    const { root } = await rooms.create(createInput('bound-team'));
+    await ledger.transaction(tx => tx.put('agents', { ...root, agentId: 'child', parentAgentId: root.agentId,
+      sessionId: 'child', name: '绑定成员', pluginTemplateId: plugin.templateId, presetId: plugin.presetId }, 'missing'));
+    await expect(rooms.saveOrganization('bound-team', workspace, user, { templateId: 'copy', name: '副本' }))
+      .rejects.toThrow(/无法保留成员的插件模板/u);
+    expect(store.put).not.toHaveBeenCalled();
+  });
+
   it('从随包资源读取三类内置样板与汇报文本并拒绝改删', async () => {
     const { catalog, store } = templates();
     const builtin = await catalog.list(workspace);

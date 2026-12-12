@@ -1,3 +1,4 @@
+import { memberPresets } from './runtime/member-presets';
 import { createHash, randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -86,6 +87,8 @@ interface NativeRoomServices {
     stream(request: RoundtableModelRequest): AsyncIterable<unknown>;
   };
   agentPresets: {
+    readDocument(id: string): Promise<{ content: string }>;
+    list(): Promise<readonly { id: string; name?: string; broken?: unknown }[]>;
     mount(context: NativeAgentContext<RoomNativeAgent, unknown>, presetId: string): Promise<unknown>;
     presetForSession(session: RoomNativeSession): string | undefined;
     acquireScope(presetId: string): ReturnType<NativeSkillCatalogSource['acquireScope']>;
@@ -94,7 +97,7 @@ interface NativeRoomServices {
   sandboxPolicy: { resolve(input: { session: RoomNativeSession }): { mode: RuntimeSandbox } };
   workingDirectory: { get(session: RoomNativeSession): string };
   sessionTitle: { get(session: RoomNativeSession): { title: string } | undefined; rename(session: RoomNativeSession, title: string): { title: string } };
-  tools: { definitions(): readonly { name: string }[] };
+  tools: { definitions(scope?: unknown): readonly { name: string }[] };
 }
 
 interface HostContext {
@@ -479,21 +482,29 @@ async function attachNativeRoom(ctx: HostContext, native: NativeRoomServices, le
   const adapters: AgentRuntimeAdapters<RoomNativeAgent, unknown> = {
     scopeOf: agent => sdk.scopeOf(agent.ctx),
     runSetup: (context, setup) => mountConfiguration(context, setup).ready(),
-    async composePreset(context) {
+    async composePreset(context, _agent, _roomId, presetId) {
       sdk.installModelSelection(context);
-      await native.agentPresets.mount(context, roomPreset);
+      await native.agentPresets.mount(context, presetId ?? roomPreset);
     },
-    async configureFileTools(context, member) {
+    defaultMemberTools: () => ['read', 'skill', ...native.tools.definitions().map(tool => tool.name)],
+    async configureFileTools(context, member, inherited) {
       const allowed = (name: string) => !member.tools.deny?.includes(name) && member.tools.allow?.includes(name);
       const config = { read: member.tools.allow === undefined ? !member.tools.deny?.includes('read') : Boolean(allowed('read')),
         readImage: Boolean(allowed('read_image')), write: Boolean(allowed('write')), edit: Boolean(allowed('edit')),
         applyPatch: Boolean(allowed('apply_patch')) };
+      if (member.presetId) {
+        if (inherited.has('read')) config.read = false;
+        if (inherited.has('read_image')) config.readImage = false;
+        if (inherited.has('write')) config.write = false;
+        if (inherited.has('edit')) config.edit = false;
+        if (inherited.has('apply_patch')) config.applyPatch = false;
+      }
       if (Object.values(config).some(Boolean)) await (context as RoomAgentContext).plugin(sdk.fileTools, config);
     },
     setSandbox(agent, mode) {
       if (native.sandboxPolicy.resolve({ session: agent.session }).mode !== mode) agent.session.append('sandbox/mode', { mode });
     },
-    restrictableTools: () => new Set(['skill', ...native.tools.definitions().map(tool => tool.name)]),
+    restrictableTools: (_context, agent) => new Set(native.tools.definitions(sdk.scopeOf(agent.ctx)).map(tool => tool.name)),
     // 全局房间守卫按已提交 Agent/Session 双重身份鉴别；冷恢复复用同一份守卫。
     installGuard(_context, agent) { configured.add(agent); },
     taskPrompt: member => deliveryContext.roundtablePrompt(member) || promptTask(ledger, member),
@@ -530,6 +541,14 @@ async function attachNativeRoom(ctx: HostContext, native: NativeRoomServices, le
     const definitions = new Set([...nativeFileToolNames, 'skill', ...native.tools.definitions().map(tool => tool.name)]);
     const unknown = tools.allow?.find(name => !definitions.has(name));
     if (unknown) throw Object.assign(new Error(`DSH 工具目录中没有 ${unknown}`), { code: 'room/invalid-config' });
+  };
+  const validateMemberTools = async (member: AgentRecord) => {
+    validateTemplateTools(member.tools, false);
+    if (!member.presetId) return validateToolCatalog(member.tools);
+    await using scope = await native.agentPresets.acquireScope(member.presetId);
+    const known = new Set([...nativeFileToolNames, ...native.tools.definitions(scope.key).map(tool => tool.name)]);
+    const unknown = member.tools.allow?.find(name => !known.has(name) || name === 'run_code');
+    if (unknown) throw Object.assign(new Error(`预设 ${member.presetId} 不支持工具 ${unknown}`), { code: 'room/invalid-config' });
   };
   const setup = new RoomSetup({ ledger, catalog: templates, validatePipeline, validateModel: model => runtime.validateModel(model),
     validateTools: validateToolCatalog, configureRoot, createRuntime: (member, _room, parent) => runtime.create(member, parent),
@@ -597,7 +616,13 @@ async function attachNativeRoom(ctx: HostContext, native: NativeRoomServices, le
       }).catch(onError);
     },
   });
+  const listPresets = () => memberPresets(native.agentPresets);
   const members = new MemberManager({
+    async resolvePluginTemplate(workspace, id) {
+      const template = await templates.get(workspace, 'plugin', id);
+      if (!template || !(await listPresets()).some(row => row.id === template.presetId)) return undefined;
+      return template;
+    },
     records: {
       ...memberRecords(ledger),
       transaction: work => ledger.transaction(tx => work({ ...memberRecords(tx),
@@ -605,16 +630,16 @@ async function attachNativeRoom(ctx: HostContext, native: NativeRoomServices, le
       })),
     },
     resolveRole: (room, id) => setup.resolveRole(room, id), validateModel: model => runtime.validateModel(model),
-    createRuntime(member, _room, parent) {
-      validateTemplateTools(member.tools, false);
-      validateToolCatalog(member.tools);
-      return runtime.create(member, parent);
-    },
+    validateMemberTools,
+    createRuntime: (member, _room, parent) => runtime.create(member, parent),
     discardCreation: member => runtime.discardCreation(member),
     archiveRuntime: member => runtime.archive(member), disposeTasks: (member, disposition, actor) => operations.disposeMemberTasks(member, disposition, actor),
     async updateRuntimeConfig(previous, next, policy, persist) {
-      validateTemplateTools(next.tools, next.parentAgentId === undefined);
-      validateToolCatalog(next.tools);
+      if (next.parentAgentId !== undefined) await validateMemberTools(next);
+      else {
+        validateTemplateTools(next.tools, true);
+        validateToolCatalog(next.tools);
+      }
       const live = native.agents.get(next.agentId);
       const root = live && rootConfigurations.get(live);
       if (root && live) {
@@ -719,7 +744,7 @@ async function attachNativeRoom(ctx: HostContext, native: NativeRoomServices, le
   });
   const detachSkills = source.on('skills/change', () => skillCatalog.invalidate());
   const ports = roomHostPorts(native, sdk, ledger, readers, persistence, skillCatalog);
-  const endpoints = new RoomEndpoints({ ...ports, ledger, views, operations, setup, templates, recovery, onError,
+  const endpoints = new RoomEndpoints({ ...ports, listPresets, ledger, views, operations, setup, templates, recovery, onError,
     async afterCreate(roomId, title) {
       await bus.finishStartupReconciliation(roomId);
       if (title !== undefined) await operations.performUserAction(roomId, 'owner', { type: 'rename', title });
@@ -771,6 +796,12 @@ async function attachNativeRoom(ctx: HostContext, native: NativeRoomServices, le
     await Promise.all([...rootConfigurations.values()].map(root => root.fiber.dispose()));
     rootConfigurations.clear();
   });
+  // 恢复可能在启动核对阶段唤醒成员，须先注册房间工具，避免空目录被固化为成员白名单。
+  ctx.inject?.(['tools', 'agents'], toolContext => {
+    if (disposed()) return;
+    const detachTools = registerRoomTools(toolContext, operations);
+    toolContext.effect(() => async () => { detachTools(); });
+  });
   await recovery.startup();
   if (disposed()) return;
   await budget.startup();
@@ -815,11 +846,6 @@ async function attachNativeRoom(ctx: HostContext, native: NativeRoomServices, le
     await bus.finishStartupReconciliation(room.roomId);
     roundtableScheduling.onRoomChanged(room.roomId);
   }
-  ctx.inject?.(['tools', 'agents'], toolContext => {
-    if (disposed()) return;
-    const detachTools = registerRoomTools(toolContext, operations);
-    toolContext.effect(() => async () => { detachTools(); });
-  });
   const attachWeb = ctx.inject as unknown as NativeInjection | undefined;
   attachWeb?.call(ctx, ['webServer', 'connection'], webContext => {
     const webServer = webContext.get?.('webServer') as RoomWebContext['webServer'] | undefined;

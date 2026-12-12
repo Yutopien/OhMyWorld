@@ -15,6 +15,10 @@ const templates = [
     role: { role: '编辑', rolePrompt: '编辑文档', skills: ['office', 'retired', 'not-listed'], tools: { deny: ['bash'] } } },
   { kind: 'role', source: 'builtin', templateId: 'tester', name: '测试', version: 1,
     role: { role: '测试', rolePrompt: '检查产物', skills: ['missing-test'] } },
+  { kind: 'plugin', source: 'workspace', templateId: 'tables', name: '表格插件', version: 2,
+    presetId: 'writer', tools: { allow: ['read', 'skill'], deny: ['write'] }, skills: ['sheets'] },
+  { kind: 'plugin', source: 'workspace', templateId: 'minimal', name: '沿用角色', version: 1, presetId: 'old' },
+  { kind: 'plugin', source: 'builtin', templateId: 'not-selectable', name: '非工作区插件', version: 1, presetId: 'writer' },
   { kind: 'organization', source: 'workspace', templateId: 'org', name: '编辑组', version: 1,
     members: [
       { localId: 'root', name: '编辑主管', roleTemplateId: 'editor' },
@@ -33,7 +37,8 @@ const model = { provider: 'test', model: 'model' };
 const ok = (value: unknown) => new Response(JSON.stringify({ ok: true, value }));
 const failure = (code: string) => new Response(JSON.stringify({ ok: false, error: { code, message: code } }), { status: 400 });
 
-function renderRoom({ setup = false, activity = 'idle', skillResponse = () => ok(skills) }: {
+function renderRoom({ setup = false, activity = 'idle', skillResponse = () => ok(skills), binding }: {
+  binding?: { presetId: string; pluginTemplateId: string };
   setup?: boolean; activity?: RoomMemberView['activity']; skillResponse?: () => Response;
 } = {}) {
   const room: RoomReadView = { roomId: rootSessionId, rootAgentId: root.agentId, title: '编辑部', mode: 'roundtable', status: 'active',
@@ -59,7 +64,8 @@ function renderRoom({ setup = false, activity = 'idle', skillResponse = () => ok
       case 'models': return ok([model]);
       case 'templates': return ok(templates.filter(template => !query.kind || template.kind === query.kind));
       case 'skills': return skillResponse();
-      case 'memberSettings': return ok({ ...model, promptProfile: {}, prompt: [], skills: memberSkills, tools: { deny: ['bash'] } });
+      case 'presets': return ok([{ id: 'writer', name: '写作' }]);
+      case 'memberSettings': return ok({ ...model, ...binding, promptProfile: {}, prompt: [], skills: memberSkills, tools: { deny: ['bash'] } });
       default: return ok([]);
     }
   });
@@ -91,6 +97,97 @@ async function openMemberDetails() {
 }
 
 afterEach(cleanup);
+
+describe('2.10 工作区插件模板', () => {
+  async function openPlugins() {
+    fireEvent.click(await screen.findByRole('button', { name: '房间设置' }));
+    change(await screen.findByLabelText('模板类型'), 'plugin');
+    await screen.findByText(/表格插件 · 工作区模板/);
+    expect(screen.queryByText(/非工作区插件/)).toBeNull();
+  }
+
+  it('从预设目录创建模板，未设置的工具留空，技能可以显式清空', async () => {
+    const { actions } = renderRoom();
+    await openPlugins();
+    fireEvent.click(screen.getByRole('button', { name: '新建用户模板' }));
+    await screen.findByRole('option', { name: '写作 · writer' });
+    change(screen.getByLabelText('模板标识'), 'custom');
+    change(screen.getByLabelText('模板名称'), '自定义');
+    change(screen.getByLabelText('DSH 预设'), 'writer');
+    fireEvent.click(screen.getByLabelText('覆盖角色技能'));
+    fireEvent.click(screen.getByRole('button', { name: '保存用户模板' }));
+    await waitFor(() => expect(actions).toEqual([{ type: 'saveTemplate', input: {
+      kind: 'plugin', name: '自定义', templateId: 'custom', presetId: 'writer', skills: [],
+    } }]));
+  });
+
+  it('编辑时预填工具和技能，保存与确认删除均使用目录版本', async () => {
+    const { actions } = renderRoom();
+    await openPlugins();
+    const entry = screen.getByText(/表格插件 · 工作区模板/);
+    fireEvent.click(entry);
+    const card = within(entry.closest('details')!);
+    fireEvent.click(card.getByRole('button', { name: '编辑模板' }));
+    await screen.findByRole('option', { name: '写作 · writer' });
+    expect(screen.getByLabelText<HTMLSelectElement>('DSH 预设').value).toBe('writer');
+    expect(screen.getByLabelText<HTMLTextAreaElement>('工具白名单（每行一项）').value).toBe('read\nskill');
+    expect((await screen.findByRole<HTMLInputElement>('checkbox', { name: 'sheets' })).checked).toBe(true);
+    change(screen.getByLabelText('工具黑名单（每行一项）'), 'bash');
+    fireEvent.click(screen.getByRole('button', { name: '保存用户模板' }));
+    await screen.findByText('已更新模板设置');
+    expect(actions[0]).toMatchObject({ type: 'saveTemplate', expectedVersion: 2, input: { kind: 'plugin',
+      templateId: 'tables', presetId: 'writer', tools: { allow: ['read', 'skill'], deny: ['bash'] }, skills: ['sheets'] } });
+    fireEvent.click(card.getByRole('button', { name: '删除模板' }));
+    expect(actions).toHaveLength(1);
+    fireEvent.click(within(screen.getByRole('region', { name: '确认删除用户模板' })).getByRole('button', { name: '确认' }));
+    await waitFor(() => expect(actions[1]).toEqual({ type: 'deleteTemplate', kind: 'plugin', templateId: 'tables', expectedVersion: 2 }));
+  });
+
+  it('预设已失效时禁止直接覆盖模板', async () => {
+    renderRoom();
+    await openPlugins();
+    const entry = screen.getByText(/沿用角色 · 工作区模板/);
+    fireEvent.click(entry);
+    fireEvent.click(within(entry.closest('details')!).getByRole('button', { name: '编辑模板' }));
+    await screen.findByText('原预设已不可用，请重新选择。');
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: '保存用户模板' }).disabled).toBe(true);
+  });
+
+  it('插件默认值覆盖角色，缺省字段回退角色，切换模板保留显式修改', async () => {
+    const { actions } = renderRoom();
+    const picker = await openMemberForm();
+    const plugin = screen.getByLabelText('插件模板');
+    expect(screen.queryByRole('option', { name: '非工作区插件' })).toBeNull();
+    change(screen.getByLabelText('角色模板'), 'editor');
+    change(plugin, 'minimal');
+    expect(checkbox(picker, 'office').checked).toBe(true);
+    expect(screen.getByText(/模板禁用的工具 · bash/)).toBeTruthy();
+    change(plugin, 'tables');
+    expect(checkbox(picker, 'sheets').checked).toBe(true);
+    expect(checkbox(picker, 'office').checked).toBe(false);
+    const tools = screen.getByLabelText<HTMLTextAreaElement>('允许的工具（每行一项）');
+    expect(tools.value).toBe('read\nskill');
+    change(tools, 'read');
+    fireEvent.click(picker.getByRole('button', { name: '清空技能' }));
+    change(screen.getByLabelText('角色模板'), 'tester');
+    expect(checkbox(picker, 'sheets').checked).toBe(false);
+    expect(tools.value).toBe('read');
+    change(screen.getByLabelText('名称'), '分析');
+    fireEvent.click(screen.getByRole('button', { name: '创建成员' }));
+    await waitFor(() => expect(actions).toEqual([{ type: 'createMember', input: {
+      name: '分析', roleTemplateId: 'tester', pluginTemplateId: 'tables', tools: ['read'], skills: [],
+    } }]));
+  });
+
+  it.each([undefined, { presetId: 'writer', pluginTemplateId: 'tables' }])('详情只读显示预设和模板绑定 %j', async binding => {
+    renderRoom(binding ? { binding } : {});
+    await openMemberDetails();
+    const area = within(screen.getByLabelText('插件绑定（只读）'));
+    expect(area.getByText(binding?.presetId ?? 'multiagent-room')).toBeTruthy();
+    expect(area.getByText(binding?.pluginTemplateId ?? '未绑定')).toBeTruthy();
+    expect(area.queryByRole('combobox')).toBeNull();
+  });
+});
 
 describe('Task 1.5 Web 技能配置', () => {
   it('预填角色模板技能，可按名称、描述和使用场景查找，清空会显式提交空数组', async () => {

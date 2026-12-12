@@ -289,11 +289,12 @@ async function drawer(page: Page, tab: string) {
   return room(page).getByRole('tabpanel');
 }
 
-async function addMember(page: Page, id: string, name: string, rolePrompt: string, tools?: string) {
+async function addMember(page: Page, id: string, name: string, rolePrompt: string, tools?: string, pluginTemplateId?: string) {
   const panel = await drawer(page, '成员');
   await panel.getByRole('button', { name: '新建成员', exact: true }).click();
   await panel.getByLabel('名称', { exact: true }).fill(name);
   await panel.getByLabel('角色提示词', { exact: true }).fill(rolePrompt);
+  if (pluginTemplateId) await panel.getByRole('combobox', { name: '插件模板', exact: true }).selectOption(pluginTemplateId);
   if (tools) await panel.getByLabel('允许的工具（每行一项）').fill(tools);
   const creating = page.waitForResponse(response => response.url().endsWith(hostPath) && response.request().method() === 'POST' &&
     response.request().postDataJSON()?.action?.type === 'createMember');
@@ -659,25 +660,40 @@ test('runs an A to B pipeline with a verified manifest and artifact files', asyn
 test('restarts DSH and continues work from the recovery drawer', async ({ page, dsh }) => {
   const title = '发布验收：重启恢复';
   const id = await createRoom(page, dsh, title, 'supervisor', { autonomous: true });
-  const member = await addMember(page, id, '恢复专员', 'E2E_RECOVERY_MEMBER');
+  const presets = await host<{ id: string }[]>(page, { operation: 'query', roomId: id, query: { type: 'presets' } });
+  expect(presets.map(row => row.id)).toContain('standard');
+  expect(presets.map(row => row.id)).not.toContain('minimal');
+  // standard 的时间上下文可能排在任务消息之后。
+  const hasWork = (request: ModelRequest) => request.messages.some(item => text(item).includes('E2E_RECOVERY_WORK')) &&
+    request.tools?.length === 1 && request.tools[0]?.function.name === 'node_result';
+  const templateId = 'recovery-preset';
+  await host(page, { operation: 'action', roomId: id, action: { type: 'saveTemplate', input: {
+    kind: 'plugin', templateId, name: '精简恢复', presetId: 'standard', skills: [],
+    tools: { allow: ['node_result'], allowTemporaryOverride: false },
+  } } });
+  const member = await addMember(page, id, '恢复专员', 'E2E_RECOVERY_MEMBER', undefined, templateId);
+  await host(page, { operation: 'action', roomId: id, action: { type: 'deleteTemplate', kind: 'plugin', templateId, expectedVersion: 1 } });
+  const settings = () => host(page, { operation: 'query', roomId: id, query: { type: 'memberSettings', agentId: member.agentId } });
+  expect(await settings()).toMatchObject({ presetId: 'standard', pluginTemplateId: templateId });
   let created = false;
   dsh.script = request => {
     if (!created && input(request) === recoveryPrompt) {
       created = true;
       return scriptedTool(request, 'task_create', taskDraft(recoveryTask, 'E2E_RECOVERY_WORK', member.agentId));
     }
-    if (input(request).includes('E2E_RECOVERY_WORK')) return { hold: true };
+    if (hasWork(request)) return { hold: true };
     return { text: '等待恢复测试' };
   };
   await sendRoom(page, recoveryPrompt);
-  await expect.poll(() => dsh.requests.some(request => input(request).includes('E2E_RECOVERY_WORK'))).toBe(true);
+  await expect.poll(() => dsh.requests.some(request => hasWork(request))).toBe(true);
   await expect.poll(async () => (await queryRoom(page, id)).runs.flatMap(run => run.tasks).find(task => task.title === recoveryTask)?.status).toBe('running');
   await dsh.stop();
   dsh.script = async request => {
-    if (!input(request).includes('E2E_RECOVERY_WORK')) return { text: '恢复测试' };
+    if (!hasWork(request)) return { text: '恢复测试' };
     const task = (await queryRoom(page, id)).runs.flatMap(run => run.tasks).find(item => item.title === recoveryTask);
     if (!task) throw new Error('Cannot find recovered task');
     expect(task.attempt).toBe(2);
+    expect(request.tools?.map(item => item.function.name)).toEqual(['node_result']);
     return completeNode(request, task, 'E2E 重试已完成');
   };
   await dsh.start();
@@ -692,7 +708,12 @@ test('restarts DSH and continues work from the recovery drawer', async ({ page, 
   await card.getByRole('button', { name: '重试', exact: true }).click();
   await card.getByRole('checkbox', { name: '已确认原执行停止', exact: true }).check();
   await card.getByRole('button', { name: '确认', exact: true }).click();
-  await expect.poll(async () => (await queryRoom(page, id)).runs.flatMap(run => run.tasks).find(task => task.title === recoveryTask)?.status).toBe('completed');
+  await expect.poll(async () => {
+    const task = (await queryRoom(page, id)).runs.flatMap(run => run.tasks).find(row => row.title === recoveryTask);
+    return { status: task?.status, attempt: task?.attempt, reason: task?.reviewReason,
+      memberRequests: dsh.requests.filter(hasWork).length };
+  }, { timeout: 30000 }).toMatchObject({ status: 'completed', attempt: 2 });
+  expect(await settings()).toMatchObject({ presetId: 'standard', pluginTemplateId: templateId });
 });
 
 test('acknowledges a token budget alert', async ({ page, dsh }) => {

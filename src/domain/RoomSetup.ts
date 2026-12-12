@@ -381,6 +381,7 @@ export class RoomSetup {
       member.promptProfile?.templateId === templateId && nonblank(member.promptProfile.rolePrompt));
     if (copied?.promptProfile?.rolePrompt) {
       return { role: copied.role, rolePrompt: copied.promptProfile.rolePrompt,
+        ...(copied.tools === undefined ? {} : { tools: structuredClone(copied.tools) }),
         ...(copied.skills === undefined ? {} : { skills: [...copied.skills] }),
       };
     }
@@ -388,8 +389,8 @@ export class RoomSetup {
     if (workspace === undefined) return undefined;
     const template = await this.options.catalog.get(workspace, 'role', templateId);
     if (!template) return undefined;
-    const { role, rolePrompt, skills } = template.role;
-    return { role, rolePrompt, ...(skills === undefined ? {} : { skills: [...skills] }) };
+    const { role, rolePrompt, skills, tools } = template.role;
+    return { role, rolePrompt, ...(tools === undefined ? {} : { tools }), ...(skills === undefined ? {} : { skills: [...skills] }) };
   }
 
   async saveOrganization(
@@ -399,6 +400,9 @@ export class RoomSetup {
     requireTemplateUser(actor);
     requireWritableRoom(this.options.ledger, roomId, workspace);
     const roster = this.options.ledger.list('agents').filter(member => isResident(member, roomId));
+    if (roster.some(member => member.pluginTemplateId !== undefined || member.presetId !== undefined)) {
+      invalid('当前组织模板无法保留成员的插件模板和预设绑定，不能导出该组织');
+    }
     const localIds = new Map(roster.map((member, index) => [member.agentId, `member-${index + 1}`]));
     const members: OrganizationTemplateMember[] = roster.map(member => {
       const parentLocalId = member.parentAgentId === undefined ? undefined : localIds.get(member.parentAgentId);
