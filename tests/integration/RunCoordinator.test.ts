@@ -163,6 +163,53 @@ const resultInput = (taskId: string, overrides: Record<string, unknown> = {}) =>
 });
 
 describe('Task 6.2 运行协调与任务推进', () => {
+  it('主控收工复核按待办原因放行或拒绝，并在放行时写审计', async () => {
+    const f = await fixture();
+    // 存在可派发任务时不能收工。
+    await f.ledger.put('tasks', task('A'));
+    expect(f.coordinator.pendingWorkForRoot(scope, 'root')).toContain('runnable_work');
+    expect(await f.coordinator.concludeRootTurn(scope, 'root', f.root.sessionId, 'turn-a'))
+      .toMatchObject({ concluded: false, reasons: expect.arrayContaining(['runnable_work']) });
+    expect(f.ledger.list('audit').some(row => row.action === 'run/root-concluded')).toBe(false);
+
+    // 任务结算后没有待办，允许收工并记录审计。
+    await f.ledger.put('tasks', { ...f.ledger.get('tasks', 'A')!, status: 'completed', completionSource: 'node_result' });
+    expect(f.coordinator.pendingWorkForRoot(scope, 'root')).toEqual([]);
+    expect(await f.coordinator.concludeRootTurn(scope, 'root', f.root.sessionId, 'turn-a')).toEqual({ concluded: true });
+    expect(f.ledger.list('audit').find(row => row.action === 'run/root-concluded'))
+      .toMatchObject({ roomId, actorId: 'root', targetType: 'run', targetId: runId });
+
+    // 非主控不能收工。
+    expect(f.coordinator.pendingWorkForRoot(scope, 'worker')).toEqual(['not_root']);
+  });
+
+  it('运行终止或房间归档后不再允许收工', async () => {
+    const f = await fixture();
+    await f.ledger.put('tasks', { ...task('A'), status: 'completed', completionSource: 'node_result' });
+    await f.ledger.update('runs', runId, row => ({ ...row, status: 'cancelled' }));
+    expect(f.coordinator.pendingWorkForRoot(scope, 'root')).toEqual(['run_finished']);
+    expect(await f.coordinator.concludeRootTurn(scope, 'root', f.root.sessionId, 'turn-a')).toMatchObject({ concluded: false });
+  });
+
+  it('收工被拒后补完待办即可放行，重复收工不重复写审计', async () => {
+    const f = await fixture();
+    const waiting = await f.bus.publish({
+      roomId, runId, actor: { source: 'model', agent: f.worker }, senderSessionId: f.worker.sessionId,
+      senderTurn: 'turn-a', to: f.root.agentId, kind: 'question', content: '请确认口径', idempotencyKey: 'q-1',
+    });
+    const row = f.ledger.get('mailbox', waiting.messageId)!;
+    await f.bus.onInboxReceipt({ kind: 'inserted', sessionId: f.root.sessionId,
+      evidence: { kind: 'multiagent-room', messageId: row.messageId, runId: row.runId, from: row.from } });
+    expect(f.coordinator.pendingWorkForRoot(scope, 'root')).toContain('open_question');
+    expect(await f.coordinator.concludeRootTurn(scope, 'root', f.root.sessionId, 'turn-a')).toMatchObject({ concluded: false });
+
+    await f.ledger.update('mailbox', waiting.messageId, message => ({ ...message, status: 'completed' }));
+    expect(f.coordinator.pendingWorkForRoot(scope, 'root')).not.toContain('open_question');
+    expect(await f.coordinator.concludeRootTurn(scope, 'root', f.root.sessionId, 'turn-a')).toEqual({ concluded: true });
+    expect(await f.coordinator.concludeRootTurn(scope, 'root', f.root.sessionId, 'turn-a')).toEqual({ concluded: true });
+    expect(f.ledger.list('audit').filter(row => row.action === 'run/root-concluded')).toHaveLength(1);
+  });
+
   it('普通任务待指派时多次调度不产生虚拟消息、失联提醒或临时成员', async () => {
     const f = await fixture();
     const { assigneeId: _unused, ...pending } = task('waiting', { status: 'pending', execution: 'existing-member' });

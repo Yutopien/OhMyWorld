@@ -1,7 +1,8 @@
 /** 运行协调、用户广播、圆桌共识与房间应用操作。 */
 export { RunCoordinator, REPLY_REMINDER_MS } from './RunCoordinator';
 export type {
-  CoordinatorNotice, CoordinatorNoticeKind, DispatchReceipt, InboxClaimedInput, NodeFailureSignal, ReconcileSummary, RunCoordinatorOptions,
+  CoordinatorNotice, CoordinatorNoticeKind, DispatchReceipt, InboxClaimedInput, NodeFailureSignal, ReconcileSummary, RootPendingReason,
+  RunCoordinatorOptions,
   SessionTurnOutcome, StartPipelineInput, StartPipelineReceipt, TemporaryAgentPort, TurnEndInput,
 } from './RunCoordinator';
 

@@ -26,6 +26,7 @@ const services = {
   room_message: 'messages', node_result: 'results', plan_submit: 'plans',
   task_create: 'tasks', task_list: 'tasks', task_update: 'tasks',
   room_member_create: 'members', room_member_list: 'members', room_member_remove: 'members',
+  room_finish_turn: 'results',
 } as const satisfies Record<string, keyof RoomModelServices>;
 
 /** 由本插件注册给模型的工具名。 */
@@ -105,6 +106,11 @@ export class ToolGuard {
     }
     if ((services[name] === 'tasks' && !supervisorMode) || (name === 'node_result' && room.mode === 'roundtable')) {
       return new RoomToolError('room/invalid-kind', '当前协作模式不使用该任务工具');
+    }
+    // 收工只对主控开放，且圆桌由调度器收轮，不需要主控主动结束。
+    if (name === 'room_finish_turn' &&
+        (member.parentAgentId !== undefined || member.sessionId !== room.roomId || room.mode === 'roundtable')) {
+      return new RoomToolError('room/forbidden', '仅主管或流程经理可以主动收工');
     }
     if (name === 'plan_submit') {
       if (!resident || member.parentAgentId !== undefined || member.sessionId !== room.roomId) {

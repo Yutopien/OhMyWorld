@@ -4,6 +4,7 @@ import { RoomToolError, ToolGuard } from './ToolGuard';
 import type { RoomToolAgent, RoomToolName, RoomToolTurnReader } from './ToolGuard';
 import { nodeResult } from './node-result';
 import { planSubmit } from './plan-submit';
+import { roomFinishTurn } from './room-finish-turn';
 import { roomMemberTools } from './room-member-tools';
 import { roomMessage } from './room-message';
 import { taskTools } from './task-tools';
@@ -91,7 +92,7 @@ export function registerRoomTools(ctx: RoomToolContext, operations: RoomOperatio
       if (!failure) return next();
       return { kind: 'block', info: failure.info, feedback: [{ type: 'text', text: failure.reason }] };
     }));
-    const definitions = [roomMessage(operations), nodeResult(operations), planSubmit(operations),
+    const definitions = [roomMessage(operations), nodeResult(operations), planSubmit(operations), roomFinishTurn(operations),
       ...taskTools(operations), ...roomMemberTools(operations)];
     for (const definition of definitions) {
       const { name, description, input } = definition;

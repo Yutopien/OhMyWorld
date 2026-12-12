@@ -103,7 +103,8 @@ function memberReader(reader: LedgerReader) {
     listAgents: (roomId: string) => reader.list('agents').filter(row => row.roomId === roomId) };
 }
 
-async function setup(executionMode: 'autonomous' | 'approval-required' = 'autonomous') {
+async function setup(executionMode: 'autonomous' | 'approval-required' = 'autonomous',
+  extra: Partial<ConstructorParameters<typeof RoomOperations>[0]> = {}) {
   const workspace = await mkdtemp(join(tmpdir(), 'room-tools-'));
   cleanups.push(() => rm(workspace, { recursive: true, force: true }));
   const backend = new JsonStorageBackend(join(workspace, 'ledger'));
@@ -135,7 +136,7 @@ async function setup(executionMode: 'autonomous' | 'approval-required' = 'autono
     disposeTasks: async () => {}, emit: () => {}, reportBackgroundError: (_member, error) => { throw error; },
     newId: kind => `${kind}-${++ids}`, now: () => 10,
   });
-  const operations = new RoomOperations({ ledger, model: { messages: { ledger, bus }, tasks, plans, results, members } });
+  const operations = new RoomOperations({ ledger, model: { messages: { ledger, bus }, tasks, plans, results, members }, ...extra });
   cleanups.push(registerRoomTools(native.ctx, operations));
   const room = (roomId: string, mode: RoomMode): RoomRecord => ({ roomId, mode, title: roomId, status: 'active',
     lastEventSeq: 0, configSnapshot: { configVersion: 1, workingDirectory: workspace, executionMode },
@@ -165,11 +166,12 @@ afterEach(async () => {
 
 it('工具目录按房间模式、当前成员、角色和已分配能力变化', async () => {
   const { ledger, native } = await setup('approval-required');
-  expect(native.visible(root)).toEqual(['node_result', 'plan_submit', 'room_member_create', 'room_member_list',
+  expect(native.visible(root)).toEqual(['node_result', 'plan_submit', 'room_finish_turn', 'room_member_create', 'room_member_list',
     'room_member_remove', 'room_message', 'task_create', 'task_list', 'task_update']);
   expect(native.visible(writer)).not.toContain('plan_submit');
   expect(native.visible(actor('roundtable'))).toEqual(['room_member_create', 'room_member_list', 'room_member_remove', 'room_message']);
-  expect(native.visible(actor('pipeline'))).toEqual(['node_result', 'room_member_create', 'room_member_list', 'room_member_remove', 'room_message']);
+  expect(native.visible(actor('pipeline'))).toEqual(['node_result', 'room_finish_turn', 'room_member_create', 'room_member_list',
+    'room_member_remove', 'room_message']);
   expect(native.visible(actor('temporary'))).toEqual(['node_result', 'room_member_list', 'room_message', 'task_list']);
   for (const excluded of [undefined, actor('outsider'), actor('limited'), actor('debate'), { ...root, session: { id: writer.id } }]) {
     expect(native.visible(excluded)).toEqual([]);
@@ -180,8 +182,32 @@ it('工具目录按房间模式、当前成员、角色和已分配能力变化'
     .toMatchObject({ isError: true, error: { code: 'room/forbidden' } });
 });
 
-it.each(['send_message', 'subagent', 'wait_agent', 'interrupt_agent'])('单次授权后硬性拒绝原生工具 %s，普通 Session 不受房间守卫影响', async name => {
-  const { native } = await setup();
+it('主控确认无待办后可收工，仍有待办时拒绝并保留本轮', async () => {
+  const concludeRootTurn = vi.fn(async () => ({ concluded: false as const, reasons: ['runnable_work'] as const }));
+  const { native } = await setup('autonomous', { coordinator: { concludeRootTurn } as never });
+  expect(await native.call(root, 'room_finish_turn')).toMatchObject({ isError: true, error: { code: 'room/pending-work' } });
+  expect(native.concluded).not.toHaveBeenCalled();
+  expect(concludeRootTurn).toHaveBeenCalledWith(scope, root.id, root.id, '1');
+
+  concludeRootTurn.mockResolvedValue({ concluded: true } as never);
+  expect(await native.call(root, 'room_finish_turn')).toMatchObject({ isError: false, value: { concluded: true } });
+  expect(native.concluded).toHaveBeenCalledTimes(1);
+});
+
+it('收工只对主控开放，圆桌由调度器收轮', async () => {
+  const { native } = await setup('autonomous', { coordinator: { pendingWorkForRoot: () => [] } as never });
+  expect(native.visible(root)).toContain('room_finish_turn');
+  // 主管与流程经理的主控都可以收工，其余成员与圆桌主持人不行。
+  expect(native.visible(actor('pipeline'))).toContain('room_finish_turn');
+  for (const excluded of [writer, reviewer, helper, actor('temporary'), actor('roundtable')]) {
+    expect(native.visible(excluded)).not.toContain('room_finish_turn');
+  }
+  // 越权直连同样被硬性守卫拒绝。
+  expect(await native.call(writer, 'room_finish_turn', {}, true))
+    .toMatchObject({ isError: true, error: { code: 'room/forbidden' } });
+});
+
+it.each(['send_message', 'subagent', 'wait_agent', 'interrupt_agent'])('单次授权后硬性拒绝原生工具 %s，普通 Session 不受房间守卫影响', async name => {  const { native } = await setup();
   for (const member of [root, writer, actor('limited'), actor('temporary')]) {
     expect(await native.call(member, name)).toMatchObject({ isError: true, error: { code: 'room/native-message-forbidden' } });
   }

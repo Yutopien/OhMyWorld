@@ -85,8 +85,14 @@ export class RoomSetupError extends Error {
 
 const rootRole: Record<LiveRoomMode, { name: string; role: string; rolePrompt: string }> = {
   roundtable: { name: '主持人', role: 'moderator', rolePrompt: '主持圆桌讨论，协调点名和轮转。' },
-  supervisor: { name: '主管', role: 'supervisor', rolePrompt: '组织专员协作，汇总工作进展与最终结果。' },
-  pipeline: { name: '流程经理', role: 'pipeline-manager', rolePrompt: '协调顺序工序，跟踪产物、交接和返工。' },
+  supervisor: {
+    name: '主管', role: 'supervisor',
+    rolePrompt: '组织专员协作，汇总工作进展与最终结果。所有任务都已结算且没有待派发工作时，调用 room_finish_turn 结束本轮，避免会话长期停留在运行中。',
+  },
+  pipeline: {
+    name: '流程经理', role: 'pipeline-manager',
+    rolePrompt: '协调顺序工序，跟踪产物、交接和返工。所有工序都已结算且没有待派发工作时，调用 room_finish_turn 结束本轮，避免会话长期停留在运行中。',
+  },
 };
 const capabilityKeys = ['model', 'tools', 'skills', 'budget'] as const;
 const reportingStyles = ['milestone', 'fully-automatic', 'live-stream'] as const;

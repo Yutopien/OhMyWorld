@@ -103,6 +103,10 @@ export interface StartPipelineInput {
   params?: JsonObject;
 }
 
+/** 主控收工复核不通过的原因，供工具回报给模型。 */
+export type RootPendingReason = 'awaiting_approval' | 'runnable_work' | 'unsettled_execution' | 'open_question' |
+  'run_finished' | 'room_inactive' | 'not_root';
+
 export interface StartPipelineReceipt {
   readonly runId: string;
   readonly firstStepId: string;
@@ -432,6 +436,55 @@ export class RunCoordinator {
       }
     }
     return this.reconcile(scope);
+  }
+
+  /**
+   * 主控主动收工前的复核：返回仍存在的待办原因，空数组表示可以结束本轮。
+   * 只读判定，不改账本；调用方据此决定是否真的收轮。
+   */
+  pendingWorkForRoot(scope: TaskScope, agentId: string): readonly RootPendingReason[] {    const snapshot = this.snapshot(scope);
+    if (!snapshot || snapshot.room.status !== 'active') return ['room_inactive'];
+    if (!['pending', 'running', 'waiting_approval'].includes(snapshot.run.status)) return ['run_finished'];
+    const root = snapshot.agents.find(member => member.agentId === agentId);
+    if (!root || root.parentAgentId !== undefined) return ['not_root'];
+    const reasons = new Set<RootPendingReason>();
+    // 待决策审批：整场只能等用户，主控无事可做，但也算不上可以收工的业务待办。
+    if (snapshot.approvals.some(card => card.status === 'pending')) reasons.add('awaiting_approval');
+    // 已有可派发对象说明调度还有活要干，主控应先处理而不是收轮。
+    if (this.selectCandidates(snapshot).length > 0) reasons.add('runnable_work');
+    // 未结算的执行仍占用回合，主控不能提前收工。这里用原始状态判断，
+    // 不套用 effective 状态：后者在缺收轮证据时把 completed 降级为 running，
+    // 会让已经交完活的主控永远等不到可以收工的时刻。
+    for (const subject of this.allSubjects(snapshot)) {
+      if (subject.row.status === 'running' || subject.row.status === 'assigned' || subject.row.status === 'ready') {
+        reasons.add('unsettled_execution');
+        break;
+      }
+    }
+    // 尚未答复的提问会让对方等下去，主控必须先处理。
+    if (snapshot.mailbox.some(row => row.kind === 'question' && row.status !== 'completed' && row.status !== 'failed' &&
+        (row.targetId ?? row.to) === agentId)) reasons.add('open_question');
+    return [...reasons];
+  }
+
+  /** 主控收工：复核通过才写审计并返回成功，供工具决定是否结束本轮。 */
+  async concludeRootTurn(scope: TaskScope, agentId: string, sessionId: string, turn: string):
+    Promise<{ concluded: true } | { concluded: false; reasons: readonly RootPendingReason[] }> {
+    return this.withSchedulingLock(scope.roomId, async () => {
+      const reasons = this.pendingWorkForRoot(scope, agentId);
+      if (reasons.length > 0) return { concluded: false as const, reasons };
+      await this.options.ledger.transaction(tx => {
+        // 审计编号按运行与回合固定，重复收工不会累积多条记录。
+        const auditId = createHash('sha256').update(JSON.stringify(['run/root-concluded', scope.runId, turn])).digest('hex');
+        if (tx.get('audit', auditId) !== undefined) return;
+        tx.put('audit', {
+          auditId, roomId: scope.roomId, actorId: agentId, action: 'run/root-concluded',
+          targetType: 'run', targetId: scope.runId, createdAt: this.now(),
+          detail: { sessionId, turn },
+        }, 'missing');
+      });
+      return { concluded: true as const };
+    });
   }
 
   /** 总线回执通知：提问送达后才可进入等待回复；派发目标失联时转待核验。 */

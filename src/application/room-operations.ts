@@ -12,7 +12,7 @@ import { transitionMailbox, transitionRun, transitionTask } from '../state-machi
 import type { TaskState } from '../state-machines';
 import type { LedgerReader, LedgerTransaction, RunLedger } from '../storage';
 import type { AgentRecord, AuditRecord, MailboxRecord, PipelineStepRecord, RoomRecord, RunRecord, TaskRecord } from '../types';
-import type { RunCoordinator } from './RunCoordinator';
+import type { RunCoordinator, RootPendingReason } from './RunCoordinator';
 
 export interface RoomLifecycleRuntime {
   /** 停止当前活动并保留原生 Inbox。 */
@@ -94,7 +94,8 @@ export interface RoomOperationsOptions {
   ledger: Pick<RunLedger, 'get' | 'list'>;
   users?: RoomUserServices;
   completions?: Pick<CompletionWriter, 'completeManually'>;
-  coordinator?: Pick<RunCoordinator, 'reconcile' | 'releaseTemporary'> & Partial<Pick<RunCoordinator, 'withSchedulingLock'>>;
+  coordinator?: Pick<RunCoordinator, 'reconcile' | 'releaseTemporary'> &
+    Partial<Pick<RunCoordinator, 'withSchedulingLock' | 'pendingWorkForRoot' | 'concludeRootTurn'>>;
   lifecycle?: RoomLifecycleOptions;
   budget?: {
     monitor: Pick<BudgetMonitor, 'acknowledge' | 'raiseLimit'>;
@@ -203,6 +204,20 @@ export class RoomOperations {
   writeModelResult(call: RoomModelCall, input: NodeResultInput) {
     const { member, room, actor } = this.requireModelMember(call);
     return this.modelService('results').writeNodeResult(this.requireModelScope(member, room, call, input.taskId), actor, input);
+  }
+
+  /**
+   * 主控确认无待办后主动收工。复核不通过时返回原因，由工具转成模型可见的反馈；
+   * 通过则写审计并允许调用方结束本轮。
+   */
+  async finishModelTurn(call: RoomModelCall): Promise<{ concluded: true } | { concluded: false; reasons: readonly RootPendingReason[] }> {
+    const { member, room } = this.requireModelMember(call);
+    if (member.parentAgentId !== undefined) throw new RoomOperationError('room/forbidden', '仅主控可以主动收工');
+    if (room.mode === 'roundtable') throw new RoomOperationError('room/forbidden', '圆桌模式由调度器收轮，主控不需要主动收工');
+    const scope = this.requireModelScope(member, room, call);
+    const coordinator = this.options.coordinator;
+    if (!coordinator?.concludeRootTurn) throw new RoomOperationError('room/tool-unavailable', '房间工具尚未接通调度复核');
+    return coordinator.concludeRootTurn(scope, member.agentId, member.sessionId, call.turn);
   }
 
   async createModelTask(call: RoomModelCall, input: CreateTaskInput) {
