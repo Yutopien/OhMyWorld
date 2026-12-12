@@ -102,6 +102,7 @@ export type RoomAction =
   | { type: 'configureMember'; agentId: string; input: MemberConfigSettings }
   | { type: 'exitGate'; agentId: string; exitGate: 'none' | 'user' }
   | { type: 'approve' | 'reject'; runId: string; approvalId: string; comment?: string }
+  | { type: 'retryPlanMaterialization'; runId: string; planId: string }
   | { type: 'openReport' | 'markReportRead'; reportId: string }
   | { type: 'recover'; runId: string; action: RoomRecoveryCommand }
   | { type: 'terminateRun'; runId: string }

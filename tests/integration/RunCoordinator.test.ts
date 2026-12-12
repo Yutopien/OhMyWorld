@@ -163,6 +163,18 @@ const resultInput = (taskId: string, overrides: Record<string, unknown> = {}) =>
 });
 
 describe('Task 6.2 运行协调与任务推进', () => {
+  it('普通任务待指派时多次调度不产生虚拟消息、失联提醒或临时成员', async () => {
+    const f = await fixture();
+    const { assigneeId: _unused, ...pending } = task('waiting', { status: 'pending', execution: 'existing-member' });
+    await f.seedTask(pending);
+    await f.coordinator.reconcile(scope);
+    await f.coordinator.reconcile(scope);
+    expect(f.ledger.get('tasks', 'waiting')).toEqual(pending);
+    expect(f.ledger.list('mailbox')).toEqual([]);
+    expect(f.tempCreates).toEqual([]);
+    expect(f.notices).toEqual([]);
+  });
+
   it('排队、送达、领取三个事件只在领取时写开工与开始检查点', async () => {
     const f = await fixture();
     await f.ledger.put('tasks', task('A'));

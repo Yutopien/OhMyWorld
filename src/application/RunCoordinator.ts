@@ -963,12 +963,13 @@ export class RunCoordinator {
       });
       const effective = this.effectiveTaskStatuses(snapshot);
       for (const task of snapshot.tasks) {
-        if (task.execution === 'temporary-agent' || task.status === 'running' || task.status === 'completed' ||
+        // 未指派的常驻任务等待用户或主管指派，不属于已绑定目标失联。
+        if (task.assigneeId === undefined || task.execution === 'temporary-agent' || task.status === 'running' || task.status === 'completed' ||
             task.status === 'failed' || task.status === 'needs_review' || task.status === 'cancelled' || task.status === 'skipped') continue;
         if (!this.visibleTask(snapshot, task) || !dependencyReleased({ type: 'task', row: task }, snapshot, effective)) continue;
         if ((task.blockedByApprovalIds?.length ?? 0) > 0) continue;
         if (!result.some(item => item.type === 'task' && item.row.taskId === task.taskId)) {
-          const assignee = task.assigneeId === undefined ? undefined : snapshot.agents.find(agent => agent.agentId === task.assigneeId);
+          const assignee = snapshot.agents.find(agent => agent.agentId === task.assigneeId);
           if (assignee === undefined || assignee.status !== 'active' || !assignee.inRoster || assignee.lifecycle !== 'resident') {
             result.push({ type: 'task', row: task });
           }

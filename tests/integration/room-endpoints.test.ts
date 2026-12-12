@@ -169,7 +169,7 @@ async function fixture(executionMode: 'approval-required' | 'autonomous' = 'auto
   const endpoints = new RoomEndpoints({ ledger, views, operations, templates, setup, recovery, resolveSession, listSkills });
   cleanups.push(() => endpoints.close());
   return {
-    ledger, approvals, endpoints, nativeArchive, nativeRestore, nativeMessage, nativeStop, nativeClear, resolveSession,
+    ledger, approvals, endpoints, coordinator, nativeArchive, nativeRestore, nativeMessage, nativeStop, nativeClear, resolveSession,
     listSkills, resolveRole, workspace, decideRoundtable, validateModel,
     holdPublication() {
       const entered = barrier();
@@ -442,6 +442,46 @@ describe('Task 8.2 房间 Host 接口', () => {
     expect(await f.send(request)).toMatchObject({ ok: false, error: { code: 'room/read-only' } });
     expect(f.ledger.get('rooms', roomId)?.configSnapshot).toEqual(before?.configSnapshot);
     expect(f.validateModel).toHaveBeenCalledTimes(1);
+  });
+
+  it('终止后保留已批准的失败记录，关闭重试入口并拒绝旧请求', async () => {
+    const f = await fixture('approval-required');
+    const { planId } = await f.approvals.submitPlan(main, rootModel, draft);
+    const [card] = await f.query<RoomApprovalView[]>({ type: 'approvals' });
+    await f.ledger.update('agents', workerId, row => ({ ...row, status: 'archived' }));
+    expect(await f.action({ type: 'approve', runId: main.runId, approvalId: card!.approvalId }))
+      .toMatchObject({ ok: false, error: { code: 'plan/invalid-tree' } });
+    unwrap(await f.action({ type: 'terminateRun', runId: main.runId }));
+    const view = await f.query<RoomReadView>({ type: 'room' });
+    expect(view.approvals[0]).toMatchObject({ status: 'approved', plan: { materializeStatus: 'failed', canRetryMaterialization: false } });
+    expect(await f.action({ type: 'retryPlanMaterialization', runId: main.runId, planId })).toMatchObject({ ok: false });
+    expect(f.ledger.list('tasks')).toEqual([]);
+    expect(f.coordinator.reconcile).not.toHaveBeenCalled();
+  });
+
+  it('仅授权用户可重试当前失败计划，重试成功后才调度一次', async () => {
+    const f = await fixture('approval-required');
+    const { planId } = await f.approvals.submitPlan(main, rootModel, draft);
+    const action = { type: 'retryPlanMaterialization', runId: main.runId, planId } as const;
+    const [card] = await f.query<RoomApprovalView[]>({ type: 'approvals' });
+    expect(await f.action(action)).toMatchObject({ ok: false });
+    await f.ledger.update('agents', workerId, row => ({ ...row, status: 'archived' }));
+    expect(await f.action({ type: 'approve', runId: main.runId, approvalId: card!.approvalId })).toMatchObject({ ok: false });
+    const view = await f.query<RoomReadView>({ type: 'room' });
+    expect(view.pendingApprovalCount).toBe(0);
+    expect(view.approvals[0]?.plan).toMatchObject({ canRetryMaterialization: true, materializeError: expect.any(String) });
+    expect(await f.send({ operation: 'action', roomId: main.roomId, action }, guest)).toMatchObject(forbidden);
+    expect(await f.action({ ...action, runId: other.runId }, other.roomId)).toMatchObject({ ok: false });
+    expect(await f.action(action)).toMatchObject({ ok: false });
+    expect(f.coordinator.reconcile).not.toHaveBeenCalled();
+    expect(f.ledger.list('tasks')).toEqual([]);
+    await f.ledger.update('agents', workerId, row => ({ ...row, status: 'active' }));
+    expect(unwrap(await f.action(action))).toEqual({ planId, materializeStatus: 'completed' });
+    expect(await f.action(action)).toMatchObject({ ok: false });
+    expect(f.coordinator.reconcile).toHaveBeenCalledExactlyOnceWith(main);
+    expect(f.ledger.list('tasks')).toHaveLength(2);
+    expect(f.ledger.list('approvals')).toHaveLength(1);
+    expect((await f.query<RoomReadView>({ type: 'room' })).approvals[0]?.plan?.canRetryMaterialization).toBe(false);
   });
 
   it('展示待批计划与物化进度，在第二笔提交后只刷新一次完整任务树', async () => {

@@ -34,7 +34,17 @@ export class RoomClient {
   }
 
   async action<Action extends RoomAction>(action: Action): Promise<ActionResult<Action>> {
-    const result = await this.request<ActionResult<Action>>({ operation: 'action', action });
+    let result: ActionResult<Action>;
+    try {
+      result = await this.request<ActionResult<Action>>({ operation: 'action', action });
+    } catch (error) {
+      // 任务树复核失败时，审批决定和失败原因已经提交。
+      if (error instanceof RoomClientError && error.code === 'plan/invalid-tree' &&
+          (action.type === 'approve' || action.type === 'retryPlanMaterialization')) {
+        for (const listener of this.listeners) listener();
+      }
+      throw error;
+    }
     for (const listener of this.listeners) listener();
     return result;
   }

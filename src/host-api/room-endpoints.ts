@@ -84,6 +84,7 @@ const actionSchema = z.discriminatedUnion('type', [
   }) }),
   z.strictObject({ type: z.literal('exitGate'), agentId: id, exitGate }),
   z.strictObject({ type: z.enum(['approve', 'reject']), runId: id, approvalId: id, comment: z.string().max(65536).optional() }),
+  z.strictObject({ type: z.literal('retryPlanMaterialization'), runId: id, planId: id }),
   z.strictObject({ type: z.enum(['openReport', 'markReportRead']), reportId: id }),
   z.strictObject({ type: z.literal('recover'), runId: id, action: recovery }),
   z.strictObject({ type: z.literal('terminateRun'), runId: id }),

@@ -19,10 +19,13 @@ export function ApprovalsTab(props: ApprovalProps) {
   const sorted = [...props.room.approvals].sort((a, b) => a.createdAt - b.createdAt || a.approvalId.localeCompare(b.approvalId));
   const materializing = (card: RoomApprovalView) => card.status === 'approved' && card.plan?.materializeStatus === 'running';
   const pending = sorted.filter(card => card.status === 'pending' || materializing(card));
-  const history = sorted.filter(card => card.status !== 'pending' && !materializing(card)).reverse();
+  const failed = sorted.filter(card => card.plan?.canRetryMaterialization);
+  const history = sorted.filter(card => card.status !== 'pending' && !materializing(card) && !card.plan?.canRetryMaterialization).reverse();
   return <section className="room-drawer-approvals">
     <h4>{t('待审批')} {props.room.pendingApprovalCount}</h4>
     {pending.length ? pending.map(card => <ApprovalCard key={card.approvalId} {...props} card={card} />) : <p>{t('暂无待审批')}</p>}
+    {failed.length > 0 && <h4>{t('待重试的计划')}</h4>}
+    {failed.map(card => <ApprovalCard key={card.approvalId} {...props} card={card} />)}
     {history.length > 0 && <details>
       <summary>{t('审批历史')} ({history.length})</summary>
       {history.map(card => <ApprovalCard key={card.approvalId} {...props} card={card} />)}
@@ -54,6 +57,10 @@ function ApprovalCard({ card, ...props }: ApprovalProps & { card: RoomApprovalVi
     {!isPlan && <NodeContent card={card} {...props} />}
     {card.comment && <p>{t('审批意见')} · {card.comment}</p>}
     {card.decidedAt !== undefined && <p>{t('决策时间')} · {new Date(card.decidedAt).toLocaleString()}{card.decidedBy && ` · ${card.decidedBy}`}</p>}
+    {!props.readOnly && card.plan?.canRetryMaterialization && <button type="button" disabled={busy}
+      onClick={() => void perform(() => props.client.action({ type: 'retryPlanMaterialization', runId: card.runId, planId: card.subjectId }))}>
+      {t('重试创建任务')}
+    </button>}
     {allowed && <div className="room-drawer-form">
       <label>{t('审批意见')} <textarea value={comment} onChange={event => setComment(event.target.value)} disabled={busy} /></label>
       <button type="button" disabled={busy} onClick={() => decide('approve')}>{t('批准')}</button>
@@ -71,7 +78,7 @@ function PlanContent({ plan, room, openExecution }: ApprovalProps & { plan: Room
   const nodes = draft.filter((task): task is JsonObject & { title: string; localId: string } =>
     typeof task.title === 'string' && typeof task.localId === 'string');
   const ids = new Set(nodes.map(task => task.localId));
-  const estimated = plan.content.estimatedBudget ?? plan.content.estimatedTokens;
+  const estimated = plan.estimatedBudget ?? plan.content.estimatedBudget ?? plan.content.estimatedTokens;
 
   function branch(task: typeof nodes[number]) {
     const children = nodes.filter(child => child.parentLocalId === task.localId);
@@ -97,8 +104,9 @@ function PlanContent({ plan, room, openExecution }: ApprovalProps & { plan: Room
 
   return <>
     <p>{t('计划版本')} {plan.planVersion} · {plan.summary}</p>
-    {(typeof estimated === 'number' || typeof estimated === 'string') && <p>{t('预估预算')} · {estimated}</p>}
-    {plan.materializeStatus === 'failed' && <p role="alert">{t('任务创建失败')}</p>}
+    <p>{t('预估预算')} · {typeof estimated === 'number' ? `${estimated.toLocaleString()} tokens`
+      : typeof estimated === 'string' ? estimated : t('历史样本不足，暂无法估算')}</p>
+    {plan.materializeStatus === 'failed' && <p role="alert">{t('任务创建失败')}{plan.materializeError && ` · ${plan.materializeError}`}</p>}
     <ul>{nodes.filter(task => typeof task.parentLocalId !== 'string' || !ids.has(task.parentLocalId)).map(branch)}</ul>
   </>;
 }

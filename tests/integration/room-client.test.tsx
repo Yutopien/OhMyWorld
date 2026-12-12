@@ -230,6 +230,40 @@ describe('Web 房间使用受控 Host 契约', () => {
     expect(screen.getByText('请补验收条件', { exact: false })).toBeTruthy();
   });
 
+  it('批准已提交但任务复核失败时立即通知界面刷新，并保留错误码', async () => {
+    const client = new RoomClient('room', async () => new Response(JSON.stringify({ ok: false,
+      error: { code: 'plan/invalid-tree', message: '负责人不可用' } })));
+    const refresh = vi.fn();
+    const unsubscribe = client.subscribe(refresh);
+    await expect(client.action({ type: 'approve', approvalId: 'card', runId: 'run' })).rejects.toMatchObject({ code: 'plan/invalid-tree' });
+    expect(refresh).toHaveBeenCalledTimes(1);
+    unsubscribe();
+  });
+
+  it('失败计划单列重试入口，不重复审批，卡片区分估算与样本不足', async () => {
+    const plan = { planId: 'plan', runId: 'run', planVersion: 1, status: 'approved', materializeStatus: 'failed',
+      summary: '待恢复', digest: 'digest', submittedBy: root.agentId, createdAt: 1, submittedAt: 1, content: {},
+      publishedTaskIds: [], materializeError: '负责人不可用', canRetryMaterialization: true } as const;
+    const fixture = transport(room({ mode: 'supervisor', runs: [{ ...run([]), currentPlanId: plan.planId, planVersion: 1 }],
+      configSnapshot: { configVersion: 1, executionMode: 'approval-required' }, approvals: [
+      { ...pending('card', 1), subjectId: plan.planId, status: 'approved', plan },
+      { ...pending('past', 2), status: 'approved', plan: { ...plan, planId: 'past', estimatedBudget: 152, canRetryMaterialization: false } },
+    ] }), state => ({ ...state, approvals: [] }));
+    const board = await openTab(fixture.client, '任务板');
+    expect(board.getByRole('alert').textContent).toContain('在审批页查看原因并重试');
+    expect(board.queryByText(/请先批准/)).toBeNull();
+    fireEvent.click(screen.getByRole('tab', { name: '审批' }));
+    const panel = within(screen.getByRole('tabpanel'));
+    expect(panel.getByText('待重试的计划')).toBeTruthy();
+    expect(panel.getByText(/历史样本不足/)).toBeTruthy();
+    expect(panel.queryByRole('button', { name: '批准' })).toBeNull();
+    fireEvent.click(panel.getByText(/审批历史/));
+    expect(panel.getByText(/152 tokens/)).toBeTruthy();
+    fireEvent.click(panel.getByRole('button', { name: '重试创建任务' }));
+    await waitFor(() => expect(panel.queryByText('待重试的计划')).toBeNull());
+    expect(fixture.recorded).toEqual([{ type: 'retryPlanMaterialization', runId: 'run', planId: 'plan' }]);
+  });
+
   it('计划物化中只显示进度，旧驳回仍可从历史查看', async () => {
     const fixture = transport(room({ approvals: [
       { ...pending('new', 3), status: 'approved', plan: { planId: 'new', runId: 'run', planVersion: 2,

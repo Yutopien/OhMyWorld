@@ -158,6 +158,25 @@ function nativeMessage(row: MailboxRecord) {
 }
 
 describe('Task 7.1 启动对账和用户恢复', () => {
+  it('重启续建时复核失败不阻断启动，下一次启动不自动重试', async () => {
+    const f = await fixture({ config: { executionMode: 'approval-required' } });
+    await f.ledger.transaction(tx => {
+      tx.put('runs', { ...f.run, currentPlanId: 'plan', planVersion: 1 }, 0);
+      tx.put('plans', { planId: 'plan', runId: scope.runId, status: 'approved', materializeStatus: 'running', planVersion: 1,
+        submittedBy: 'root', digest: 'digest', summary: '任务', createdAt: base, submittedAt: base, decidedAt: base,
+        content: { tasks: [{ localId: 'first', title: '准备', objective: '整理资料', execution: 'existing-member',
+          assigneeId: 'missing', acceptance: [], writeScope: [], dependsOn: [], priority: 'normal' }] } });
+    });
+    await f.recovery.startup();
+    expect(f.ledger.get('plans', 'plan')).toMatchObject({ status: 'approved', materializeStatus: 'failed' });
+    await f.ledger.put('agents', member('missing'));
+    f.setSession('missing', []);
+    await new RecoveryCoordinator(f.recoveryOptions).startup();
+    expect(f.ledger.list('audit').filter(row => row.action === 'plan/materialize-failed')).toHaveLength(1);
+    expect(f.ledger.list('tasks')).toEqual([]);
+    expect(f.ledger.get('plans', 'plan')?.materializeStatus).toBe('failed');
+  });
+
   it('模拟三个原生刷盘边界与进程中断，按补闭结果区分工具未开始和副作用未知', async () => {
     const f = await fixture();
     const patch = await readFile(new URL('../../cordis.patch.yml', import.meta.url), 'utf8');

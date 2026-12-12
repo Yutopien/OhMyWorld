@@ -376,7 +376,11 @@ function projectApprovals(data: RoomSnapshot, executions: readonly Execution[], 
       if (card.gateType === 'plan_approval') {
         const plan = plans.get(card.subjectId);
         if (plan?.runId !== card.runId) return card;
-        return { ...card, plan: { ...plan, publishedTaskIds: data.tasks.filter(task => task.planId === plan.planId).map(task => task.taskId) } };
+        const canRetryMaterialization = data.room.status === 'active' && card.status === 'approved' &&
+          plan.status === 'approved' && plan.materializeStatus === 'failed' && data.runs.some(run =>
+            run.runId === plan.runId && run.currentPlanId === plan.planId && !closedRuns.has(run.status));
+        return { ...card, plan: { ...plan, canRetryMaterialization,
+          publishedTaskIds: data.tasks.filter(task => task.planId === plan.planId).map(task => task.taskId) } };
       }
       const subject = executions.find(execution => execution.ref.runId === card.runId && (execution.ref.subjectType === 'task'
         ? execution.ref.subjectId === card.taskId : execution.ref.subjectId === card.pipelineStepId));

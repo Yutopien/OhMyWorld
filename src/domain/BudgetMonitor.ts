@@ -50,7 +50,7 @@ function subtract(total: TokenUsage, component: TokenUsage): TokenUsage {
   return remainder;
 }
 
-function totalTokens(usage: TokenUsage | undefined): number {
+export function totalTokens(usage: TokenUsage | undefined): number {
   return buckets.reduce((sum, bucket) => sum + (usage?.[bucket] ?? 0), 0);
 }
 

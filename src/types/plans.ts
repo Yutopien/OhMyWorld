@@ -17,6 +17,11 @@ export const planSchema = defineTable('planId', shape({
   submittedBy: nonblank,
   createdAt: timestamp,
   submittedAt: timestamp,
-}, { decidedAt: timestamp }));
+}, {
+  decidedAt: timestamp,
+  // 首次提交时的房间历史估算，单位为 token，不参与计划摘要或预算扣减。
+  estimatedBudget: positiveInteger,
+  materializeError: nonblank,
+}));
 
 export type PlanRecord = Infer<typeof planSchema.is>;

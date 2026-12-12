@@ -143,7 +143,7 @@ function principal(reader: LedgerReader, { room, root }: TaskContext, actor: Tas
   return { actor, id: actor.source === 'user' ? actor.userId : actor.actorId, sessionId: root.sessionId };
 }
 
-function visible(reader: LedgerReader, task: TaskRecord): boolean {
+export function isPublishedTask(reader: LedgerReader, task: TaskRecord): boolean {
   if (!task.planId) return true;
   const plan = reader.get('plans', task.planId);
   return plan?.runId === task.runId && plan.status === 'approved' && plan.materializeStatus === 'completed';
@@ -155,7 +155,7 @@ function inScope(task: TaskRecord, scope: TaskScope): boolean {
 
 function findTask(reader: LedgerReader, scope: TaskScope, taskId: string): TaskRecord | undefined {
   const task = reader.get('tasks', taskId);
-  return task && inScope(task, scope) && visible(reader, task) ? task : undefined;
+  return task && inScope(task, scope) && isPublishedTask(reader, task) ? task : undefined;
 }
 
 function assertAcyclic(start: string, readLinks: (id: string) => readonly string[] | undefined, visited = new Set<string>()): void {
@@ -243,7 +243,7 @@ export class TaskManager {
     const current = context(reader, scope);
     principal(reader, current, actor);
     const children = new Map<string | undefined, TaskRecord[]>();
-    for (const row of reader.list('tasks').filter(row => inScope(row, scope) && visible(reader, row))
+    for (const row of reader.list('tasks').filter(row => inScope(row, scope) && isPublishedTask(reader, row))
       .sort((a, b) => a.createdAt - b.createdAt || a.taskId.localeCompare(b.taskId))) {
       const siblings = children.get(row.parentTaskId) ?? [];
       siblings.push(row);

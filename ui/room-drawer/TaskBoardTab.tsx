@@ -89,13 +89,15 @@ export function TaskBoardTab(props: TaskBoardProps) {
       const tasks = run.taskTree.filter(matchesTree);
       const steps = run.pipelineSteps?.filter(matches) ?? [];
       const materializing = room.approvals.find(card => card.runId === run.runId && card.plan?.materializeStatus === 'running')?.plan;
+      const failed = room.approvals.some(card => card.runId === run.runId && card.plan?.canRetryMaterialization);
       const canWork = !props.readOnly && run.mode === 'supervisor' && !finishedRuns.includes(run.status);
       const planRequired = room.configSnapshot.executionMode === 'approval-required';
       const canCreate = canWork && (!planRequired || (run.currentPlanId !== undefined && run.tasks.length > 0));
       return <article key={run.runId} className="room-drawer-run">
         <h4>{t('运行')} · {run.runId}</h4>
         {materializing && <p role="status">{t('正在创建任务')} · {t('计划版本')} {materializing.planVersion}</p>}
-        {canWork && planRequired && !canCreate && !materializing && <p>{t('请先批准计划并等待任务创建完成')}</p>}
+        {failed && <p role="alert">{t('计划已批准，任务创建失败。请在审批页查看原因并重试。')}</p>}
+        {canWork && planRequired && !canCreate && !materializing && !failed && <p>{t('请先批准计划并等待任务创建完成')}</p>}
         {canCreate && creating !== run.runId && <button type="button" onClick={() => setCreating(run.runId)}>{t('新建任务')}</button>}
         {canCreate && creating === run.runId && <TaskCreateForm {...props} run={run} close={() => setCreating(undefined)} />}
         {tasks.length > 0 && <ul>{tasks.map(task => branch(task, run))}</ul>}
@@ -104,7 +106,7 @@ export function TaskBoardTab(props: TaskBoardProps) {
             {step.definition && <p>{t('验收条件')} · {step.definition.completionCriteria}</p>}
           </ExecutionCard>
         </li>)}</ol>}
-        {!materializing && tasks.length === 0 && steps.length === 0 && <p>{t('暂无符合条件的任务或工序')}</p>}
+        {!materializing && !failed && tasks.length === 0 && steps.length === 0 && <p>{t('暂无符合条件的任务或工序')}</p>}
       </article>;
     })}
     {!runs.length && <p>{t('暂无运行')}</p>}

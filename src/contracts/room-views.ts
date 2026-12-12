@@ -139,6 +139,7 @@ export type RoomNodeEdgeView = {
 
 export type RoomPlanView = Readonly<PlanRecord> & {
   readonly publishedTaskIds: readonly string[];
+  readonly canRetryMaterialization?: boolean;
 };
 
 export type RoomApprovalView = Readonly<ApprovalRecord> & {

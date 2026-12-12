@@ -76,7 +76,7 @@ export interface RoomUserServices {
   ledger: Pick<RunLedger, 'transaction'>;
   tasks: Pick<TaskManager, 'createTask' | 'updateTask' | 'rework'>;
   members: Pick<MemberManager, 'create' | 'remove' | 'updateConfig'>;
-  approvals: Pick<ApprovalManager, 'decide'>;
+  approvals: Pick<ApprovalManager, 'decide' | 'retryPlanMaterialization'>;
   reports: Pick<RoomMessageBus, 'readReport'>;
   coordinator: Pick<RunCoordinator, 'startPipeline' | 'onApprovalDecided' | 'reconcile' | 'releaseTemporary'>;
   roundtableScheduling?: { decide(roomId: string, userId: string, decision: 'continue' | 'finish'): Promise<boolean> };
@@ -87,7 +87,7 @@ export interface RoomUserServices {
 }
 
 export type RoomBusinessAction = Extract<RoomAction, { type: 'rename' | 'display' | 'settings' | 'createTask' | 'updateTask' |
-  'rework' | 'createMember' | 'removeMember' | 'configureMember' | 'exitGate' | 'approve' | 'reject' | 'openReport' |
+  'rework' | 'createMember' | 'removeMember' | 'configureMember' | 'exitGate' | 'approve' | 'reject' | 'retryPlanMaterialization' | 'openReport' |
   'markReportRead' | 'chat' | 'steer' | 'startPipeline' | 'roundtableDecision' }>;
 
 export interface RoomOperationsOptions {
@@ -367,6 +367,12 @@ export class RoomOperations {
       case 'configureMember': {
         const configured = await users.members.updateConfig(roomId, memberActor, action.agentId, action.input);
         return { agentId: configured.agentId, status: configured.status };
+      }
+      case 'retryPlanMaterialization': {
+        const scope = { roomId, runId: action.runId };
+        const plan = await users.approvals.retryPlanMaterialization(scope, actor, action.planId);
+        await users.coordinator.reconcile(scope);
+        return { planId: plan.planId, materializeStatus: plan.materializeStatus };
       }
       case 'approve':
       case 'reject': {

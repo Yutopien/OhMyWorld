@@ -184,11 +184,42 @@ function expectPublished(s: Pick<Services, 'readPlan'>, planId: string, version:
 }
 
 describe('Task 5.3 计划批准与任务树发布', () => {
+  it.each([[0, true], [100, false], [Number.MAX_SAFE_INTEGER, true]] as const)(
+    '用量为 %s、是否有完成样本为 %s 时省略无效估算', async (used, hasSample) => {
+      const s = await setup();
+      await s.ledger.update('rooms', scope.roomId, row => ({ ...row, tokenUsage: {
+        uncachedInputTokens: used, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0,
+      } }));
+      if (hasSample) await s.seedTasks(task('done', { status: 'completed' }));
+      const { planId } = await submit(s);
+      expect(s.ledger.get('plans', planId)).not.toHaveProperty('estimatedBudget');
+    },
+  );
+
+  it('按本房间四桶用量和已发布的完成任务估算，重放沿用原值，拒绝客户端报价', async () => {
+    const s = await setup();
+    const tokenUsage = { uncachedInputTokens: 11, cacheReadTokens: 20, cacheWriteTokens: 30, outputTokens: 40 };
+    await s.ledger.update('rooms', scope.roomId, row => ({ ...row, tokenUsage }));
+    await s.seedTasks(task('a', { status: 'completed' }), task('b', { status: 'completed' }), task('pending'),
+      task('foreign', { status: 'completed', roomId: 'other' }),
+      task('hidden', { status: 'completed', planId: 'not-published', planVersion: 1, planLocalId: 'hidden' }));
+    await expect(s.manager.submitPlan(scope, supervisor, { ...draft, estimatedBudget: 1 }))
+      .rejects.toMatchObject({ code: 'plan/invalid-tree' });
+    const { planId } = await submit(s);
+    const plan = s.ledger.get('plans', planId)!;
+    expect(plan.estimatedBudget).toBe(152);
+    expect(plan.content).not.toHaveProperty('estimatedBudget');
+    await s.ledger.update('rooms', scope.roomId, row => ({ ...row, tokenUsage: { ...tokenUsage, outputTokens: 1000 } }));
+    expect(await submit(s)).toMatchObject({ planId, replay: true });
+    expect(s.ledger.get('plans', planId)).toEqual(plan);
+  });
+
   it('待批时只公开草案，先提交用户决定，再一次公开完整任务树及其关系', async () => {
     const s = await setup();
     const membersBefore = s.ledger.list('agents');
     const { planId, planVersion, approvalId } = await submit(s);
     const submitted = s.readPlan(planId);
+    expect(submitted.plan?.estimatedBudget).toBeUndefined();
     expect(submitted).toMatchObject({
       plan: { status: 'submitted', materializeStatus: 'pending', summary: draft.summary, content: { tasks: expect.arrayContaining([
         expect.objectContaining({ localId: 'review', parentLocalId: 'prepare', dependsOn: ['prepare'] }),
@@ -293,6 +324,14 @@ describe('Task 5.3 计划批准与任务树发布', () => {
       card: { status: 'approved' }, tree: [], rows: [], mail: [] });
     await s.ledger.put('rooms', room);
     await s.manager.materializePlan(scope, planId);
+    await s.manager.decide(scope, user, { approvalId, decision: 'approve' });
+    expect(s.readPlan(planId)).toMatchObject({ plan: { materializeStatus: 'failed', materializeError: expect.any(String) }, rows: [] });
+    await expect(s.manager.retryPlanMaterialization(scope, supervisor, planId)).rejects.toMatchObject({ code: 'approval/forbidden' });
+    const retries = await Promise.allSettled([s.manager.retryPlanMaterialization(scope, user, planId),
+      s.manager.retryPlanMaterialization(scope, user, planId)]);
+    expect(retries.filter(item => item.status === 'fulfilled')).toHaveLength(1);
+    expect(s.ledger.list('audit').filter(row => row.action === 'plan/materialize-retry')).toMatchObject([{ actorId: user.userId }]);
+    expect(s.ledger.get('plans', planId)).not.toHaveProperty('materializeError');
     expectPublished(s, planId, planVersion);
   });
 
@@ -306,6 +345,7 @@ describe('Task 5.3 计划批准与任务树发布', () => {
     expect(decision).toMatchObject({ approvalId, status: 'approved' });
     expect(s.readPlan(planId)).toMatchObject({ plan: { status: 'approved', materializeStatus: 'failed' },
       run: { currentPlanId: planId, status: 'cancelled', activeGateCount: 0 }, card: decision, tree: [], rows: [], mail: [] });
+    await expect(s.manager.retryPlanMaterialization(scope, user, planId)).rejects.toMatchObject({ code: 'approval/conflict' });
     await expect(s.manager.decide(scope, user, { approvalId, decision: 'approve' })).resolves.toEqual(decision);
     expect(s.ledger.list('audit').filter(row => row.action === 'approval/approved')).toHaveLength(1);
   });
@@ -345,6 +385,18 @@ describe('Task 5.3 计划批准与任务树发布', () => {
 });
 
 describe('Task 5.3 节点交接审批', () => {
+  it('旧配置不能漏掉真实下游，也不能把其他任务纳入审批', async () => {
+    const s = await setup('autonomous');
+    await s.ledger.update('agents', 'writer', row => ({ ...row, exitGateConfig: { downstreamRefs: ['a', 'other'] } }));
+    await s.seedTasks(task('source', { status: 'running', claimedTurn: turn }), task('a', { dependsOn: ['source'] }),
+      task('b', { dependsOn: ['source'] }), task('other'));
+    await s.writer.writeNodeResult(scope, model('writer'), result('source'));
+    const card = await nodeCard(s, 'source');
+    expect([...card.downstreamRefs].sort()).toEqual(['a', 'b']);
+    for (const id of ['a', 'b']) expect(s.ledger.get('tasks', id)?.blockedByApprovalIds).toEqual([card.approvalId]);
+    expect(s.ledger.get('tasks', 'other')?.status).toBe('pending');
+  });
+
   it('只接受当前执行的有效产物，结果、检查点、审批及下游阻塞同时提交，重启重报仍只有一张卡', async () => {
     const s = await setup('autonomous');
     await s.seedTasks(task('upstream', { status: 'running', claimedTurn: turn, attempt: 2 }),

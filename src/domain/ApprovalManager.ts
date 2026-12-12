@@ -7,7 +7,8 @@ import type { ApprovalRecord, JsonObject, PlanRecord, RunRecord } from '../types
 import { ArtifactValidationError } from './ArtifactValidator';
 import { CompletionWriter } from './CompletionWriter';
 import type { NodeApprovalFacts } from './CompletionWriter';
-import { ExecutionGraph, TaskError, executionDigest, executionState } from './TaskManager';
+import { totalTokens } from './BudgetMonitor';
+import { ExecutionGraph, TaskError, executionDigest, executionState, isPublishedTask } from './TaskManager';
 import type { ExecutionSubject, TaskActor, TaskManager, TaskScope } from './TaskManager';
 
 const planInput = z.strictObject({ summary: z.string().trim().min(1), tasks: z.unknown() });
@@ -121,7 +122,12 @@ export class ApprovalManager {
         const planId = this.newId();
         const planVersion = run.planVersion + 1;
         if (!Number.isSafeInteger(planVersion)) throw new ApprovalError('plan/version-conflict', '计划版本超出有效范围');
+        const used = totalTokens(room.tokenUsage);
+        const completed = used > 0 ? tx.list('tasks').filter(task => task.roomId === room.roomId &&
+          task.status === 'completed' && isPublishedTask(tx, task)).length : 0;
+        const estimate = completed ? Math.ceil(used * tasks.length / completed) : 0;
         const plan: PlanRecord = { planId, runId: run.runId, planVersion, summary, content, digest, submittedBy: submitterId,
+          ...(estimate > 0 && Number.isSafeInteger(estimate) ? { estimatedBudget: estimate } : {}),
           status: 'submitted', materializeStatus: 'pending', createdAt: at, submittedAt: at };
         const approval: ApprovalRecord = { approvalId: this.newId(), ...target, gateType: 'plan_approval', subjectType: 'plan',
           subjectId: planId, outputDigest: digest, downstreamRefs: [], status: 'pending', requestedBy: submitterId, createdAt: at };
@@ -178,43 +184,58 @@ export class ApprovalManager {
       return next;
     });
     if (approval.gateType === 'plan_approval' && approval.status === 'approved') {
-      await this.publishPlan(target, approval.subjectId, true);
+      await this.publishPlan(target, approval.subjectId, { source: 'decision' });
     }
     return approval;
   }
 
-  /** 在一次可补齐的账本提交中发布完整任务树，支持按计划编号重试。 */
+  /** 重启只续建中断的 running，已记录的业务失败等待用户处理。 */
   materializePlan(scope: TaskScope, planId: string): Promise<PlanRecord> {
-    return this.publishPlan({ ...scope }, planId, false);
+    return this.publishPlan({ ...scope }, planId, { source: 'recovery' });
   }
 
-  private async publishPlan(target: TaskScope, planId: string, decisionCommitted: boolean): Promise<PlanRecord> {
+  async retryPlanMaterialization(scope: TaskScope, actor: TaskActor, planId: string): Promise<PlanRecord> {
+    if (actor.source !== 'user') throw new ApprovalError('approval/forbidden', '仅用户可重试计划任务创建');
+    return this.publishPlan({ ...scope }, planId, actor);
+  }
+
+  private async publishPlan(target: TaskScope, planId: string,
+    request: { source: 'decision' | 'recovery' } | { source: 'user'; userId: string }): Promise<PlanRecord> {
     const result = await this.deps.ledger.transaction(tx => {
       const graph = new ExecutionGraph(tx, target);
       const plan = tx.get('plans', planId);
       if (plan?.runId !== target.runId || plan.status !== 'approved') {
         throw new ApprovalError('approval/conflict', '计划未经批准或不属于当前运行');
       }
-      if (plan.materializeStatus === 'completed') return { plan };
+      if (request.source !== 'user' && plan.materializeStatus !== 'running') return { plan };
       if (!graph.isOpen || graph.run.currentPlanId !== planId) {
-        if (decisionCommitted) return { plan };
+        if (request.source === 'decision') return { plan };
         throw new ApprovalError('approval/conflict', '计划已无法发布');
       }
+      if (request.source === 'user' && plan.materializeStatus !== 'failed') {
+        throw new ApprovalError('approval/conflict', '仅任务创建失败的计划可重试');
+      }
       const at = this.now();
+      if (request.source === 'user') {
+        tx.put('audit', { auditId: this.newId(), roomId: target.roomId, actorId: request.userId, action: 'plan/materialize-retry',
+          targetType: 'plan', targetId: planId, createdAt: at, detail: { runId: target.runId, planVersion: plan.planVersion } }, 'missing');
+      }
       const drafts = this.reviewMaterialization(tx, target, plan);
       if (drafts instanceof ApprovalError) {
-        tx.put('plans', { ...plan, materializeStatus: 'failed' }, plan.planVersion);
+        const failed = tx.put('plans', { ...plan, materializeStatus: 'failed', materializeError: drafts.message }, plan.planVersion);
         tx.put('audit', { auditId: this.newId(), roomId: target.roomId, actorId: 'orchestrator', action: 'plan/materialize-failed',
           targetType: 'plan', targetId: planId, createdAt: at, detail: { runId: target.runId, reason: drafts.message } }, 'missing');
-        return { error: drafts };
+        // 已持久化的业务失败不应中断其它房间的启动对账。存储异常仍向上传递。
+        return request.source === 'recovery' ? { plan: failed } : { error: drafts };
       }
-      if (plan.materializeStatus !== 'running') tx.put('plans', { ...plan, materializeStatus: 'running' }, plan.planVersion);
+      const { materializeError: _previousError, ...clean } = plan;
+      if (plan.materializeStatus !== 'running') tx.put('plans', { ...clean, materializeStatus: 'running' }, plan.planVersion);
       const priorIds = new Map(tx.list('tasks').filter(row => row.runId === target.runId && row.roomId === target.roomId && row.planId === planId)
         .map(row => [row.planLocalId, row.taskId]));
       const ids = new Map(drafts.map(({ localId }) => [localId, priorIds.get(localId) ?? executionDigest(['plan-task', planId, localId])]));
       for (const { localId } of drafts) this.deps.tasks.writeApprovedTask(tx, target, plan.planId, localId, ids);
       // 全树与发布标记同提交，现有任务查询和后续调度可在一次刷新中看到完整结果。
-      const published = tx.put('plans', { ...plan, materializeStatus: 'completed' }, plan.planVersion);
+      const published = tx.put('plans', { ...clean, materializeStatus: 'completed' }, plan.planVersion);
       this.refreshProgress(tx, target, at);
       return { plan: published };
     });
@@ -230,6 +251,7 @@ export class ApprovalManager {
     if (!graph.isOpen || !source || source.type !== facts.subjectType || source.row.status !== 'completed' ||
         source.row.completionSource !== 'node_result' || source.row.attempt !== facts.attempt || source.row.outputDigest !== facts.outputDigest ||
         graph.assignee(source) !== facts.agentId || agent?.roomId !== graph.room.roomId || agent.status !== 'active' || agent.exitGate !== 'user') return;
+    // 旧 exitGateConfig.downstreamRefs 不得增删实际的交接对象。
     const downstream = graph.downstream(source);
     const nextNode = graph.nextStepNode(source);
     if (downstream.length === 0 && nextNode === undefined) return;
