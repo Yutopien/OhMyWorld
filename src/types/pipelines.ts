@@ -17,7 +17,7 @@ const pipelineNode = shape({
 });
 export type PipelineNode = Infer<typeof pipelineNode>;
 
-// 节点引用关系和单链规则由上层校验，这里只检查持久化的数据形状。
+// 节点引用关系、弱连通 DAG 与返工祖先规则由上层校验，这里只检查持久化的数据形状。
 const pipelineDefinitionFields = {
   nodes: listOf(pipelineNode),
   edges: listOf(shape({ from: nonblank, to: nonblank })),

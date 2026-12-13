@@ -1,3 +1,4 @@
+import { pipelineInputs } from './pipeline-inputs';
 import { createHash, randomUUID } from 'node:crypto';
 import { eligibleTarget } from '../bus';
 import type { RoomDeliverySignal, RoomPublishReceipt, RoomPublishRequest } from '../bus';
@@ -7,7 +8,7 @@ import type { TaskManager, TaskScope } from '../domain';
 import { transitionApproval, transitionCheckpoint, transitionRun, transitionTask } from '../state-machines';
 import type { TaskState, TaskStatus } from '../state-machines';
 import type { LedgerReader, RunLedger } from '../storage';
-import { TopologyEngine, toTopologyPipeline, validatePipeline } from '../topology';
+import { TopologyEngine, pipelineCandidates, toTopologyPipeline, validatePipeline } from '../topology';
 import type {
   TopologyAgent, TopologyApproval, TopologyContext, TopologyReport, TopologyStep, TopologyTask,
 } from '../topology';
@@ -201,10 +202,10 @@ export class RunCoordinator {
     this.replyReminderMs = options.replyReminderMs ?? REPLY_REMINDER_MS;
   }
 
-  /** 建立顺序流水线运行：参数、房间定义、首工序与全部工序行一次写入。 */
+  /** 按拓扑顺序一次写入所有工序，首工序字段仅供旧客户端定位。 */
   async startPipeline(input: StartPipelineInput): Promise<StartPipelineReceipt> {
     const room = this.options.ledger.get('rooms', input.roomId);
-    if (!room || room.mode !== 'pipeline') throw new Error('房间不存在或不是顺序流水线模式');
+    if (!room || room.mode !== 'pipeline') throw new Error('房间不存在或不是流水线模式');
     const pipeline = this.options.ledger.get('pipelines', input.pipelineId);
     if (pipeline?.roomId !== room.roomId) throw new Error('流水线定义不属于当前房间');
     const order = validatePipeline(toTopologyPipeline(pipeline));
@@ -238,7 +239,7 @@ export class RunCoordinator {
     return { runId: input.runId, firstStepId, stepRunIds: [...stepIds.values()] };
   }
 
-  /** 核对已提交事实并派发全部可执行任务或下一道工序。 */
+  /** 核对已提交事实并派发全部可执行任务或工序。 */
   reconcile(scope: TaskScope): Promise<ReconcileSummary> {
     return this.withSchedulingLock(scope.roomId, async () => {
       const snapshot = this.snapshot(scope);
@@ -329,8 +330,18 @@ export class RunCoordinator {
             eligibleTarget(this.options.ledger, scope.roomId, agent.agentId)?.status !== 'active')) continue;
       if (subject.row.status !== 'assigned' && subject.row.status !== 'ready') continue;
       const at = this.now();
-      await this.options.ledger.transaction(tx => this.claimSubject(tx, scope, agent, subject, turn, at));
-      claimed.push(subject.type === 'task' ? subject.row.taskId : subject.row.stepRunId);
+      const accepted = await this.options.ledger.transaction(tx => {
+        if (subject.type === 'pipeline_step') {
+          const graph = new ExecutionGraph(tx, scope);
+          const current = graph.get(subject.row.stepRunId);
+          if (!graph.isOpen || !current || current.row.attempt !== subject.row.attempt ||
+              !['assigned', 'ready'].includes(current.row.status) || graph.assignee(current) !== agent.agentId ||
+              graph.hasConcurrentStep(current) || !graph.dependenciesReleased(current)) return false;
+        }
+        this.claimSubject(tx, scope, agent, subject, turn, at);
+        return true;
+      });
+      if (accepted) claimed.push(taskId);
     }
     const resumed = await this.resolveReplies(snapshot, agent, turn, rows);
     if (claimed.length > 0 || resumed.length > 0) await this.reconcile(scope);
@@ -609,16 +620,25 @@ export class RunCoordinator {
     const snapshot = this.snapshot(scope);
     if (!snapshot) return { kind: 'skipped' };
     const ledger = this.options.ledger;
+    if (subject.type === 'pipeline_step') {
+      // 同批中前一个 publish 可能经过异步投递，重新核对运行、当前轮次及所有分支。
+      if (snapshot.room.status !== 'active' || !['pending', 'running', 'waiting_approval'].includes(snapshot.run.status) ||
+          fresh.row.attempt !== subject.row.attempt || !this.selectCandidates(snapshot).some(item =>
+            item.type === 'pipeline_step' && item.row.stepRunId === subject.row.stepRunId)) return { kind: 'skipped' };
+    }
     // 旧账本没有产物索引，继续沿用原交接规则。只对当前依赖版本复核归档及内容对象。
     const dependencies = dependencyIds(fresh, snapshot);
     if (dependencies.length) {
       const registered = ledger.list('artifacts').filter(row => row.roomId === scope.roomId && row.runId === scope.runId &&
         dependencies.includes(row.subjectId) && row.subjectType === fresh.type);
-      if (registered.length) {
+      if (registered.length || fresh.type === 'pipeline_step') {
         const graph = new ExecutionGraph(ledger, scope);
         for (const id of dependencies) {
           const prior = graph.get(id);
-          if (!prior || prior.row.status !== 'completed' || !registered.some(row => row.subjectId === id && row.attempt === prior.row.attempt)) continue;
+          if (!prior || prior.row.status !== 'completed') continue;
+          // 只有清单、没有文件的工序不会产生文件索引，也必须在合流前验证归档。
+          const archived = prior.type === 'pipeline_step' && prior.row.outputRef?.includes('/history/pipeline_step/');
+          if (!archived && !registered.some(row => row.subjectId === id && row.attempt === prior.row.attempt)) continue;
           if (!verifyArchivedOutput(graph, prior)) {
             await this.markDispatchReview(scope, fresh, 'artifact_integrity');
             return { kind: 'unavailable' };
@@ -684,14 +704,14 @@ export class RunCoordinator {
     const stepId = subject.row.stepRunId;
     const objective = typeof subject.node.outputContract.objective === 'string'
       ? subject.node.outputContract.objective : `执行工序 ${subject.node.nodeId}`;
-    const dependencies = dependencyIds(subject, snapshot);
-    const upstreamManifest = snapshot.steps.find(step => dependencies.includes(step.stepRunId))?.outputRef;
+    const inputs = pipelineInputs(snapshot.pipeline!, snapshot.steps, subject.node.nodeId);
+    const upstream = inputs.multiple ? { upstreamManifests: inputs.refs } : { upstreamManifest: inputs.refs[0] };
     const manifest = `${artifactDirectory(scope.runId, stepId, subject.node.nodeId)}/manifest.json`;
     return {
       roomId: scope.roomId, runId: scope.runId, actor: { source: 'system', actorId: 'orchestrator' },
       senderSessionId, to: agentId, kind: 'task_assign',
       content: `${objective}\n${JSON.stringify({ taskId: stepId, attempt: subject.row.attempt, nodeId: subject.node.nodeId,
-        runId: scope.runId, params: snapshot.pipelineRun?.params ?? {}, manifest, upstreamManifest })}`,
+        runId: scope.runId, params: snapshot.pipelineRun?.params ?? {}, manifest, ...upstream })}`,
       payload: {
         title: subject.node.nodeId, acceptance: [subject.node.completionCriteria], writeScope: [],
         executionAttempt: subject.row.attempt, stepRunId: stepId,
@@ -819,7 +839,7 @@ export class RunCoordinator {
         tx.put('pipeline_steps', { ...current, status: next.state.status, reviewReason });
         this.stageCheckpoint(tx, scope, subject, 'needs_review', at);
         const run = tx.get('runs', scope.runId);
-        if (run) {
+        if (run && !new ExecutionGraph(tx, scope).hasRunnableWork()) {
           const nextStatus = transitionRun(run.status, { type: 'require_review' }) ?? run.status;
           tx.put('runs', { ...run, status: nextStatus, updatedAt: at }, run.planVersion);
           const extension = tx.get('pipeline_runs', scope.runId);
@@ -1057,26 +1077,37 @@ export class RunCoordinator {
       return result;
     }
     if (snapshot.run.mode === 'pipeline' && snapshot.pipeline) {
-      const engine = new TopologyEngine('pipeline');
-      engine.init(topologyAgents(snapshot.agents), { pipeline: toTopologyPipeline(snapshot.pipeline) });
-      const decision = engine.selectNextSpeaker(this.topologyContext(snapshot));
-      if (decision.agentId !== null && decision.stepRunId !== undefined) {
-        const step = snapshot.steps.find(row => row.stepRunId === decision.stepRunId);
-        const node = step && snapshot.pipeline.nodes.find(item => item.nodeId === step.nodeId);
-        if (step && node && (step.blockedByApprovalIds?.length ?? 0) === 0) return [{ type: 'pipeline_step', row: step, node }];
+      const pipeline = snapshot.pipeline;
+      const graph = new ExecutionGraph(this.options.ledger, { roomId: snapshot.room.roomId, runId: snapshot.run.runId });
+      const effective = this.effectiveStepStatuses(snapshot);
+      const steps = snapshot.steps.map(step => ({ ...step, status: effective.get(step.stepRunId) ?? step.status }));
+      const occupied = new Set(snapshot.approvals.filter(row => row.gateType === 'node_exit' && row.status === 'pending')
+        .map(row => row.subjectId));
+      // 已指派而未发布是可恢复窗口。先为它保留成员，再按拓扑顺序选择其余工序。
+      const reserved = new Map<string, string>();
+      for (const step of steps) {
+        const agent = pipeline.agentBindings[step.nodeId];
+        if (!agent) continue;
+        if (step.status === 'running' || step.status === 'awaiting_reply') occupied.add(agent);
+        if (step.status === 'assigned') {
+          reserved.set(agent, step.stepRunId);
+          if (snapshot.mailbox.some(row => row.kind === 'task_assign' && row.taskId === step.stepRunId &&
+              row.targetId === agent && (row.payload?.executionAttempt ?? 1) === step.attempt)) occupied.add(agent);
+        }
       }
-      // 绑定成员已归档或缺失时仍要进入调度，以便写 needs_review(assignee_unavailable)。
-      const current = snapshot.pipelineRun?.currentStepId === undefined ? undefined
-        : snapshot.steps.find(step => step.stepRunId === snapshot.pipelineRun?.currentStepId);
-      const candidate = current ?? snapshot.steps.filter(step => step.status !== 'completed' && step.status !== 'skipped')
-        .sort((left, right) => left.stepRunId.localeCompare(right.stepRunId))[0];
-      if (!candidate || candidate.status === 'running' || candidate.status === 'completed' || candidate.status === 'failed' ||
-          candidate.status === 'needs_review' || candidate.status === 'cancelled' || (candidate.blockedByApprovalIds?.length ?? 0) > 0) return [];
-      const binding = snapshot.pipeline.agentBindings[candidate.nodeId];
-      const agent = snapshot.agents.find(member => member.agentId === binding);
-      if (agent !== undefined && agent.status === 'active' && agent.inRoster && agent.lifecycle === 'resident') return [];
-      const node = snapshot.pipeline.nodes.find(item => item.nodeId === candidate.nodeId);
-      return node ? [{ type: 'pipeline_step', row: candidate, node }] : [];
+      const candidates: SubjectRef[] = [];
+      for (const id of pipelineCandidates(toTopologyPipeline(pipeline), steps)) {
+        const row = snapshot.steps.find(item => item.nodeId === id);
+        const node = pipeline.nodes.find(item => item.nodeId === id);
+        const agent = pipeline.agentBindings[id];
+        if (!row || !node || !agent || occupied.has(agent) || (reserved.has(agent) && reserved.get(agent) !== row.stepRunId)) continue;
+        const subject = graph.get(row.stepRunId);
+        if (!subject || !graph.dependenciesReleased(subject)) continue;
+        // 失联的成员仍进入派发检查，由统一路径转为待核验。
+        candidates.push({ type: 'pipeline_step', row, node });
+        occupied.add(agent);
+      }
+      return candidates;
     }
     return [];
   }
@@ -1132,7 +1163,7 @@ export class RunCoordinator {
       if (status === 'completed' && step.completionSource !== 'manual') {
         const agentId = snapshot.pipeline?.agentBindings[step.nodeId];
         const agent = snapshot.agents.find(member => member.agentId === agentId);
-        if (!agent || !this.isTurnEnded(agent.sessionId, step.claimedTurn)) status = 'running';
+        if (!agent || !this.isTurnEnded(agent.sessionId, step.claimedTurn) || !this.hasStepResult(snapshot, step, agent.sessionId)) status = 'running';
       }
       statuses.set(step.stepRunId, status);
     }
@@ -1182,8 +1213,21 @@ export class RunCoordinator {
     return plan?.runId === snapshot.run.runId && plan.status === 'approved' && plan.materializeStatus === 'completed';
   }
 
+  private hasStepResult(snapshot: RunSnapshot, step: PipelineStepRecord, sessionId: string): boolean {
+    const results = snapshot.mailbox.filter(row => row.kind === 'node_result' && row.taskId === step.stepRunId && row.attempt === step.attempt);
+    if (results.length) return results.some(row => row.senderSessionId === sessionId && row.senderTurn === step.claimedTurn &&
+      row.status === 'completed' && row.payload?.outputDigest === step.outputDigest);
+    // 早期单链快照可能只保留已完成检查点。归档格式或出现过同次回执时不能走此兼容路径。
+    if (!step.outputRef || step.outputRef.includes('/history/pipeline_step/') || !step.outputDigest || !snapshot.pipeline) return false;
+    const { edges } = snapshot.pipeline;
+    if (new Set(edges.map(edge => edge.from)).size !== edges.length || new Set(edges.map(edge => edge.to)).size !== edges.length) return false;
+    return this.options.ledger.list('checkpoints').some(row => row.runId === step.runId && row.subjectType === 'pipeline_step' &&
+      row.subjectId === step.stepRunId && row.attempt === step.attempt && row.status === 'completed' &&
+      row.outputDigest === step.outputDigest && row.lastEventSeq === step.lastEventSeq);
+  }
+
   private pipelineTurnEvidence(snapshot: RunSnapshot): boolean {
-    const { pipeline, pipelineRun, steps, agents, mailbox, approvals } = snapshot;
+    const { pipeline, pipelineRun, steps, agents, approvals } = snapshot;
     return pipeline !== undefined && pipelineRun !== undefined && snapshot.room.status === 'active' &&
       steps.length === pipeline.nodes.length && !approvals.some(approval => approval.status === 'pending') && steps.every(step => {
         if (step.status === 'skipped') return true;
@@ -1191,9 +1235,7 @@ export class RunCoordinator {
         if (step.completionSource === 'manual') return true;
         const agent = agents.find(item => item.agentId === pipeline.agentBindings[step.nodeId]);
         return agent !== undefined && this.isTurnEnded(agent.sessionId, step.claimedTurn) &&
-          mailbox.some(row => row.kind === 'node_result' && row.taskId === step.stepRunId && row.attempt === step.attempt &&
-            row.senderSessionId === agent.sessionId && row.senderTurn === step.claimedTurn && row.status === 'completed' &&
-            row.payload?.outputDigest === step.outputDigest);
+          this.hasStepResult(snapshot, step, agent.sessionId);
       });
   }
 

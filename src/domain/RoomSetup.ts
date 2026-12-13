@@ -95,7 +95,7 @@ const rootRole: Record<LiveRoomMode, { name: string; role: string; rolePrompt: s
   },
   pipeline: {
     name: '流程经理', role: 'pipeline-manager',
-    rolePrompt: '协调顺序工序，跟踪产物、交接和返工。所有工序都已结算且没有待派发工作时，调用 room_finish_turn 结束本轮，避免会话长期停留在运行中。',
+    rolePrompt: '按依赖协调工序，跟踪并行分支、产物交接、汇合和返工。所有工序都已结算且没有待派发工作时，调用 room_finish_turn 结束本轮，避免会话长期停留在运行中。',
   },
 };
 const capabilityKeys = ['model', 'tools', 'skills', 'budget'] as const;
@@ -256,7 +256,7 @@ export class RoomSetup {
       validateRepository(workspace);
     }
     if (!isSelection(selection)) invalid('选用的房间模板配置无效');
-    if (selection.pipelineTemplateId !== undefined && mode !== 'pipeline') invalid('只有顺序流水线房间可选用流水线模板');
+    if (selection.pipelineTemplateId !== undefined && mode !== 'pipeline') invalid('只有流水线房间可选用流水线模板');
     if (selection.reportingStyle !== undefined && mode !== 'supervisor') invalid('只有主管-专员模式可切换主管汇报样板');
     const members = selection.organizationTemplateId === undefined ? []
       : await this.organization(workspace, selection.organizationTemplateId);
@@ -322,7 +322,7 @@ export class RoomSetup {
       invalid('须明确选择要重选的模板或汇报样板');
     }
     selection = structuredClone(selection);
-    if (selection.pipelineTemplateId && current.mode !== 'pipeline') invalid('只有顺序流水线房间可选用流水线模板');
+    if (selection.pipelineTemplateId && current.mode !== 'pipeline') invalid('只有流水线房间可选用流水线模板');
     if (selection.reportingStyle && current.mode !== 'supervisor') invalid('只有主管-专员模式可切换主管汇报样板');
     const members = selection.organizationTemplateId === undefined ? undefined
       : await this.organization(workspace, selection.organizationTemplateId);

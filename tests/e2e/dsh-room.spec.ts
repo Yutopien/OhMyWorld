@@ -68,6 +68,7 @@ function scriptedTool(request: ModelRequest, tool: string, args: object): ModelA
 }
 
 const worktreeScenario = 'commits and merges an isolated member worktree';
+const dagScenario = 'runs parallel B and C worktrees and joins only their direct outputs at D';
 
 function git(cwd: string, ...args: string[]) {
   // Do not inherit repository selectors, hooks, signing or author configuration from the developer.
@@ -77,7 +78,7 @@ function git(cwd: string, ...args: string[]) {
       GIT_TERMINAL_PROMPT: '0' } }).trim();
 }
 
-async function initializeWorktreeFixture(runtime: Runtime, workspace: string) {
+async function initializeWorktreeFixture(runtime: Runtime, workspace: string, title: string) {
   const parent = await realpath(runtime.workspace);
   const scratch = dirname(parent);
   const project = await realpath(process.cwd());
@@ -87,7 +88,7 @@ async function initializeWorktreeFixture(runtime: Runtime, workspace: string) {
     throw new Error('Worktree test requires the isolated release directory outside the project');
   }
   // Require a fresh scenario directory. Never initialize a repository in a reused workspace or through a link.
-  const scenario = createHash('sha256').update(worktreeScenario).digest('hex').slice(0, 12);
+  const scenario = createHash('sha256').update(title).digest('hex').slice(0, 12);
   expect(await realpath(runtime.env.DSH_HOME!)).toBe(join(scratch, 'dsh-home'));
   const profile = join(scratch, 'profiles', scenario);
   expect(await realpath(profile)).toBe(profile);
@@ -110,7 +111,9 @@ const test = base.extend<{ dsh: DshWeb }>({
   dsh: async ({}, use, info) => {
     const runtime: Runtime = JSON.parse(process.env.DSH_RELEASE_CONTEXT!);
     const web = new DshWeb(runtime, info.title);
-    if (info.title === worktreeScenario) await initializeWorktreeFixture(runtime, web.workspace);
+    if (info.title === worktreeScenario || info.title === dagScenario) {
+      await initializeWorktreeFixture(runtime, web.workspace, info.title);
+    }
     try {
       await web.start();
       await use(web);
@@ -884,4 +887,131 @@ test(worktreeScenario, async ({ page, dsh }) => {
   expect(git(root, 'merge-base', 'HEAD', commit)).toBe(commit);
   expect(await readFile(join(root, file), 'utf8')).toBe(contents);
   expect(git(root, 'show', `HEAD:${file}`)).toBe(contents);
+});
+
+test(dagScenario, async ({ page, dsh }) => {
+  test.setTimeout(240_000);
+  const id = await createRoom(page, dsh, '发布验收：并行工序汇聚', 'pipeline', { gitWorktrees: true });
+  const nodes = ['A', 'B', 'C', 'D'];
+  const members = new Map<string, string>();
+  for (const node of nodes) {
+    const member = await addMember(page, id, `工序 ${node}`, `E2E_DAG_MEMBER_${node}`, 'read\nwrite\nnode_result');
+    members.set(node, member.agentId);
+  }
+  const root = await realpath(dsh.workspace);
+  const trees = new Map<string, string>();
+  for (const [node, agentId] of members) {
+    const { directory } = await host<{ directory: string }>(page, { operation: 'query', roomId: id, query: { type: 'inspectTree', agentId } });
+    const tree = await realpath(directory);
+    expect(dirname(tree)).toBe(dirname(root));
+    expect(basename(tree)).toMatch(/^\.dsh-worktree-/);
+    expect(await realpath(git(tree, 'rev-parse', '--path-format=absolute', '--git-common-dir'))).toBe(join(root, '.git'));
+    trees.set(node, tree);
+  }
+  expect(new Set(trees.values()).size).toBe(4);
+
+  const openSettings = () => room(page).getByRole('button', { name: '房间设置', exact: true }).click();
+  await openSettings();
+  const settings = room(page).locator('.rm-pipeline-settings');
+  const add = settings.getByRole('button', { name: '添加工序', exact: true });
+  for (let n = 0; n < nodes.length; n++) await add.click();
+  const steps = settings.locator('form').first().locator('details');
+  for (const [index, node] of nodes.entries()) {
+    const step = steps.nth(index);
+    await step.locator('summary').click();
+    await step.getByLabel('工序编号').fill(node);
+    await step.getByLabel(/^绑定成员/).selectOption(members.get(node)!);
+    await step.getByLabel('输入契约（JSON）').fill(JSON.stringify({ source: node === 'A' ? 'parameters' : 'upstreamManifests' }));
+    await step.getByLabel('输出契约（JSON）').fill(JSON.stringify({ objective: `DAG output ${node}` }));
+    await step.getByLabel('完成判定').fill('读取所有直接上游文件，写入实际文件并提交清单');
+  }
+  await steps.nth(2).getByLabel('上游工序 B', { exact: true }).uncheck();
+  await steps.nth(2).getByLabel('上游工序 A', { exact: true }).check();
+  await steps.nth(3).getByLabel('上游工序 B', { exact: true }).check();
+  await settings.getByRole('button', { name: '保存流水线定义', exact: true }).click();
+  await expect.poll(async () => (await queryRoom(page, id)).pipelines[0]?.edges).toEqual([
+    { from: 'A', to: 'B' }, { from: 'A', to: 'C' }, { from: 'B', to: 'D' }, { from: 'C', to: 'D' },
+  ]);
+
+  // Hold both real model requests at entry, then hold C's result until B has committed its output.
+  let releaseBranches!: () => void;
+  let releaseJoin!: () => void;
+  const branches = new Promise<void>(resolve => { releaseBranches = resolve; });
+  const joinGate = new Promise<void>(resolve => { releaseJoin = resolve; });
+  const started = new Set<string>();
+  const completed: string[] = [];
+  const evidence = (node: string) => `DAG evidence generated by ${node}`;
+  const pipeline = async () => (await queryRoom(page, id)).runs.find(run => run.pipelineRun);
+  dsh.script = async request => {
+    const system = request.messages.filter(message => message.role === 'system').map(text).join('\n');
+    const nodeId = /E2E_DAG_MEMBER_([ABCD])/.exec(system)?.[1];
+    if (!nodeId) return { text: 'DSH release fixture' };
+    started.add(nodeId);
+    if (nodeId === 'B' || nodeId === 'C') await branches;
+    const run = await pipeline();
+    const step = run?.pipelineSteps?.find(item => item.nodeId === nodeId);
+    if (!run || !step) throw new Error(`Missing DAG step ${nodeId}`);
+    const outputs = request.messages.slice(request.messages.findLastIndex(item => userInput(item) !== '') + 1)
+      .filter(message => message.role === 'tool').map(text);
+    for (const result of outputs) expect(result, `DAG tool at ${nodeId}`).not.toMatch(/^Error:/i);
+    const upstream = (source: string) => {
+      const prior = run.pipelineSteps?.find(item => item.nodeId === source);
+      const file = prior?.artifacts.find(item => item.kind === 'artifact')?.ref;
+      if (prior?.status !== 'completed' || !prior.outputRef || !file) throw new Error(`${nodeId} started before ${source} completed`);
+      return { source, manifest: prior.outputRef, file };
+    };
+    const direct = nodeId === 'D' ? [upstream('B'), upstream('C')] : nodeId === 'A' ? [] : [upstream('A')];
+    if (nodeId === 'D') {
+      const assignment = input(request);
+      const line = assignment.split('\n').find(part => part.startsWith('{') && part.includes('"upstreamManifests":') && part.includes('"artifacts":'));
+      if (!line) throw new Error('D did not receive upstreamManifests');
+      const context = JSON.parse(line) as { upstreamManifests: string[]; artifacts: { path: string }[] };
+      expect(context.upstreamManifests.toSorted()).toEqual(direct.map(item => item.manifest).sort());
+      expect(context.artifacts.map(item => item.path).sort()).toEqual(direct.map(item => item.file).sort());
+      const ancestor = upstream('A');
+      for (const ref of [ancestor.manifest, ancestor.file]) {
+        expect(assignment).not.toContain(ref);
+        expect(system).not.toContain(ref);
+        await expect(readFile(join(trees.get('D')!, ref))).rejects.toMatchObject({ code: 'ENOENT' });
+      }
+    }
+    for (const [index, prior] of direct.entries()) {
+      expect(input(request)).toContain(prior.manifest);
+      if (outputs.length === 2 * index) return scriptedTool(request, 'read', { file_path: prior.manifest });
+      expect(outputs[2 * index]).toContain(prior.file);
+      if (outputs.length === 2 * index + 1) return scriptedTool(request, 'read', { file_path: prior.file });
+      expect(outputs[2 * index + 1]).toContain(evidence(prior.source));
+    }
+    const folder = `.multiagent/artifacts/${run.runId}/${step.stepRunId}`;
+    const artifact = `${folder}/${nodeId}.txt`;
+    const writes = outputs.slice(2 * direct.length);
+    if (!writes.length) return scriptedTool(request, 'write', { file_path: artifact, content: evidence(nodeId) });
+    expect(writes[0]).toContain(`${nodeId}.txt`);
+    const summary = `DAG ${nodeId} completed`;
+    if (writes.length === 1) return scriptedTool(request, 'write', { file_path: `${folder}/manifest.json`, content: JSON.stringify({
+      runId: run.runId, stepRunId: step.stepRunId, nodeId, attempt: step.attempt, status: 'completed', summary,
+      artifacts: [{ path: artifact }], createdAt: Date.now(),
+    }) });
+    expect(await readFile(join(trees.get(nodeId)!, artifact), 'utf8')).toBe(evidence(nodeId));
+    if (nodeId === 'C') await joinGate;
+    completed.push(nodeId);
+    return completeNode(request, { taskId: step.stepRunId, attempt: step.attempt }, summary, [{ path: artifact }]);
+  };
+  await openSettings();
+  await room(page).getByLabel('启动参数（JSON）').fill(JSON.stringify({ objective: 'DAG diamond' }));
+  await room(page).getByRole('button', { name: '启动流水线', exact: true }).click();
+  const statuses = async () => Object.fromEntries((await pipeline())?.pipelineSteps?.map(step => [step.nodeId, step.status]) ?? []);
+  try {
+    await expect.poll(() => [...started].sort(), { timeout: 60_000 }).toEqual(['A', 'B', 'C']);
+    expect(await statuses()).toEqual({ A: 'completed', B: 'running', C: 'running', D: 'pending' });
+    releaseBranches();
+    await expect.poll(statuses, { timeout: 60_000 }).toEqual({ A: 'completed', B: 'completed', C: 'running', D: 'pending' });
+    expect(started.has('D')).toBe(false);
+  } finally {
+    releaseBranches();
+    releaseJoin();
+  }
+  await expect.poll(async () => (await pipeline())?.status, { timeout: 75_000 }).toBe('completed');
+  expect(completed).toEqual(nodes);
+  expect(await statuses()).toEqual({ A: 'completed', B: 'completed', C: 'completed', D: 'completed' });
 });

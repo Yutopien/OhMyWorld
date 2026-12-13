@@ -10,7 +10,7 @@ import type { RoomDrawerProps } from './RoomDrawer';
 import { ArtifactList, taskStatusLabel } from './TaskBoardTab';
 
 const terminalRunStatuses = ['completed', 'failed', 'cancelled', 'archived'];
-const modeLabel = { roundtable: '自由圆桌', supervisor: '主管-专员', pipeline: '顺序流水线', debate: '对抗辩论' } as const;
+const modeLabel = { roundtable: '自由圆桌', supervisor: '主管-专员', pipeline: '流水线', debate: '对抗辩论' } as const;
 const runStatus = { pending: '待运行', running: '运行中', waiting_approval: '等待审批', needs_review: '待核验',
   completed: '已完成', failed: '失败', cancelled: '已取消', archived: '已归档' } as const;
 const deliveryStatus = { queued: '已入队', delivering: '投递中', delivered: '已送达', claimed: '已领取', completed: '已完成',

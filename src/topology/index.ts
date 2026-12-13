@@ -12,8 +12,8 @@ export type {
 export { RoundtableStrategy, DEFAULT_ROUND_LIMIT } from './strategies/roundtable';
 /** 主管-专员按负责人、依赖、审批与写范围选择可并行任务。 */
 export { SupervisorStrategy } from './strategies/supervisor';
-/** 顺序流水线单链校验、工序交接与返工回边。 */
-export { PipelineStrategy, validatePipeline } from './strategies/pipeline';
+/** 流水线 DAG 校验、工序交接与返工回边。 */
+export { PipelineStrategy, pipelineCandidates, validatePipeline } from './strategies/pipeline';
 
 import type { PipelineRecord } from '../types';
 import type { TopologyPipeline } from './TopologyEngine';

@@ -145,6 +145,7 @@ export class CompletionWriter {
       const at = this.now();
       const downstream = graph.downstream(subject);
       const nextNodeId = graph.nextStepNode(subject);
+      const downstreamIds = graph.downstreamRefs(subject);
       const receipt = this.receipt(subject, request.status, downstream);
       this.stageOutcome(tx, graph, subject, transition, output, at, graph.room.lastEventSeq,
         { source: 'node_result', summary: request.summary, ...(request.notes === undefined ? {} : { notes: request.notes }) });
@@ -161,10 +162,10 @@ export class CompletionWriter {
       graph.audit(tx, this.newId(), subject, agent.agentId, 'node_result', at,
         { status: request.status, attempt: request.attempt, taskVersion: version, resultDigest: requestDigest });
       if (request.status === 'completed') {
-        if (agent.exitGate === 'user' && (downstream.length > 0 || nextNodeId !== undefined)) {
+        if (agent.exitGate === 'user' && downstreamIds.length > 0) {
           this.deps.stageNodeApproval?.(tx, { scope: target, subjectType: subject.type, subjectId: subject.id,
             attempt: request.attempt, agentId: agent.agentId, outputDigest: output.digest,
-            downstreamIds: downstream.map(row => row.id), now: at, ...(nextNodeId === undefined ? {} : { nextNodeId }),
+            downstreamIds, now: at, ...(nextNodeId === undefined ? {} : { nextNodeId }),
           });
         }
         this.stageReconciliation(tx, target, subject.id);
@@ -199,7 +200,8 @@ export class CompletionWriter {
       const note = request.completionNote.trim();
       const changed = transitionTask(executionState(subject), { type: 'manual_complete', actor: 'user', note,
         artifactsConfirmed: request.artifactsConfirmed });
-      if (!changed || (request.attempt !== undefined && request.attempt !== subject.row.attempt)) {
+      if (!changed || (request.attempt !== undefined && request.attempt !== subject.row.attempt) ||
+          (subject.type === 'pipeline_step' && !graph.dependenciesReleased(subject))) {
         throw new CompletionError('task/manual-completion-conflict', '仅当前待核验的执行可人工完成');
       }
       const previousRef = executionOutputRef(subject) ?? graph.checkpoint(subject)?.artifactRef;
@@ -292,16 +294,17 @@ export class CompletionWriter {
     }
     if (subject.row.attempt !== request.attempt || !graph.isOpen) throw new CompletionError('node/conflict', '执行次数或运行状态已变化');
     if (subject.row.status !== 'running') throw new CompletionError('node/not-running', '该任务或工序尚未开工');
-    const pointer = graph.pipeline?.run.currentStepId;
-    if (!actor.senderTurn || actor.senderTurn !== subject.row.claimedTurn ||
-        (subject.type === 'pipeline_step' && pointer !== undefined && pointer !== subject.node.nodeId && pointer !== subject.id)) {
-      throw new CompletionError('node/conflict', '结果回合或当前工序与领取记录不符');
+    if (!actor.senderTurn || actor.senderTurn !== subject.row.claimedTurn || graph.hasConcurrentStep(subject)) {
+      throw new CompletionError('node/conflict', '结果回合或执行者的工序领取记录不符');
+    }
+    if (subject.type === 'pipeline_step' && !graph.dependenciesReleased(subject)) {
+      throw new CompletionError('node/conflict', '前驱工序尚未全部放行');
     }
     return agent;
   }
 
   private receipt(subject: ExecutionSubject, status: NodeResultStatus, downstream: ExecutionSubject[]): CompletionReceipt {
-    const nextTaskId = status === 'completed' && subject.type === 'pipeline_step' ? downstream[0]?.id : undefined;
+    const nextTaskId = status === 'completed' && subject.type === 'pipeline_step' && downstream.length === 1 ? downstream[0]?.id : undefined;
     return { accepted: true, taskId: subject.id, status, ...(nextTaskId === undefined ? {} : { nextTaskId }) };
   }
 
@@ -357,8 +360,10 @@ export class CompletionWriter {
     const prior = graph.run.status;
     const progress = transitionRun(prior, { type: 'branch_progress', ...event }) ??
       ((hasRunnableWork || settled) && manual ? transitionRun(prior, { type: 'continue', ...event }) : undefined) ?? prior;
-    // 普通结果仍要等匹配的收轮回执，只有人工完成可以直接结项。
-    const status = settled ? transitionRun(progress, { type: 'finish', result: 'completed' }) ?? progress : progress;
+    // 其他叶子的模型结果仍要等协调器核对收轮回执，不能被最后一次人工完成提前结项。
+    let status = progress;
+    if (settled && !graph.hasModelLeaf()) status = transitionRun(progress, { type: 'finish', result: 'completed' }) ?? progress;
+    else if (!hasRunnableWork && graph.waitingForPipelineReview()) status = transitionRun(progress, { type: 'require_review' }) ?? progress;
     const next = completed ? graph.nextUnreleasedStep(subject) : undefined;
     graph.recordProgress(tx, status, now, next, completed && subject.type === 'pipeline_step' && next === undefined);
   }

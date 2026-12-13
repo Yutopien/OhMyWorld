@@ -60,9 +60,11 @@ function currentNode(graph: ExecutionGraph, approval: ApprovalRecord): Execution
 
 function progressStatus(graph: ExecutionGraph, pending: number): RunRecord['status'] {
   const hasRunnableWork = graph.hasRunnableWork();
-  return transitionRun(graph.run.status, { type: 'branch_progress', hasRunnableWork,
-    waitingOnlyForApprovals: pending > 0 && !hasRunnableWork && !graph.hasUnresolvedExecution(),
-  }) ?? graph.run.status;
+  const event = { hasRunnableWork, waitingOnlyForApprovals: pending > 0 && !hasRunnableWork && !graph.hasUnresolvedExecution() };
+  const status = transitionRun(graph.run.status, { type: 'branch_progress', ...event }) ??
+    (graph.pipeline && hasRunnableWork ? transitionRun(graph.run.status, { type: 'continue', ...event }) : undefined) ?? graph.run.status;
+  return !hasRunnableWork && graph.waitingForPipelineReview()
+    ? transitionRun(status, { type: 'require_review' }) ?? status : status;
 }
 
 function withoutPendingPlan(run: RunRecord): RunRecord {
@@ -253,8 +255,8 @@ export class ApprovalManager {
         graph.assignee(source) !== facts.agentId || agent?.roomId !== graph.room.roomId || agent.status !== 'active' || agent.exitGate !== 'user') return;
     // 旧 exitGateConfig.downstreamRefs 不得增删实际的交接对象。
     const downstream = graph.downstream(source);
-    const nextNode = graph.nextStepNode(source);
-    if (downstream.length === 0 && nextNode === undefined) return;
+    const downstreamRefs = graph.downstreamRefs(source);
+    if (downstreamRefs.length === 0) return;
     const result = tx.list('mailbox').find(row => row.roomId === facts.scope.roomId && row.runId === facts.scope.runId &&
       row.kind === 'node_result' && row.status === 'completed' && row.from === facts.agentId && row.taskId === source.id &&
       row.taskVersion === (source.type === 'task' ? source.row.taskVersion : 1) && row.attempt === facts.attempt &&
@@ -267,7 +269,7 @@ export class ApprovalManager {
     }
     const approval: ApprovalRecord = { approvalId: this.newId(), ...facts.scope, gateType: 'node_exit', subjectType: 'agent',
       subjectId: facts.agentId, attempt: facts.attempt, outputDigest: facts.outputDigest, requestedBy: facts.agentId,
-      downstreamRefs: downstream.length === 0 && nextNode !== undefined ? [nextNode] : downstream.map(item => item.id),
+      downstreamRefs,
       status: 'pending', createdAt: facts.now,
       ...(source.type === 'task' ? { taskId: source.id } : { pipelineStepId: source.id }),
     };

@@ -17,6 +17,7 @@ const scenarios = [
   'acknowledges a token budget alert',
   'shows debate as read-only',
   'commits and merges an isolated member worktree',
+  'runs parallel B and C worktrees and joins only their direct outputs at D',
 ];
 
 function readJson(path) {

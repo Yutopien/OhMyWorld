@@ -170,6 +170,7 @@ export function validatePipelineConfiguration(
   }
   const nodeIds = new Set(body.nodes.map(node => node.nodeId));
   if (Object.keys(body.agentBindings).some(nodeId => !nodeIds.has(nodeId))) invalid('工序绑定含有未知工序');
+  // 模板保存、跨工作区导入和实际建房共用拓扑校验，角色占位绑定允许重复。
   return options.validatePipeline(definition);
 }
 

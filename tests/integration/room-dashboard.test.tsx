@@ -37,7 +37,7 @@ it('筛选同步更新房间、四桶汇总与待审批，区分重名房间和�
   fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'THIRD' } });
   expect(metric('累计 Token')).toBe('—');
   expect(metric('房间数')).toBe('1');
-  fireEvent.click(screen.getByRole('button', { name: /顺序流水线/ }));
+  fireEvent.click(screen.getByRole('button', { name: /流水线/ }));
   expect(open).toHaveBeenLastCalledWith('third');
   fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'old' } });
   expect(screen.getByRole('status').textContent).toContain('没有房间');

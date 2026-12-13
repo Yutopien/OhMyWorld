@@ -107,7 +107,7 @@ export interface TopologyPipelineNode {
   readonly reworkTo?: string;
 }
 
-/** 工序连线，v1 只允许一条单链。 */
+/** 工序间的有向依赖。返工目标单独声明，不参与正向调度。 */
 export interface TopologyPipelineEdge {
   readonly from: string;
   readonly to: string;
@@ -228,7 +228,9 @@ export interface DeliveryPlan {
   readonly artifacts: readonly ArtifactReference[];
   readonly snapshot?: ConsensusSnapshot;
   readonly task?: DeliveryTask;
+  /** 单前驱保留原格式，多前驱按拓扑顺序列出所有已完成前驱清单。 */
   readonly manifest?: string;
+  readonly manifests?: readonly string[];
   readonly reports?: readonly TopologyReport[];
 }
 

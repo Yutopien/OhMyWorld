@@ -110,6 +110,8 @@ export type RoomPipelineStepDetailView = Readonly<PipelineStepRecord> & RoomExec
   readonly assigneeId?: string;
   readonly definition?: Readonly<PipelineNode>;
   readonly predecessorStepIds: readonly string[];
+  /** All direct inputs, including steps not yet materialized. */
+  readonly inputs?: readonly { readonly nodeId: string; readonly released: boolean }[];
 };
 
 export interface RoomRunDetailView extends RoomRunView, Readonly<RunRecord> {

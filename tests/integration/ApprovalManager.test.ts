@@ -560,6 +560,47 @@ describe('Task 5.3 节点交接审批', () => {
     if (!tampered) expect(s.ledger.get('tasks', 'b')?.artifactRef).toBe(previous.artifactRef);
   });
 
+  it.each(['a', 'b'])('并行审批先放行 %s，仅解除自己的阻塞，分叉与合流分别核对全部边', async first => {
+    const s = await setup('autonomous', 'pipeline');
+    const ids = ['a', 'b', 'join', 'side'];
+    await s.ledger.transaction(tx => {
+      tx.put('pipelines', { pipelineId: 'pipeline', roomId: scope.roomId,
+        nodes: ids.map(nodeId => ({ nodeId, role: '执行', inputContract: {}, outputContract: {}, completionCriteria: '完成' })),
+        edges: [{ from: 'a', to: 'join' }, { from: 'a', to: 'side' }, { from: 'b', to: 'join' }],
+        agentBindings: { a: 'writer', b: 'second', join: 'reviewer', side: 'writer' } });
+      tx.put('pipeline_runs', { ...scope, pipelineId: 'pipeline', status: 'running', currentStepId: 'side', params: {}, updatedAt: epoch });
+      for (const nodeId of ids) tx.put('pipeline_steps', { runId: scope.runId, stepRunId: `${nodeId}-step`, nodeId,
+        attempt: 1, retryCount: 0, reworkCount: 0, lastEventSeq: 0,
+        ...(nodeId === 'a' || nodeId === 'b' ? { status: 'running', claimedTurn: turn } : { status: 'pending' }) });
+    });
+    for (const nodeId of ['a', 'b']) {
+      const stepRunId = `${nodeId}-step`;
+      await s.putFile(`${artifactDirectory(scope.runId, stepRunId)}/manifest.json`, JSON.stringify({
+        runId: scope.runId, stepRunId, nodeId, attempt: 1, status: 'completed', summary: '完成', artifacts: [], data: {}, createdAt: epoch,
+      }));
+      const receipt = await s.writer.writeNodeResult(scope, model(nodeId === 'a' ? 'writer' : 'second'), result(stepRunId));
+      if (nodeId === 'a') {
+        expect(receipt).not.toHaveProperty('nextTaskId');
+        expect(s.ledger.get('runs', scope.runId)).toMatchObject({ status: 'running', activeGateCount: 1 });
+      }
+    }
+    const cards = s.manager.listApprovals(scope);
+    const card = (id: string) => cards.find(row => row.pipelineStepId === `${id}-step`)!;
+    expect(card('a').downstreamRefs).toEqual(['join-step', 'side-step']);
+    expect(card('b').downstreamRefs).toEqual(['join-step']);
+    expect(s.ledger.get('runs', scope.runId)).toMatchObject({ status: 'waiting_approval', activeGateCount: 2 });
+    const approve = (id: string) => s.manager.decide(scope, user, { approvalId: card(id).approvalId, decision: 'approve' });
+    const other = first === 'a' ? 'b' : 'a';
+    await approve(first);
+    expect(s.ledger.get('pipeline_steps', 'join-step')).toMatchObject({ status: 'blocked', blockedByApprovalIds: [card(other).approvalId] });
+    expect(s.ledger.get('pipeline_steps', 'side-step')?.status).toBe(first === 'a' ? 'ready' : 'blocked');
+    expect(s.ledger.get('runs', scope.runId)?.activeGateCount).toBe(1);
+    await approve(other);
+    for (const id of ['side-step', 'join-step']) expect(s.ledger.get('pipeline_steps', id))
+      .toMatchObject({ status: 'ready', blockedByApprovalIds: [] });
+    expect(s.ledger.get('runs', scope.runId)).toMatchObject({ status: 'running', activeGateCount: 0 });
+  });
+
   it('流水线用工序运行编号绑定审批，清单校验通过后才阻塞并放行下一工序', async () => {
     const s = await setup('autonomous', 'pipeline');
     await s.ledger.transaction(tx => {

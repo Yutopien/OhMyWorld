@@ -6,6 +6,7 @@ import type { RoomAction, RoomApprovalView, RoomHostRequest, RoomMemberView, Roo
 import type { JsonObject } from '../../src/types';
 import { AgentDetailDrawer } from '../../ui/agent-detail/AgentDetailDrawer';
 import { TemplateLibrary } from '../../ui/settings/TemplateLibrary';
+import { PipelineSettings } from '../../ui/settings/PipelineSettings';
 import { RoomClient, RoomClientError } from '../../ui/room-client';
 import { RoomView } from '../../ui/room/RoomView';
 
@@ -828,7 +829,40 @@ describe('成员配置与模板库', () => {
     expect(fixture.actions.at(-1)).toEqual({ type: 'deleteTemplate', kind: 'role', templateId: 'proofread', expectedVersion: 2 });
   });
 
-  it('阻止并行流水线草案写入，合法草案只有在用户确认后保存', async () => {
+  it('单链默认衔接，分叉合流按稳定工序键保存，返工排除兄弟节点', async () => {
+    const view = room({ mode: 'pipeline' });
+    const fixture = transport(view);
+    const { container } = render(<PipelineSettings room={view} client={fixture.client} readOnly={false} openTrajectory={vi.fn()} />);
+    for (let i = 0; i < 4; i++) clickButton('添加工序');
+    const steps = [...container.querySelectorAll('form > fieldset > details')].map(element => within(element as HTMLElement));
+    for (const [index, step] of steps.entries()) {
+      step.getByText(/^工序 step-/).parentElement!.setAttribute('open', '');
+      fireEvent.change(step.getByLabelText('工序编号'), { target: { value: 'ABCD'[index] } });
+      fireEvent.change(step.getByLabelText(/^绑定成员/), { target: { value: worker.agentId } });
+      fireEvent.change(step.getByLabelText('完成判定'), { target: { value: '完成' } });
+    }
+    expect(screen.getByLabelText('工序依赖').textContent).toBe('A → B → C → D');
+    const c = steps[2]!, d = steps[3]!;
+    fireEvent.click(c.getByLabelText('上游工序 B'));
+    clickButton('保存流水线定义');
+    expect((await screen.findByRole('alert')).textContent).toContain('无环图');
+    expect(fixture.recorded).toEqual([]);
+    fireEvent.click(c.getByLabelText('上游工序 A'));
+    fireEvent.click(d.getByLabelText('上游工序 B'));
+    expect((steps[0]!.getByLabelText('上游工序 D') as HTMLInputElement).disabled).toBe(true);
+    expect(c.getByLabelText(/^返工目标/).textContent).not.toContain('B');
+    fireEvent.change(d.getByLabelText(/^返工目标/), { target: { value: '0' } });
+    fireEvent.change(steps[0]!.getByLabelText('工序编号'), { target: { value: 'start' } });
+    clickButton('保存流水线定义');
+    await waitFor(() => expect(fixture.recorded).toHaveLength(1));
+    expect(fixture.recorded[0]).toMatchObject({ type: 'savePipeline', definition: {
+      nodes: [{ nodeId: 'start' }, { nodeId: 'B' }, { nodeId: 'C' }, { nodeId: 'D', reworkTo: 'start' }],
+      edges: [{ from: 'start', to: 'B' }, { from: 'start', to: 'C' }, { from: 'B', to: 'D' }, { from: 'C', to: 'D' }],
+      agentBindings: { start: 'worker', B: 'worker', C: 'worker', D: 'worker' },
+    } });
+  }, 30000);
+
+  it('模板支持多起点多终点，拒绝断图、重复边、环与非祖先返工，确认后保存', async () => {
     const view = room({ mode: 'pipeline' });
     const fixture = settingsClient(view.roomId, () => []);
     render(<TemplateLibrary room={view} client={fixture.client} readOnly={false} />);
@@ -837,14 +871,17 @@ describe('成员配置与模板库', () => {
     clickButton('新建用户模板');
     enter('模板标识', 'draft');
     enter('模板名称', '讨论稿');
-    const nodes = ['A', 'B', 'C'].map(nodeId => ({ nodeId, role: 'architect', inputContract: {}, outputContract: {}, completionCriteria: '交付产物' }));
-    enter('模板配置（JSON）', JSON.stringify({ definition: { nodes, edges: [{ from: 'A', to: 'B' }, { from: 'A', to: 'C' }] } }));
-    clickButton('预览模板草案');
-    expect(screen.getByRole('alert').textContent).toContain('流水线模板必须是一条单链');
-    expect(screen.queryByRole('region', { name: '确认保存流水线模板草案' })).toBeNull();
-    expect(fixture.actions).toEqual([]);
-
-    const definition = { nodes, edges: [{ from: 'A', to: 'B' }, { from: 'B', to: 'C' }] };
+    const nodes = [...'ABCDE'].map(nodeId => ({ nodeId, role: 'architect', inputContract: {}, outputContract: {}, completionCriteria: '交付产物' }));
+    const edges = [{ from: 'A', to: 'C' }, { from: 'B', to: 'C' }, { from: 'C', to: 'D' }, { from: 'C', to: 'E' }];
+    for (const invalid of [{ nodes, edges: edges.slice(1) }, { nodes, edges: [...edges, edges[0]] },
+      { nodes, edges: [...edges, { from: 'E', to: 'A' }] }, { nodes: [...nodes.slice(0, 4), { ...nodes[4], reworkTo: 'D' }], edges }]) {
+      enter('模板配置（JSON）', JSON.stringify({ definition: invalid }));
+      clickButton('预览模板草案');
+      expect(screen.getByRole('alert').textContent).toContain('无环图');
+      expect(screen.queryByRole('region', { name: '确认保存流水线模板草案' })).toBeNull();
+      expect(fixture.actions).toEqual([]);
+    }
+    const definition = { nodes, edges };
     enter('模板配置（JSON）', JSON.stringify({ definition }));
     clickButton('预览模板草案');
     const preview = await screen.findByRole('region', { name: '确认保存流水线模板草案' });

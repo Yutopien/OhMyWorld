@@ -5,7 +5,7 @@ import { ToolFields, forbiddenTool, toolDraft, toolsFromDraft } from '../agent-d
 import { roomErrorText, useRoomText } from '../room-client';
 import type { RoomClient } from '../room-client';
 import { SkillPicker, readSkillNames } from '../skills';
-import { isJsonObject, jsonText, readJsonObject } from './PipelineSettings';
+import { isJsonObject, jsonText, readJsonObject, validateDraft } from './PipelineSettings';
 import { downloadTemplates, kinds, previewFile, TemplateImportPreview } from './TemplateTransfer';
 import type { ImportPreview } from './TemplateTransfer';
 
@@ -63,28 +63,29 @@ function pipelineNodes(definition: JsonValue | undefined): { nodeId: string; rol
   }) : [];
 }
 
-function validateTemplateChain(definition: JsonValue | undefined, error: string) {
+function templateGraph(definition: JsonValue | undefined) {
   const nodes = pipelineNodes(definition);
   if (!isJsonObject(definition) || !Array.isArray(definition.nodes) || !Array.isArray(definition.edges) ||
-      !nodes.length || definition.nodes.length !== nodes.length || definition.edges.length !== nodes.length - 1) throw new Error(error);
-  const byId = new Map(nodes.map(node => [node.nodeId, node]));
-  if (byId.size !== nodes.length || nodes.some(node => !node.nodeId.trim())) throw new Error(error);
-  const next = new Map<string, string>();
-  const targets = new Set<string>();
+      !nodes.length || definition.nodes.length !== nodes.length || definition.nodes.some(node => !isJsonObject(node) ||
+        (node.reworkTo !== undefined && typeof node.reworkTo !== 'string'))) return;
+  const edges: { from: string; to: string }[] = [];
   for (const edge of definition.edges) {
-    if (!isJsonObject(edge) || typeof edge.from !== 'string' || typeof edge.to !== 'string' ||
-        !byId.has(edge.from) || !byId.has(edge.to) || next.has(edge.from) || targets.has(edge.to)) throw new Error(error);
-    next.set(edge.from, edge.to);
-    targets.add(edge.to);
+    if (!isJsonObject(edge) || typeof edge.from !== 'string' || typeof edge.to !== 'string') return;
+    edges.push({ from: edge.from, to: edge.to });
   }
-  let current = nodes.find(node => !targets.has(node.nodeId));
-  const visited = new Set<string>();
-  while (current && !visited.has(current.nodeId)) {
-    if (current.reworkTo !== undefined && !visited.has(current.reworkTo)) throw new Error(error);
-    visited.add(current.nodeId);
-    current = byId.get(next.get(current.nodeId) ?? '');
-  }
-  if (visited.size !== nodes.length) throw new Error(error);
+  return { nodes, edges, agentBindings: Object.fromEntries(nodes.map(node => [node.nodeId, node.role])) };
+}
+
+function TemplateGraphPreview({ body }: { body: string }) {
+  const t = useRoomText();
+  let graph;
+  try { graph = templateGraph(readJsonObject(body, '').definition); } catch { return null; }
+  if (!graph) return null;
+  return <ul aria-label={t('工序依赖')}>{graph.nodes.map((node, index) => {
+    const inputs = graph.edges.filter(edge => edge.to === node.nodeId).map(edge => edge.from);
+    return <li key={index}>{inputs.length ? `${inputs.join(' + ')} → ` : `${t('起点')} · `}{node.nodeId}
+      {node.reworkTo && ` · ${t('返工目标')} ${node.reworkTo}`}</li>;
+  })}</ul>;
 }
 
 export function TemplateLibrary({ client, room, readOnly }: TemplateLibraryProps) {
@@ -222,7 +223,9 @@ export function TemplateLibrary({ client, room, readOnly }: TemplateLibraryProps
       const input: JsonObject = { ...body, ...metadata };
       const editVersion = draft.version === undefined ? {} : { expectedVersion: draft.version };
       if (draft.kind === 'pipeline') {
-        validateTemplateChain(input.definition, t('流水线模板必须是一条单链，返工只能指向更早的工序。'));
+        const graph = templateGraph(input.definition);
+        if (!graph) throw new Error(t('请检查流水线节点和连线格式。'));
+        validateDraft(graph, t);
         setConfirmation({ action: { type: 'confirmTemplate', input, confirmed: true, ...editVersion },
           prompt: t('确认保存流水线模板草案'), preview: input });
         setError('');
@@ -352,7 +355,11 @@ export function TemplateLibrary({ client, room, readOnly }: TemplateLibraryProps
         {roleSkills && <SkillPicker client={client} value={roleSkills.skills} onChange={skills => {
           setDraft({ ...draft, body: jsonText({ ...roleSkills.body, role: { ...roleSkills.role, skills } }) });
         }} />}
-        {draft.kind === 'pipeline' && <p>{t('可粘贴与 Agent 讨论得到的草案，工序角色填写角色模板标识。')}</p>}
+        {draft.kind === 'pipeline' && <>
+          <p>{t('可粘贴与 Agent 讨论得到的草案，工序角色填写角色模板标识。')}</p>
+          <p>{t('同一 from 可分叉，同一 to 可合流。合流会等待所有直接上游。')}</p>
+          <TemplateGraphPreview body={draft.body} />
+        </>}
         <button type="submit" disabled={draft.kind === 'plugin' && !hasPreset}>{t(draft.kind === 'pipeline' ? '预览模板草案' : '保存用户模板')}</button>
         <button type="button" onClick={() => openEditor()}>{t('取消')}</button>
       </fieldset>

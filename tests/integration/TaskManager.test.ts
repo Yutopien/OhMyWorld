@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { RoomMessageBus } from '../../src/bus';
 import { artifactDirectory, CompletionWriter, TaskManager } from '../../src/domain';
 import type { CompletionWriterDependencies, CreateTaskInput, TaskActor, TaskManagerDependencies, UpdateTaskInput } from '../../src/domain';
+import { ExecutionGraph } from '../../src/domain/TaskManager';
 import type { NativeAgent } from '../../src/runtime';
 import { RunLedger } from '../../src/storage';
 import type { AgentRecord, MailboxRecord, PlanRecord, RoomRecord, RunRecord, TaskRecord } from '../../src/types';
@@ -590,6 +591,51 @@ describe('Task 5.2 前向返工和完整输入核验', () => {
     const archivedPath = archivedFiles?.[0]?.path;
     if (!archivedPath) throw new Error('测试缺少历史文件');
     expect(await readFile(join(workspace, archivedPath), 'utf8')).toBe('甲文件');
+  });
+
+  it('合流按全部前驱编号、摘要与次数取证，返工只冻结所选祖先可达的工序', async () => {
+    const s = await setup();
+    const nodes = ['a', 'b', 'join', 'tail', 'side'];
+    await s.ledger.transaction(tx => {
+      tx.put('rooms', { ...s.room, mode: 'pipeline' });
+      tx.put('runs', { ...s.run, mode: 'pipeline' });
+      tx.put('pipelines', { pipelineId: 'p', roomId: scope.roomId, nodes: nodes.map(nodeId => ({
+        nodeId, role: '执行', inputContract: {}, outputContract: {}, completionCriteria: '复核',
+        ...(nodeId === 'join' ? { reworkTo: 'b' } : {}),
+      })), edges: [{ from: 'b', to: 'join' }, { from: 'a', to: 'join' }, { from: 'join', to: 'tail' }, { from: 'a', to: 'side' }],
+      agentBindings: { a: 'writer', b: 'reviewer', join: 'root', tail: 'reviewer', side: 'writer' } });
+      tx.put('pipeline_runs', { ...scope, pipelineId: 'p', status: 'running', params: {}, currentStepId: 'side', updatedAt: now });
+      for (const nodeId of nodes) tx.put('pipeline_steps', { runId: scope.runId, stepRunId: `step-${nodeId}`, nodeId,
+        status: nodeId === 'side' ? 'running' : 'completed', attempt: 1, retryCount: 0, reworkCount: 0, lastEventSeq: 1,
+        ...(nodeId === 'side' ? { claimedTurn: 'side-turn' } : { outputDigest: nodeId, outputRef: `${nodeId}.json` }) });
+    });
+    const digest = () => {
+      const graph = new ExecutionGraph(s.ledger, scope);
+      return graph.inputDigest(graph.require('step-join'));
+    };
+    const original = digest();
+    expect(original).toEqual(expect.any(String));
+    await s.ledger.update('pipelines', 'p', row => ({ ...row, edges: [...row.edges].reverse() }));
+    expect(digest()).toBe(original);
+    await s.ledger.update('pipeline_steps', 'step-a', row => ({ ...row, attempt: 2 }));
+    expect(digest()).not.toBe(original);
+    const second = digest();
+    await s.ledger.update('pipeline_steps', 'step-b', row => ({ ...row, outputDigest: 'new-b' }));
+    expect(digest()).not.toBe(second);
+    const before = s.ledger.get('pipeline_steps', 'step-side');
+    await expect(s.manager.rework(scope, user, { taskId: 'step-join', attempt: 1, reason: '复核第二输入' }))
+      .resolves.toEqual({ taskId: 'step-b', attempt: 2, status: 'ready' });
+    expect(digest()).toBeUndefined();
+    expect(s.ledger.get('pipeline_steps', 'step-side')).toEqual(before);
+    expect(s.ledger.get('pipeline_steps', 'step-a')).toMatchObject({ status: 'completed', attempt: 2 });
+    for (const id of ['step-join', 'step-tail']) expect(s.ledger.get('pipeline_steps', id))
+      .toMatchObject({ status: 'invalidated', attempt: 1, reworkCount: 0 });
+    await s.ledger.transaction(tx => {
+      tx.put('pipeline_steps', { ...tx.get('pipeline_steps', 'step-b')!, status: 'completed', outputDigest: 'new-b' });
+      s.manager.reconcileDownstream(tx, scope, 'step-b', () => true);
+    });
+    expect(s.ledger.get('pipeline_steps', 'step-join')).toMatchObject({ status: 'ready', attempt: 2, reworkCount: 1 });
+    expect(s.ledger.get('pipeline_steps', 'step-tail')).toMatchObject({ status: 'invalidated', attempt: 1 });
   });
 
   it('流水线从配置的前序工序返工，只给实际重做者计数并永久保留驳回意见', async () => {

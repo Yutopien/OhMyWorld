@@ -1,4 +1,6 @@
 import { useState } from 'react';
+import { validatePipeline } from '../../src/topology';
+import { PipelineProgress, StepInputs } from '../room-drawer/PipelineProgress';
 import type { RoomMemberView, RoomReadView, RoomTrajectoryRef } from '../../src/contracts';
 import type { JsonObject, JsonValue, PipelineDefinition, PipelineNode, PipelineRecord } from '../../src/types';
 import { AgentTrajectory } from '../agent-detail/AgentTrajectory';
@@ -32,6 +34,7 @@ interface StepDraft {
   model: ModelDraft;
   useTools: boolean;
   tools: ToolDraft;
+  inputs: number[];
   reworkKey: number | undefined;
   maxReworks: string;
 }
@@ -52,21 +55,38 @@ export function readJsonObject(text: string, error: string): JsonObject {
 
 export function jsonText(value: JsonValue): string { return JSON.stringify(value, null, 2); }
 
-function orderedNodes(definition: Pick<PipelineDefinition, 'nodes' | 'edges'>): PipelineNode[] {
-  const next = new Map(definition.edges.map(edge => [edge.from, edge.to]));
-  const targets = new Set(definition.edges.map(edge => edge.to));
-  const byId = new Map(definition.nodes.map(node => [node.nodeId, node]));
-  const chain: PipelineNode[] = [];
-  let node = definition.nodes.find(row => !targets.has(row.nodeId));
-  while (node && chain.length < definition.nodes.length) {
-    chain.push(node);
-    node = byId.get(next.get(node.nodeId) ?? '');
-  }
-  return chain.length === definition.nodes.length ? chain : definition.nodes;
+function orderedNodes(pipeline: Readonly<PipelineRecord>): PipelineNode[] {
+  const byId = new Map(pipeline.nodes.map(node => [node.nodeId, node]));
+  try { return validatePipeline(pipeline).map(id => byId.get(id)!); }
+  catch { return [...pipeline.nodes]; } // Keep incomplete legacy records visible.
 }
 
-function freshStep(key: number, nodeId: string): StepDraft {
-  return { key, nodeId, role: '', agentId: '', inputContract: '{}', outputContract: '{}', outputSchema: '',
+function chain(steps: readonly StepDraft[]) {
+  return steps.every((step, index) => index === 0 ? !step.inputs.length :
+    step.inputs.length === 1 && step.inputs[0] === steps[index - 1]!.key);
+}
+
+function linkInOrder(steps: readonly StepDraft[]) {
+  return steps.map((step, index) => ({ ...step, inputs: index ? [steps[index - 1]!.key] : [] }));
+}
+
+function ancestors(steps: readonly StepDraft[]) {
+  const inputs = new Map(steps.map(step => [step.key, step.inputs]));
+  return new Map(steps.map(step => {
+    const upstream = new Set(step.inputs);
+    for (const id of upstream) for (const parent of inputs.get(id) ?? []) upstream.add(parent);
+    return [step.key, upstream];
+  }));
+}
+
+function describeSteps(steps: readonly StepDraft[]) {
+  if (chain(steps)) return steps.map(step => step.nodeId || '…').join(' → ');
+  const names = new Map(steps.map(step => [step.key, step.nodeId || '…']));
+  return steps.flatMap(step => step.inputs.map(id => `${names.get(id)} → ${names.get(step.key)}`)).join(' · ');
+}
+
+function freshStep(key: number, nodeId: string, previous?: StepDraft): StepDraft {
+  return { key, nodeId, inputs: previous ? [previous.key] : [], role: '', agentId: '', inputContract: '{}', outputContract: '{}', outputSchema: '',
     completionCriteria: '', model: modelDraft(), useTools: false, tools: toolDraft(), reworkKey: undefined, maxReworks: '' };
 }
 
@@ -76,6 +96,7 @@ function editSteps(pipeline?: Readonly<PipelineRecord>): StepDraft[] {
   const keys = new Map(nodes.map((node, index) => [node.nodeId, index]));
   return nodes.map((node, index) => ({
     key: index, nodeId: node.nodeId, role: node.role, agentId: pipeline.agentBindings[node.nodeId] ?? '',
+    inputs: pipeline.edges.filter(edge => edge.to === node.nodeId).flatMap(edge => keys.get(edge.from) ?? []).sort((a, b) => a - b),
     inputContract: jsonText(node.inputContract), outputContract: jsonText(node.outputContract),
     outputSchema: node.outputSchema ? jsonText(node.outputSchema) : '', completionCriteria: node.completionCriteria,
     model: modelDraft(node.model), useTools: node.tools !== undefined, tools: toolDraft(node.tools),
@@ -87,7 +108,7 @@ function definitionFromSteps(steps: readonly StepDraft[], members: readonly Room
   if (!steps.length) throw new Error(t('请添加至少一道工序'));
   const nodes: PipelineNode[] = [];
   const bindings: [string, string][] = [];
-  const positions = new Map<number, string>();
+  const positions = new Map(steps.map(step => [step.key, step.nodeId.trim()]));
   const usedIds = new Set<string>();
   for (const step of steps) {
     const nodeId = step.nodeId.trim();
@@ -98,7 +119,7 @@ function definitionFromSteps(steps: readonly StepDraft[], members: readonly Room
     if (!member || member.role !== role) throw new Error(`${nodeId} · ${t('请选择角色匹配的常驻执行成员')}`);
     if (usedIds.has(nodeId)) throw new Error(`${nodeId} · ${t('工序编号必须唯一')}`);
     const reworkTo = step.reworkKey === undefined ? undefined : positions.get(step.reworkKey);
-    if (step.reworkKey !== undefined && !reworkTo) throw new Error(`${nodeId} · ${t('返工目标必须是更早的工序')}`);
+    if (step.reworkKey !== undefined && !reworkTo) throw new Error(`${nodeId} · ${t('返工目标必须是祖先工序')}`);
     const model = modelFromDraft(step.model, catalog.models);
     if (step.model.key && !model) throw new Error(`${nodeId} · ${t('模型或模型参数不可用')}`);
     const badTool = step.useTools && forbiddenTool(step.tools, false);
@@ -113,12 +134,20 @@ function definitionFromSteps(steps: readonly StepDraft[], members: readonly Room
       ...(step.outputSchema.trim() ? { outputSchema: readJsonObject(step.outputSchema, contractError) } : {}),
       ...(step.useTools ? { tools: toolsFromDraft(step.tools) } : {}), ...(model ? { model } : {}),
       ...(reworkTo ? { reworkTo } : {}), ...(maxReworks === undefined ? {} : { maxReworks }) });
-    positions.set(step.key, nodeId);
     usedIds.add(nodeId);
     bindings.push([nodeId, member.agentId]);
   }
-  return { nodes, edges: nodes.slice(1).map((node, index) => ({ from: nodes[index]!.nodeId, to: node.nodeId })),
-    agentBindings: Object.fromEntries(bindings) };
+  const edges = steps.flatMap(step => step.inputs.map(id => ({ from: positions.get(id)!, to: positions.get(step.key)! })));
+  const definition = { nodes, edges, agentBindings: Object.fromEntries(bindings) };
+  validateDraft(definition, t);
+  return definition;
+}
+
+export function validateDraft(definition: Omit<Parameters<typeof validatePipeline>[0], 'pipelineId'>, t: Translate) {
+  try { validatePipeline({ ...definition, pipelineId: 'preview' }); }
+  catch (error) {
+    throw new Error(`${t('请将所有工序连成一个无环图，返工目标必须是祖先工序。')} ${roomErrorText(error)}`);
+  }
 }
 
 interface StepFieldsProps {
@@ -158,7 +187,7 @@ function StepFields({ value, priorSteps, members, catalog, disabled, onChange }:
     <label>{t('返工目标')}
       <select value={value.reworkKey ?? ''} onChange={event => onChange({ reworkKey: event.target.value ? Number(event.target.value) : undefined })}>
         <option value="">{t('从当前工序返工')}</option>
-        {!hasReworkTarget && value.reworkKey !== undefined && <option value={value.reworkKey} disabled>{t('返工目标必须是更早的工序')}</option>}
+        {!hasReworkTarget && value.reworkKey !== undefined && <option value={value.reworkKey} disabled>{t('返工目标必须是祖先工序')}</option>}
         {priorSteps.map(step => <option value={step.key} key={step.key}>{step.nodeId}</option>)}
       </select>
     </label>
@@ -180,15 +209,20 @@ function PipelineEditor({ pipeline, room, client, readOnly, onSaved }: Omit<Pipe
   const [pending, setPending] = useState(false);
   const members = room.members.filter(member => member.lifecycle === 'resident' && member.inRoster && member.status === 'active');
   const dirty = JSON.stringify(steps) !== JSON.stringify(editSteps(pipeline));
-  const requiredParams = orderedNodes(pipeline ?? { nodes: [], edges: [] })[0]?.inputContract.required;
-  const requiredNames = Array.isArray(requiredParams) ? requiredParams.filter((name): name is string => typeof name === 'string') : [];
+  const upstream = ancestors(steps);
+  const linear = chain(steps);
+  const targets = new Set(pipeline?.edges.map(edge => edge.to));
+  const requiredNames = [...new Set(pipeline?.nodes.flatMap(node => {
+    const required = node.inputContract.required;
+    return targets.has(node.nodeId) || !Array.isArray(required) ? [] : required.filter((name): name is string => typeof name === 'string');
+  }))];
 
   function move(index: number, direction: -1 | 1) {
     setSteps(current => {
       const copy = [...current];
       const other = index + direction;
       [copy[index], copy[other]] = [copy[other]!, copy[index]!];
-      return copy;
+      return chain(current) ? linkInOrder(copy) : copy;
     });
   }
 
@@ -220,25 +254,43 @@ function PipelineEditor({ pipeline, room, client, readOnly, onSaved }: Omit<Pipe
   return <>
     {error && <p role="alert">{error}</p>}
     {notice && <p role="status">{notice}</p>}
-    {steps.length > 0 && <p>{steps.map(step => step.nodeId || '…').join(' → ')}</p>}
+    {steps.length > 0 && <p aria-label={t('工序依赖')}>{describeSteps(steps)}</p>}
+    {!readOnly && <p>{t('新增工序默认接在末尾。取消所有上游可设为起点，选择多个上游则等待全部输入放行。')}</p>}
+    {!readOnly && steps.length > 1 && <p>{t(linear ? '单链模式下移动工序会重连上下游。' : '分支模式下移动工序只改变显示顺序。')}</p>}
     <form noValidate onSubmit={event => { event.preventDefault(); void submit('save'); }}>
       <fieldset disabled={pending || readOnly}>
         {steps.map((step, index) => <details key={step.key} open={steps.length === 1 || undefined}>
           <summary>{t('工序')} {step.nodeId || index + 1}{step.role && ` · ${step.role}`}</summary>
-          <StepFields value={step} priorSteps={steps.slice(0, index)} disabled={pending || readOnly} members={members} catalog={catalog}
+          {steps.length > 1 && <fieldset>
+            <legend>{t('直接上游')} · {t(!step.inputs.length ? '起点' : step.inputs.length > 1 ? '合流' : '单个输入')}</legend>
+            {steps.filter(row => row.key !== step.key).map(row => <label key={row.key}>
+              <input type="checkbox" checked={step.inputs.includes(row.key)}
+                disabled={!step.inputs.includes(row.key) && upstream.get(row.key)?.has(step.key)}
+                onChange={event => {
+                  const checked = event.target.checked;
+                  setSteps(current => current.map(item => item.key !== step.key ? item : { ...item,
+                    inputs: current.filter(other => other.key === row.key ? checked : item.inputs.includes(other.key)).map(other => other.key),
+                  }));
+                }} /> {t('上游工序')} {row.nodeId || '…'}
+            </label>)}
+          </fieldset>}
+          <StepFields value={step} priorSteps={steps.filter(row => upstream.get(step.key)?.has(row.key))} disabled={pending || readOnly} members={members} catalog={catalog}
             onChange={change => setSteps(current => current.map(row => row.key === step.key ? { ...row, ...change } : row))} />
           {!readOnly && <>
             <button type="button" disabled={index === 0} onClick={() => move(index, -1)}>{t('上移工序')}</button>
             <button type="button" disabled={index === steps.length - 1} onClick={() => move(index, 1)}>{t('下移工序')}</button>
-            <button type="button" onClick={() => setSteps(current => current.filter(row => row.key !== step.key)
-              .map(row => row.reworkKey === step.key ? { ...row, reworkKey: undefined } : row))}>{t('移除工序')}</button>
+            <button type="button" onClick={() => setSteps(current => {
+              const remaining = current.filter(row => row.key !== step.key).map(row => ({ ...row,
+                inputs: row.inputs.filter(key => key !== step.key), reworkKey: row.reworkKey === step.key ? undefined : row.reworkKey }));
+              return chain(current) ? linkInOrder(remaining) : remaining;
+            })}>{t('移除工序')}</button>
           </>}
         </details>)}
         {!readOnly && <>
           <button type="button" onClick={() => setSteps(current => {
             let next = Math.max(-1, ...current.map(row => row.key)) + 1;
             while (current.some(row => row.nodeId === `step-${next + 1}`)) next++;
-            return [...current, freshStep(next, `step-${next + 1}`)];
+            return [...current, freshStep(next, `step-${next + 1}`, current.at(-1))];
           })}>{t('添加工序')}</button>
           <button type="submit" disabled={!dirty || !steps.length}>{t('保存流水线定义')}</button>
         </>}
@@ -265,7 +317,7 @@ export function PipelineSettings({ room, client, readOnly, openTrajectory }: Pip
       <select value={pipeline?.pipelineId ?? ''} onChange={event => setSelection(event.target.value)} disabled={!room.pipelines.length}>
         <option value="" disabled={readOnly}>{t('新建流水线定义')}</option>
         {room.pipelines.map((row, index) => <option value={row.pipelineId} key={row.pipelineId}>
-          {index + 1} · {orderedNodes(row).map(node => node.nodeId).join(' → ')}
+          {index + 1} · {describeSteps(editSteps(row))}
         </option>)}
       </select>
     </label>
@@ -281,8 +333,10 @@ export function PipelineSettings({ room, client, readOnly, openTrajectory }: Pip
         <p>{t('流水线定义')} <code>{run.pipelineRun.pipelineId}</code></p>
         <pre className="rm-settings-text" aria-label={t('启动参数（JSON）')}>{jsonText(run.pipelineRun.params)}</pre>
       </>}
+      <PipelineProgress run={run} />
       <ol>
         {run.pipelineSteps?.map(step => <li key={step.stepRunId}>
+          <StepInputs step={step} />
           <h4>{step.nodeId} · {t(taskStatusLabel(step.status))}{step.waitingForApproval && ` · ${t('等待审批')}`}</h4>
           <p>{t('执行次数')} {step.attempt} · {t('重试次数')} {step.retryCount} · {t('返工次数')} {step.reworkCount}</p>
           {step.assignee && <p>{step.assignee.name}</p>}

@@ -262,7 +262,7 @@ describe('TemplateCatalog', () => {
     await expect(catalog.get(workspace, 'pipeline', 'build')).resolves.toBeUndefined();
   });
 
-  it('拒绝嵌套凭据、额外字段、未知角色、并行分支、非法返工和错误契约', async () => {
+  it('拒绝嵌套凭据、额外字段、未知角色、断开分支、非法返工和错误契约', async () => {
     const { catalog, store } = templates();
     await catalog.save(workspace, user, modelRole);
     const node = demoPipeline.definition.nodes[0]!;
@@ -281,7 +281,7 @@ describe('TemplateCatalog', () => {
       { ...demoPipeline, definition: { ...demoPipeline.definition, nodes: [{ ...node, model: { ...model, baseURL: credential } }] } },
       { ...demoPipeline, definition: { ...demoPipeline.definition, nodes: [{ ...node, inputContract: { some: { api_key: credential } } }] } },
       { ...demoPipeline, definition: { nodes: [node, { ...node, nodeId: 'two' }, { ...node, nodeId: 'three' }],
-        edges: [{ from: 'step-a', to: 'two' }, { from: 'step-a', to: 'three' }] } },
+        edges: [{ from: 'step-a', to: 'two' }] } },
     ];
     for (const invalid of invalidTemplates) await expect(catalog.save(workspace, user, invalid)).rejects.toThrow();
     expect(store.put).toHaveBeenCalledTimes(1);
@@ -290,6 +290,26 @@ describe('TemplateCatalog', () => {
 });
 
 describe('RoomSetup', () => {
+  it('DAG 模板保存、跨工作区导入和建房保留多源汇合、分支和祖先返工，导入拒绝旁支返工', async () => {
+    const { rooms, ledger, catalog } = await setup();
+    const nodes = ['a', 'b', 'merge', 'c', 'd'].map(nodeId => ({ ...demoPipeline.definition.nodes[0]!, nodeId,
+      ...(nodeId === 'd' ? { reworkTo: 'a' } : {}) }));
+    const edges = [{ from: 'a', to: 'merge' }, { from: 'b', to: 'merge' }, { from: 'merge', to: 'c' }, { from: 'merge', to: 'd' }];
+    const draft = { ...demoPipeline, definition: { nodes, edges } };
+    await catalog.save(otherWorkspace, user, modelRole);
+    await catalog.save(otherWorkspace, user, draft);
+    const bundle = await catalog.exportTemplates(otherWorkspace);
+    const bad = { ...bundle, templates: [{ ...modelRole, version: 1 }, { ...draft, version: 1, definition: { edges,
+      nodes: nodes.map(node => node.nodeId === 'd' ? { ...node, reworkTo: 'c' } : node) } }] };
+    await expect(catalog.previewTemplateImport(workspace, bad)).rejects.toThrow();
+    const preview = await catalog.previewTemplateImport(workspace, bundle);
+    await catalog.importTemplates(workspace, user, bundle, preview.fingerprint, true, []);
+    const created = await rooms.create(createInput('dag-room', { mode: 'pipeline', selection: { pipelineTemplateId: 'build' } }));
+    expect(created.room.configSnapshot.pipeline?.edges).toEqual(edges);
+    expect(validatePipeline(ledger.get('pipelines', created.pipeline!.pipelineId)!)).toEqual(['a', 'b', 'merge', 'c', 'd']);
+    expect(Object.keys(created.pipeline!.agentBindings)).toHaveLength(5);
+  });
+
   it('建房前核验可写仓库，模板预建与重选始终使用同一工作树配置', async () => {
     const directory = await realpath(await mkdtemp(join(tmpdir(), 'room-workspace-')));
     cleanup.push(() => rm(directory, { recursive: true, force: true }));

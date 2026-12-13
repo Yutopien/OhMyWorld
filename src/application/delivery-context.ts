@@ -42,7 +42,8 @@ export class DeliveryContext {
       new TopologyEngine(room.mode).filterContext(member.agentId, {
         ...facts, events: deliveryEvents, ...(report?.roomId === room.roomId ? { reports: [report] } : {}),
       });
-    const upstreamFiles = plan.manifest === undefined || !assignment ? [] : this.pipelineFiles(assignment.graph, plan.manifest, facts);
+    const manifests = plan.manifests ?? (plan.manifest ? [plan.manifest] : []);
+    const upstreamFiles = assignment ? manifests.flatMap(ref => this.pipelineFiles(assignment.graph, ref, facts)) : [];
     const artifacts = new Map(plan.artifacts.map(file => [file.path, file]));
     for (const file of [...upstreamFiles, ...(message.artifacts ?? [])]) artifacts.set(file.path, file);
     return { ...plan, artifacts: [...artifacts.values()] };
@@ -62,10 +63,11 @@ export class DeliveryContext {
     const sender = message.kind === 'question' ? this.options.ledger.get('agents', message.from) : undefined;
     const reply = sender?.lifecycle === 'temporary' && sender.roomId === message.roomId
       ? `请用 room_message 向 ${sender.agentId} 发送 notice 回复，correlationId 填写 ${message.messageId}。` : '';
-    const { task, manifest, artifacts } = plan;
-    const context = task || manifest || artifacts.length > 0 ? JSON.stringify({
+    const { task, manifest, manifests, artifacts } = plan;
+    const context = task || manifest || manifests || artifacts.length > 0 ? JSON.stringify({
       ...(task === undefined ? {} : { task }),
       ...(manifest === undefined ? {} : { upstreamManifest: manifest }),
+      ...(manifests === undefined ? {} : { upstreamManifests: manifests }),
       ...(artifacts.length === 0 ? {} : { artifacts }),
     }) : '';
     return [body, reply, context].filter(Boolean).join('\n\n');

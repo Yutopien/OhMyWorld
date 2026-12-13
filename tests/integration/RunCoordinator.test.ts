@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DomainFacility } from '@deepseek-ai/dsh-storage-domain';
@@ -160,6 +160,119 @@ type Fixture = Awaited<ReturnType<typeof fixture>>;
 
 const resultInput = (taskId: string, overrides: Record<string, unknown> = {}) => ({
   taskId, taskVersion: 1, attempt: 1, status: 'completed' as const, summary: '已完成', artifacts: [], payload: {}, ...overrides,
+});
+
+describe('并行工序调度与合流', () => {
+  async function start(bindings = { A: 'worker', B: 'reviewer', C: 'worker' }, gate: AgentRecord['exitGate'] = 'none') {
+    const f = await fixture({ mode: 'pipeline', workerExitGate: gate });
+    await f.ledger.put('pipelines', { pipelineId: 'dag', roomId, agentBindings: bindings,
+      nodes: Object.keys(bindings).map(nodeId => ({ nodeId, role: nodeId, inputContract: {}, outputContract: {}, completionCriteria: '验收' })),
+      edges: [{ from: 'B', to: 'C' }, { from: 'A', to: 'C' }] });
+    await f.coordinator.startPipeline({ ...scope, pipelineId: 'dag' });
+    const step = (nodeId: string) => f.ledger.list('pipeline_steps').find(row => row.nodeId === nodeId)!;
+    const claim = async (nodeId: keyof typeof bindings, withFile = true) => {
+      const agentId = bindings[nodeId];
+      const sessionId = f.ledger.get('agents', agentId)!.sessionId;
+      const turn = `turn-${nodeId}`;
+      const message = f.assignment(step(nodeId).stepRunId)!;
+      const evidence = { kind: 'multiagent-room', messageId: message.messageId, runId, from: message.from };
+      await f.bus.onInboxReceipt({ kind: 'inserted', sessionId, evidence });
+      await f.bus.onInboxReceipt({ kind: 'claimed', sessionId, turn, evidence });
+      await f.coordinator.onInboxClaimed({ ...scope, sessionId, turn });
+      expect(step(nodeId).status).toBe('running');
+      return async () => {
+        const { stepRunId, attempt } = step(nodeId);
+        const folder = `.multiagent/artifacts/${runId}/${stepRunId}`;
+        await mkdir(join(f.workspace, folder), { recursive: true });
+        const artifacts = withFile ? [{ path: `${folder}/report.txt` }] : [];
+        if (withFile) await writeFile(join(f.workspace, folder, 'report.txt'), nodeId);
+        await writeFile(join(f.workspace, folder, 'manifest.json'), JSON.stringify({ runId, stepRunId, nodeId, attempt,
+          status: 'completed', summary: '已完成', artifacts, data: {}, createdAt: now }));
+        await f.approvalWriter.writeNodeResult(scope, { source: 'model', agentId, senderTurn: turn }, {
+          taskId: stepRunId, status: 'completed', summary: '已完成', payload: {}, artifacts, attempt });
+        await f.coordinator.onNodeResultCommitted(scope);
+        return () => f.coordinator.onTurnEnd({ ...scope, sessionId, turn, outcome: 'completed' });
+      };
+    };
+    async function complete(node: keyof typeof bindings, withFile = true) {
+      const submit = await claim(node, withFile);
+      const endTurn = await submit();
+      await endTurn();
+    }
+    return { ...f, step, claim, complete };
+  }
+
+  it('双根同时执行，逆序完成，收轮后合流一次，重建协调器不重复派发', async () => {
+    const f = await start();
+    expect(f.dispatchRequests().map(row => row.targetId)).toEqual(['worker', 'reviewer']);
+    const a = await f.claim('A');
+    const b = await f.claim('B');
+    await (await b())();
+    const end = await a();
+    expect(f.dispatchRequests()).toHaveLength(2);
+    const restarted = new RunCoordinator({ ledger: f.ledger, bus: f.bus, tasks: f.tasks,
+      readTurnOutcome: async (_session, turn) => turn === 'turn-B' ? 'completed' : undefined });
+    await restarted.reconcile(scope);
+    expect(f.dispatchRequests()).toHaveLength(2);
+    await Promise.all([end(), f.coordinator.reconcile(scope)]);
+    const restore = new RunCoordinator({ ledger: f.ledger, bus: f.bus, tasks: f.tasks, readTurnOutcome: async () => 'completed' });
+    expect((await restore.reconcile(scope)).dispatched).toEqual([]);
+    expect(f.dispatchRequests()).toHaveLength(3);
+    const msg = f.assignment(f.step('C').stepRunId)!;
+    expect(msg.content).toContain(JSON.stringify([f.step('A').outputRef, f.step('B').outputRef]));
+    expect(msg.content).not.toContain('"upstreamManifest":');
+    const finish = await (await f.claim('C'))();
+    expect(f.ledger.get('runs', runId)?.status).toBe('running');
+    await finish();
+    expect(f.ledger.get('pipeline_runs', runId)?.status).toBe('completed');
+  });
+
+  it('同一成员串行执行独立分支，即使重复调度也保留已入队的工序', async () => {
+    const f = await start({ A: 'worker', B: 'worker', C: 'reviewer' });
+    await f.coordinator.reconcile(scope);
+    expect(f.dispatchRequests()).toHaveLength(1);
+    const end = await (await f.claim('A'))();
+    expect(f.dispatchRequests()).toHaveLength(1);
+    await end();
+    expect(f.assignment(f.step('B').stepRunId)).toBeDefined();
+    expect(f.assignment(f.step('C').stepRunId)).toBeUndefined();
+  });
+
+  it('上游只有清单且内容被替换时也拒绝合流', async () => {
+    const f = await start();
+    await f.complete('B', false);
+    await writeFile(join(f.workspace, f.step('B').outputRef!), '{}');
+    await f.complete('A', false);
+    expect(f.ledger.list('artifacts')).toEqual([]);
+    expect(f.step('C')).toMatchObject({ status: 'needs_review', reviewReason: 'artifact_integrity' });
+    expect(f.dispatchRequests()).toHaveLength(2);
+  });
+
+  it('没有收轮证据或结果记录与摘要不符时不放行', async () => {
+    const f = await start();
+    const submit = await f.claim('A');
+    const endTurn = await submit();
+    await f.complete('B');
+    expect(f.dispatchRequests()).toHaveLength(2);
+    await f.ledger.put('pipeline_steps', { ...f.step('A'), outputDigest: '不匹配' });
+    await endTurn();
+    expect(f.dispatchRequests()).toHaveLength(2);
+    expect(f.step('C').status).toBe('pending');
+  });
+
+  it('单支审批不阻断另一成员，放行前核验每个直接前驱的实际归档', async () => {
+    const f = await start(undefined, 'user');
+    await f.complete('A');
+    await f.complete('B');
+    expect(f.dispatchRequests()).toHaveLength(2);
+    const card = f.ledger.list('approvals')[0]!;
+    const file = f.ledger.list('artifacts').find(row => row.subjectId === f.step('B').stepRunId)!;
+    await writeFile(join(f.workspace, file.historyPath), '被篡改');
+    await f.approvals.decide(scope, user, { approvalId: card.approvalId, decision: 'approve' });
+    await f.coordinator.onApprovalDecided(scope);
+    expect(f.step('C')).toMatchObject({ status: 'needs_review', reviewReason: 'artifact_integrity' });
+    expect(f.dispatchRequests()).toHaveLength(2);
+  });
 });
 
 describe('Task 6.2 运行协调与任务推进', () => {

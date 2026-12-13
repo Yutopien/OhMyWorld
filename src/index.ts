@@ -1,3 +1,4 @@
+import { pipelineInputs } from './application/pipeline-inputs';
 import { memberPresets } from './runtime/member-presets';
 import { createHash, randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
@@ -367,11 +368,10 @@ function promptTask(ledger: LedgerReader, member: AgentRecord): string {
   const pipeline = pipelineRun && ledger.get('pipelines', pipelineRun.pipelineId);
   if (!step || pipeline?.roomId !== member.roomId || pipeline.agentBindings[step.nodeId] !== member.agentId) return '';
   const node = pipeline.nodes.find(item => item.nodeId === step.nodeId);
-  const previousId = pipeline.edges.find(edge => edge.to === step.nodeId)?.from;
-  const previous = previousId && ledger.list('pipeline_steps').find(row => row.runId === step.runId && row.nodeId === previousId);
+  const inputs = pipelineInputs(pipeline, ledger.list('pipeline_steps').filter(row => row.runId === step.runId), step.nodeId);
   const manifestRef = `${artifactDirectory(step.runId, subjectId, step.nodeId)}/manifest.json`;
   return JSON.stringify({ taskId: subjectId, attempt: step.attempt, node, manifestRef,
-    artifactRef: previous ? previous.outputRef : undefined });
+    ...(inputs.multiple ? { artifactRefs: inputs.refs } : { artifactRef: inputs.refs[0] }) });
 }
 
 async function attachNativeRoom(ctx: HostContext, native: NativeRoomServices, ledger: RunLedger, disposed: () => boolean) {

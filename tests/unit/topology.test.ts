@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { TopologyEngine, TopologyError, validatePipeline } from '../../src/topology';
+import { pipelineCandidates, TopologyEngine, TopologyError, validatePipeline } from '../../src/topology';
 import type {
   TopologyAgent, TopologyApproval, TopologyPipeline, TopologyReport, TopologyStep, TopologyTask,
 } from '../../src/topology';
@@ -273,18 +273,18 @@ describe('顺序流水线策略', () => {
     })).toMatchObject({ next: 'dispatch', nextSubjectId: 'C' });
   });
 
-  it('流水线拒绝分叉、汇合和非法返工回边', () => {
+  it('流水线允许分叉与汇合，拒绝非祖先返工回边', () => {
     const fork: TopologyPipeline = {
       ...pipeline(['A', 'B', 'C']),
       edges: [{ from: 'A', to: 'B' }, { from: 'A', to: 'C' }],
     };
-    expect(() => validatePipeline(fork)).toThrow(TopologyError);
+    expect(validatePipeline(fork)).toEqual(['A', 'B', 'C']);
 
     const merge: TopologyPipeline = {
       ...pipeline(['A', 'B', 'C']),
       edges: [{ from: 'A', to: 'C' }, { from: 'B', to: 'C' }],
     };
-    expect(() => validatePipeline(merge)).toThrow(TopologyError);
+    expect(validatePipeline(merge)).toEqual(['A', 'B', 'C']);
 
     const forwardRework = pipeline(['A', 'B', 'C'], { B: 'C' });
     expect(() => validatePipeline(forwardRework)).toThrow(TopologyError);
@@ -293,7 +293,74 @@ describe('顺序流水线策略', () => {
 
     const legalRework = pipeline(['A', 'B', 'C'], { C: 'A' });
     expect(validatePipeline(legalRework)).toEqual(['A', 'B', 'C']);
-    expect(() => new TopologyEngine('pipeline').init([resident('agent-a')], { pipeline: fork })).toThrow(TopologyError);
+    expect(() => validatePipeline({ ...fork, nodes: pipeline(['A', 'B', 'C'], { C: 'B' }).nodes })).toThrow(TopologyError);
+  });
+
+  it('多起点多终点按稳定层序排列，拒绝环、重复、非法引用和孤立分支', () => {
+    const base = pipeline(['E', 'B', 'C', 'A', 'D'], { D: 'B' });
+    const edges = [{ from: 'C', to: 'D' }, { from: 'C', to: 'E' }, { from: 'A', to: 'C' }, { from: 'B', to: 'C' }];
+    const graph = { ...base, edges };
+    expect(validatePipeline(graph)).toEqual(['B', 'A', 'C', 'E', 'D']);
+    expect(validatePipeline({ ...base, edges: [...edges].reverse() })).toEqual(validatePipeline(graph));
+    for (const invalid of [
+      { ...graph, edges: [...edges, { from: 'D', to: 'A' }] },
+      { ...graph, edges: [...edges, edges[0]!] },
+      { ...graph, edges: [...edges, { from: 'C', to: 'X' }] },
+      { ...graph, edges: edges.slice(1) },
+      { ...graph, nodes: [...base.nodes, base.nodes[1]!] },
+      { ...graph, agentBindings: { ...base.agentBindings, unknown: 'ghost' } },
+    ]) expect(() => validatePipeline(invalid)).toThrow(TopologyError);
+  });
+
+  it('可运行分支独立选人，候选保留同一成员多项，运行中的同一成员不能再次派发', () => {
+    const graph = { ...pipeline(['A', 'B', 'C', 'D']), agentBindings: { A: 'a', B: 'b', C: 'b', D: 'd' },
+      edges: ['B', 'C', 'D'].map(to => ({ from: 'A', to })) };
+    const steps: TopologyStep[] = [
+      { nodeId: 'A', stepRunId: 's-a', status: 'completed', outputRef: 'a.json', attempt: 1 },
+      { nodeId: 'B', stepRunId: 's-b', status: 'ready', attempt: 1 },
+      { nodeId: 'C', stepRunId: 's-c', status: 'assigned', attempt: 1 },
+      { nodeId: 'D', stepRunId: 's-d', status: 'pending', attempt: 1 },
+    ];
+    expect(pipelineCandidates(graph, [])).toEqual([]);
+    expect(pipelineCandidates(graph, steps)).toEqual(['B', 'C', 'D']);
+    const engine = new TopologyEngine('pipeline');
+    engine.init([resident('b'), resident('d')], { pipeline: graph });
+    expect(engine.selectNextSpeaker({ steps: [steps[0]!, steps[3]!] }).stepRunId).toBe('s-d');
+    expect(engine.selectNextSpeaker({ steps, availableSpeakerIds: ['d'] }).stepRunId).toBe('s-d');
+    const running: TopologyStep[] = [{ ...steps[1]!, attempt: 2, status: 'running' }, ...steps];
+    expect(pipelineCandidates(graph, running)).toEqual(['C', 'D']);
+    expect(engine.selectNextSpeaker({ steps: running }).stepRunId).toBe('s-d');
+    expect(engine.shouldTerminate({ steps: steps.map(step => ({ ...step, status: step.nodeId === 'C' ? 'running' : 'completed' })) })).toBe(false);
+    expect(engine.shouldTerminate({ steps: steps.map(step => ({ ...step, status: step.nodeId === 'C' ? 'skipped' : 'completed' })) })).toBe(true);
+    expect(engine.onMessage({ messageId: 'one', kind: 'node_result', from: 'd', nodeId: 'D', status: 'completed' }).next).not.toBe('finish');
+  });
+
+  it('汇合等待全部直接前驱，按拓扑序交付已完成分支，排除祖先、跳过工序和过期版本', () => {
+    const graph = { ...pipeline(['A', 'B', 'C', 'D']), edges: [
+      { from: 'C', to: 'D' }, { from: 'A', to: 'B' }, { from: 'B', to: 'D' }, { from: 'A', to: 'C' },
+    ] };
+    const engine = new TopologyEngine('pipeline');
+    engine.init([resident('agent-d')], { pipeline: graph });
+    const steps: TopologyStep[] = ['A', 'C', 'B'].map(nodeId => ({ nodeId, stepRunId: 'step-' + nodeId, status: 'completed',
+      attempt: 1, outputRef: nodeId + '.json', outputFiles: [{ path: nodeId, role: 'code' }] }));
+    steps.push({ nodeId: 'D', stepRunId: 'step-D', status: 'pending', attempt: 1 });
+    const context = (rows: TopologyStep[]) => engine.filterContext('agent-d', { steps: rows, currentStepId: 'step-D' });
+    expect(context(steps)).toMatchObject({ manifests: ['B.json', 'C.json'], artifacts: [{ path: 'B' }, { path: 'C' }] });
+    expect(context(steps)).not.toHaveProperty('manifest');
+    expect(pipelineCandidates(graph, steps)).toEqual(['D']);
+    expect(engine.selectNextSpeaker({ steps }).stepRunId).toBe('step-D');
+    for (const status of ['completed', 'running', 'needs_review', 'failed', 'awaiting_reply'] as const) {
+      const blocked = [...steps, { nodeId: 'C', stepRunId: 'step-C', status, attempt: 2 }];
+      expect(pipelineCandidates(graph, blocked)).toEqual([]);
+      expect(engine.selectNextSpeaker({ steps: blocked }).agentId).toBeNull();
+      expect(context(blocked).task).toBeUndefined();
+      expect(context(blocked).artifacts).toEqual([]);
+      expect(context(blocked).manifests).toBeUndefined();
+    }
+    const skipped: TopologyStep[] = [...steps, { ...steps[1]!, attempt: 2, status: 'skipped' }];
+    expect(pipelineCandidates(graph, skipped)).toEqual(['D']);
+    expect(context(skipped)).toMatchObject({ manifests: ['B.json'], artifacts: [{ path: 'B' }] });
+    expect(context(skipped)).not.toHaveProperty('manifest');
   });
 });
 

@@ -8,7 +8,7 @@ import { PipelineSettings } from './PipelineSettings';
 import { RoomAdvancedSettingsFields, readRoomAdvancedSettings } from './RoomAdvancedSettingsFields';
 import { TemplateLibrary } from './TemplateLibrary';
 
-const modes = { roundtable: '自由圆桌', supervisor: '主管-专员', pipeline: '顺序流水线', debate: '对抗辩论' } as const;
+const modes = { roundtable: '自由圆桌', supervisor: '主管-专员', pipeline: '流水线', debate: '对抗辩论' } as const;
 const reportingStyles = { milestone: '里程碑', 'fully-automatic': '全自动', 'live-stream': '实时流' } as const;
 
 type SummaryModel = NonNullable<RoomReadView['configSnapshot']['summarizationModel']>;

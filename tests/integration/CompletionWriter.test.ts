@@ -498,6 +498,78 @@ describe('Task 5.2 节点结果与联合写入', () => {
   });
 });
 
+async function parallelLeaves() {
+  const s = await setup('pipeline');
+  const ids = ['start', 'left', 'right'];
+  await s.ledger.transaction(tx => {
+    tx.put('pipelines', { pipelineId: 'pipeline', roomId: scope.roomId,
+      nodes: ids.map(nodeId => ({ nodeId, role: '执行', inputContract: {}, outputContract: {}, completionCriteria: '交付' })),
+      edges: [{ from: 'start', to: 'left' }, { from: 'start', to: 'right' }],
+      agentBindings: { start: 'root', left: 'writer', right: 'reviewer' } });
+    tx.put('pipeline_runs', { ...scope, pipelineId: 'pipeline', status: 'running', currentStepId: 'left', params: {}, updatedAt: now });
+    for (const nodeId of ids) tx.put('pipeline_steps', { runId: scope.runId, stepRunId: `step-${nodeId}`, nodeId,
+      attempt: 1, retryCount: 0, reworkCount: 0, lastEventSeq: 0,
+      ...(nodeId === 'start' ? { status: 'completed', outputDigest: 'root-output' } : { status: 'running', claimedTurn: turn }) });
+  });
+  const writer = s.makeWriter();
+  const manifest = (nodeId: string, status: 'completed' | 'failed') => s.putFile(`.multiagent/artifacts/run/step-${nodeId}/manifest.json`,
+    JSON.stringify({ runId: scope.runId, stepRunId: `step-${nodeId}`, nodeId, status, attempt: 1, summary: '结果', artifacts: [], data: {}, createdAt: now }));
+  const finish = async (nodeId: string, status: 'completed' | 'failed') => {
+    await manifest(nodeId, status);
+    return writer.writeNodeResult(scope, model(nodeId === 'left' ? 'writer' : 'reviewer'),
+      result({ taskId: `step-${nodeId}`, taskVersion: 1, attempt: 1, status }));
+  };
+  return { ...s, writer, manifest, finish };
+}
+
+it('首个叶工序失败不终止其他执行中的分支，另一叶仍能独立上报', async () => {
+  const s = await parallelLeaves();
+  await s.finish('right', 'failed');
+  expect(s.ledger.get('runs', scope.runId)?.status).toBe('running');
+  expect(s.ledger.get('pipeline_steps', 'step-left')?.status).toBe('running');
+  await s.finish('left', 'completed');
+  expect(s.ledger.get('pipeline_steps', 'step-right')?.status).toBe('failed');
+  expect(new ExecutionGraph(s.ledger, scope).isSettled()).toBe(false);
+  expect(s.ledger.get('runs', scope.runId)?.status).not.toBe('completed');
+});
+
+it('人工完成非指针叶子时等全部分支放行，最后一叶完成才结项', async () => {
+  const s = await parallelLeaves();
+  for (const node of ['right', 'left']) {
+    const id = `step-${node}`;
+    await s.ledger.update('pipeline_steps', id, row => ({ ...row, status: 'needs_review' }));
+    await s.manifest(node, 'completed');
+    await s.writer.completeManually(scope, { source: 'user', userId: 'user' },
+      { taskId: id, attempt: 1, completionNote: '已验收', artifactsConfirmed: true });
+    expect(s.ledger.get('runs', scope.runId)?.status).toBe(node === 'right' ? 'running' : 'completed');
+    expect(s.ledger.get('pipeline_runs', scope.runId)?.currentStepId).toBe(node === 'right' ? 'left' : undefined);
+  }
+  expect(s.ledger.list('mailbox')).toHaveLength(0);
+});
+
+it('最后一个在跑分支完成才进入待核验，人工核验不得代替并行叶的模型收轮', async () => {
+  const s = await parallelLeaves();
+  await s.ledger.update('pipeline_steps', 'step-right', row => ({ ...row, status: 'needs_review' }));
+  await s.finish('left', 'completed');
+  for (const table of ['runs', 'pipeline_runs'] as const) expect(s.ledger.get(table, scope.runId)?.status).toBe('needs_review');
+  await s.manifest('right', 'completed');
+  await s.writer.completeManually(scope, { source: 'user', userId: 'user' },
+    { taskId: 'step-right', attempt: 1, completionNote: '已验收', artifactsConfirmed: true });
+  expect(new ExecutionGraph(s.ledger, scope).isSettled()).toBe(true);
+  for (const table of ['runs', 'pipeline_runs'] as const) expect(s.ledger.get(table, scope.runId)?.status).toBe('running');
+  expect(s.ledger.list('mailbox').map(row => row.taskId)).toEqual(['step-left']);
+});
+
+it('同一成员不可同时领取两个并行工序，前驱返工后旧领取不能上报', async () => {
+  const s = await parallelLeaves();
+  await s.ledger.update('pipelines', 'pipeline', row => ({ ...row, agentBindings: { ...row.agentBindings, right: 'writer' } }));
+  await expect(s.finish('left', 'completed')).rejects.toMatchObject({ code: 'node/conflict' });
+  await s.ledger.update('pipeline_steps', 'step-right', row => ({ ...row, status: 'pending' }));
+  await s.ledger.update('pipeline_steps', 'step-start', row => ({ ...row, status: 'ready', attempt: 2 }));
+  await expect(s.finish('left', 'completed')).rejects.toMatchObject({ code: 'node/conflict' });
+  expect(s.ledger.list('mailbox')).toHaveLength(0);
+});
+
 async function setupPipeline(isolated = false) {
   const s = await setup('pipeline', isolated ? 'none' : 'user', isolated);
   const first: PipelineStepRecord = {

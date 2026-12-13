@@ -4,6 +4,7 @@ import type { RoomExecutionRef, RoomNodeView, RoomReadView } from '../../src/con
 import { useRoomText } from '../room-client';
 import { memberStatusLabel, useDrawerOperation } from './MembersTab';
 import type { RoomDrawerProps } from './RoomDrawer';
+import { PipelineProgress, StepInputs } from './PipelineProgress';
 
 export function NodeExitGate({ node, client, readOnly }: {
   node: Pick<RoomNodeView, 'agentId' | 'exitGate' | 'canSetExitGate'>;
@@ -62,7 +63,7 @@ export function NodeGraphTab(props: NodeGraphProps) {
 
 function Edge({ from, to, kind }: { from: string; to: string; kind: 'parent' | 'dependency' | 'pipeline' }) {
   const t = useRoomText();
-  const labels = { parent: '创建关系', dependency: '任务依赖', pipeline: '工序顺序' } as const;
+  const labels = { parent: '创建关系', dependency: '任务依赖', pipeline: '工序依赖' } as const;
   return <span className={`room-drawer-edge room-drawer-edge-${kind}`}>
     {from}{' '}
     <span aria-hidden="true" style={{ display: 'inline-block', width: '1.5em', borderTop: `1px ${kind === 'parent' ? 'solid' : 'dashed'}`, verticalAlign: 'middle' }} />
@@ -105,7 +106,7 @@ function PipelineGraph({ room, client, readOnly, openAgent, openExecution }: Nod
   const agents = new Map(room.nodes.map(node => [node.agentId, node]));
   return <>
     {room.pipelines.map(pipeline => {
-      const names = new Map(pipeline.nodes.map(node => [node.nodeId, node.role]));
+      const names = new Map(pipeline.nodes.map(node => [node.nodeId, `${node.nodeId} · ${node.role}`]));
       return <article key={pipeline.pipelineId} className="room-drawer-card">
         <h4>{t('流水线')} · {pipeline.pipelineId}</h4>
         <ul>{pipeline.nodes.map(definition => {
@@ -118,15 +119,17 @@ function PipelineGraph({ room, client, readOnly, openAgent, openExecution }: Nod
                 readOnly={readOnly || !pipeline.edges.some(edge => edge.from === definition.nodeId)} /></> : t('未绑定成员')}
           </li>;
         })}</ul>
-        <ul>{pipeline.edges.map(edge => <li key={`${edge.from}:${edge.to}`}>
+        <ul>{pipeline.edges.map(edge => <li key={JSON.stringify([edge.from, edge.to])}>
           <Edge kind="pipeline" from={names.get(edge.from) ?? edge.from} to={names.get(edge.to) ?? edge.to} />
         </li>)}</ul>
       </article>;
     })}
     {room.runs.filter(run => run.pipelineSteps?.length).map(run => <article key={run.runId} className="room-drawer-card">
       <h4>{t('运行')} · {run.runId}</h4>
+      <PipelineProgress run={run} />
       <ul>{run.pipelineSteps?.map(step => <li key={step.stepRunId}>
-        <button type="button" onClick={() => openExecution(step.executionRef)}>{step.definition?.role ?? step.nodeId}</button>
+        <button type="button" onClick={() => openExecution(step.executionRef)}>{step.nodeId}{step.definition && ` · ${step.definition.role}`}</button>
+        <StepInputs step={step} />
         {' · '}{t(step.status === 'awaiting_reply' ? '等待回复' : step.status)}
         {step.waitingForApproval && <> · <strong style={{ color: 'var(--dsw-alias-state-warn-primary)' }}>{t('等待审批')}</strong></>}
         {step.assignee && <> · {step.assignee.name} · {step.assignee.provider}/{step.assignee.model}</>}

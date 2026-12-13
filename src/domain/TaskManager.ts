@@ -476,7 +476,7 @@ export class TaskManager {
     }
     const at = this.now();
     const next = this.advanceAttempt(tx, graph, target, 'rework', principalId, at);
-    if (next.status === 'ready') this.invalidateDirect(tx, graph, target, at);
+    if (next.status === 'ready' || target.type === 'pipeline_step') this.invalidateDownstream(tx, graph, target, at);
     graph.audit(tx, this.newId(), target, principalId, 'rework/start', at, {
       sourceId: source.id, sourceAttempt: source.row.attempt, attempt: next.attempt, reason: request.reason,
       ...(request.approvalId === undefined ? {} : { approvalId: request.approvalId }),
@@ -516,11 +516,18 @@ export class TaskManager {
     if (!graph.isReleased(previous)) return;
     const at = this.now();
     const queue = graph.downstream(previous);
+    const reconciled = new Set<string>();
     for (let index = 0; index < queue.length; index++) {
       const id = queue[index]?.id;
-      if (id === undefined) continue;
+      if (id === undefined || reconciled.has(id)) continue;
       const target = graph.require(id);
       if (!graph.dependenciesReleased(target)) continue;
+      // 只有所有输入就绪后才去重。不同长度的路径可能在稍后才到达同一个合流点。
+      reconciled.add(id);
+      if (target.type === 'pipeline_step' && target.row.status === 'skipped') {
+        queue.push(...graph.downstream(target));
+        continue;
+      }
       if (target.row.status === 'blocked' && target.row.blockedByApprovalIds !== undefined) {
         const ready = transitionTask(executionState(target), {
           type: 'readiness_checked', dependenciesSatisfied: true, approvalsSatisfied: true,
@@ -547,7 +554,7 @@ export class TaskManager {
       });
       if (!ready) continue;
       const next = this.advanceAttempt(tx, graph, target, 'rework', 'orchestrator', at, ready.state);
-      if (next.status === 'ready') this.invalidateDirect(tx, graph, target, at);
+      if (next.status === 'ready' && target.type === 'task') this.invalidateDownstream(tx, graph, target, at);
       graph.audit(tx, this.newId(), target, 'orchestrator', 'rework/cascade', at, { attempt: next.attempt });
     }
   }
@@ -608,12 +615,29 @@ export class TaskManager {
     return { taskId: target.id, attempt: row.attempt + 1, status: proposed.state.status };
   }
 
-  private invalidateDirect(tx: LedgerTransaction, graph: ExecutionGraph, source: ExecutionSubject, at: number): void {
-    for (const target of graph.downstream(source)) {
+  private invalidateDownstream(tx: LedgerTransaction, graph: ExecutionGraph, source: ExecutionSubject, at: number): void {
+    // 主管任务按层传播。流水线必须同时冻结整个可达子图，避免旁路先抵达合流点时复用旧结果。
+    const pending = new Set(graph.downstream(source).map(step => step.id));
+    for (const id of pending) {
+      const target = graph.require(id);
+      if (target.type === 'pipeline_step') {
+        if (['assigned', 'running', 'awaiting_reply'].includes(target.row.status)) {
+          throw new TaskError('task/rework-conflict', '请先结束依赖当前结果的在途工序');
+        }
+        for (const next of graph.downstream(target)) pending.add(next.id);
+      }
       const invalidated = transitionTask(executionState(target), { type: 'invalidate' });
-      if (invalidated) {
-        const saved = savedResult(target);
-        graph.write(tx, target, { ...saved, status: invalidated.state.status }, at, oldEvidenceToReplace(saved));
+      if (!invalidated) continue;
+      const saved = savedResult(target);
+      graph.write(tx, target, { ...saved, status: invalidated.state.status }, at, oldEvidenceToReplace(saved));
+      if (target.type !== 'pipeline_step') continue;
+      for (const gate of graph.approvals()) {
+        if (!graph.ownsApproval(target, gate) || gate.status !== 'pending') continue;
+        const status = transitionApproval(gate.status, { type: 'supersede' });
+        if (!status) continue;
+        tx.put('approvals', { ...gate, status, decidedBy: 'orchestrator', decidedAt: at, comment: '上游返工，交接结果失效' });
+        graph.removeApprovalBlock(tx, gate.approvalId, at);
+        graph.audit(tx, this.newId(), target, 'orchestrator', 'rework/supersede-approval', at, { approvalId: gate.approvalId });
       }
     }
   }
@@ -822,16 +846,12 @@ export class ExecutionGraph {
 
   reworkStart(subject: ExecutionSubject): ExecutionSubject {
     if (subject.type === 'task' || subject.node.reworkTo === undefined) return subject;
-    const visited = new Set([subject.node.nodeId]);
-    let cursor = subject.node.nodeId;
-    while (cursor !== subject.node.reworkTo) {
-      const upstream = this.pipeline?.definition.edges.filter(edge => edge.to === cursor) ?? [];
-      const previous = upstream.length === 1 ? upstream[0]?.from : undefined;
-      if (previous === undefined || visited.has(previous)) throw new TaskError('task/rework-conflict', '工序返工点须是当前工序或其前序工序');
-      visited.add(previous);
-      cursor = previous;
+    const ancestors = new Set([subject.node.nodeId]);
+    for (const id of ancestors) {
+      for (const edge of this.pipeline?.definition.edges ?? []) if (edge.to === id) ancestors.add(edge.from);
     }
-    const start = this.stepForNode(cursor);
+    if (!ancestors.has(subject.node.reworkTo)) throw new TaskError('task/rework-conflict', '工序返工点须是当前工序或其前序工序');
+    const start = this.stepForNode(subject.node.reworkTo);
     if (!start) throw new TaskError('task/rework-conflict', '返工起点没有已记录工序');
     return start;
   }
@@ -839,7 +859,7 @@ export class ExecutionGraph {
   dependencyIds(subject: ExecutionSubject): (string | undefined)[] {
     if (subject.type === 'task') return [...new Set(subject.row.dependsOn)].sort();
     return this.pipeline?.definition.edges.filter(edge => edge.to === subject.node.nodeId)
-      .map(edge => this.stepForNode(edge.from)?.id) ?? [];
+      .map(edge => this.stepForNode(edge.from)?.id).sort() ?? [];
   }
 
   downstream(subject: ExecutionSubject): ExecutionSubject[] {
@@ -851,22 +871,37 @@ export class ExecutionGraph {
     }) ?? [];
   }
 
-  nextStepNode(subject: ExecutionSubject): string | undefined {
-    if (subject.type !== 'pipeline_step') return undefined;
-    return this.pipeline?.definition.edges.find(edge => edge.from === subject.node.nodeId)?.to;
+  /** 工序尚未实例化时，审批卡仍须列出其节点，已实例化的使用运行编号。 */
+  downstreamRefs(subject: ExecutionSubject): string[] {
+    if (subject.type === 'task') return this.downstream(subject).map(item => item.id);
+    return this.pipeline?.definition.edges.filter(edge => edge.from === subject.node.nodeId)
+      .map(edge => this.stepForNode(edge.to)?.id ?? edge.to) ?? [];
   }
 
+  /** 单后继的旧回执兼容字段，分叉时不指定唯一后继。 */
+  nextStepNode(subject: ExecutionSubject): string | undefined {
+    if (subject.type !== 'pipeline_step') return undefined;
+    const edges = this.pipeline?.definition.edges.filter(edge => edge.from === subject.node.nodeId);
+    return edges?.length === 1 ? edges[0]?.to : undefined;
+  }
+
+  /** 仅供旧界面展示，任何一条分支结束都不能清空其他分支的展示位置。 */
   nextUnreleasedStep(subject: ExecutionSubject): string | undefined {
-    let current = subject;
-    const seen = new Set<string>();
-    for (let nodeId = this.nextStepNode(current); nodeId !== undefined; nodeId = this.nextStepNode(current)) {
-      if (seen.has(nodeId)) throw new TaskError('task/invalid-tree', '流水线工序形成循环');
-      seen.add(nodeId);
-      const next = this.stepForNode(nodeId);
-      if (!next || !this.isReleased(next)) return nodeId;
-      current = next;
-    }
-    return undefined;
+    if (subject.type !== 'pipeline_step' || !this.pipeline) return undefined;
+    const nodes = this.pipeline.definition.nodes.map(node => node.nodeId);
+    const unresolved = nodes.filter(id => {
+      const step = this.stepForNode(id);
+      return !step || (step.row.status !== 'completed' && step.row.status !== 'skipped');
+    });
+    return unresolved.find(id => this.stepForNode(id)?.row.status === 'running') ?? unresolved.find(id => {
+      const step = this.stepForNode(id);
+      return step && this.dependenciesReleased(step);
+    }) ?? unresolved[0];
+  }
+
+  hasConcurrentStep(subject: ExecutionSubject): boolean {
+    return subject.type === 'pipeline_step' && this.all().some(other => other.id !== subject.id &&
+      (other.row.status === 'running' || other.row.status === 'awaiting_reply') && this.assignee(other) === this.assignee(subject));
   }
 
   checkpoint(subject: ExecutionSubject): CheckpointRecord | undefined {
@@ -877,14 +912,18 @@ export class ExecutionGraph {
 
   inputDigest(subject: ExecutionSubject): string | undefined {
     const inputs: JsonValue[] = [];
-    for (const id of this.dependencyIds(subject)) {
+    const ids = this.dependencyIds(subject);
+    const merge = subject.type === 'pipeline_step' && ids.length > 1;
+    for (const id of ids) {
       const upstream = id === undefined ? undefined : this.get(id);
-      if (upstream?.row.status === 'skipped') inputs.push([id!, 'skipped']);
-      else if (upstream?.row.status === 'completed' && upstream.row.outputDigest !== undefined) {
-        inputs.push([id!, upstream.row.outputDigest]);
-      } else return undefined;
+      if (!upstream) return undefined;
+      const digest = upstream.row.status === 'skipped' ? 'skipped'
+        : upstream.row.status === 'completed' ? upstream.row.outputDigest : undefined;
+      if (digest === undefined) return undefined;
+      inputs.push(merge ? [upstream.id, upstream.row.attempt, digest] : [upstream.id, digest]);
     }
-    const inputRef = this.checkpoint(subject)?.inputRef ?? (subject.type === 'pipeline_step' ? subject.row.inputRef : undefined);
+    // 合流输入以所有前驱的证据为准，旧的单一 inputRef 不能代表整个输入集合。
+    const inputRef = merge ? undefined : this.checkpoint(subject)?.inputRef ?? (subject.type === 'pipeline_step' ? subject.row.inputRef : undefined);
     const contract: JsonValue = subject.type === 'task' ? [subject.row.taskVersion, subject.row.objective,
       subject.row.acceptance, subject.row.writeScope] : [subject.node.inputContract, this.pipeline?.run.params ?? {}];
     return executionDigest(['execution-input', contract, inputRef ?? null, inputs]);
@@ -923,10 +962,16 @@ export class ExecutionGraph {
   }
 
   dependenciesReleased(subject: ExecutionSubject): boolean {
-    return this.dependencyIds(subject).every(id => {
+    const dependencies = new Set(this.dependencyIds(subject));
+    for (const id of dependencies) {
       const upstream = id === undefined ? undefined : this.get(id);
-      return upstream !== undefined && this.isReleased(upstream);
-    }) && (subject.row.blockedByApprovalIds ?? []).every(id => {
+      if (!upstream || !this.isReleased(upstream)) return false;
+      // 跳过的工序没有可失效的产物，上游返工期间仍须等待该路径恢复放行。
+      if (upstream.type === 'pipeline_step' && upstream.row.status === 'skipped') {
+        for (const prior of this.dependencyIds(upstream)) dependencies.add(prior);
+      }
+    }
+    return (subject.row.blockedByApprovalIds ?? []).every(id => {
       const gate = this.reader.get('approvals', id);
       if (gate?.runId !== this.run.runId || gate.roomId !== this.room.roomId || gate.status !== 'approved') return false;
       const sourceId = gate.taskId ?? gate.pipelineStepId;
@@ -995,10 +1040,27 @@ export class ExecutionGraph {
     return this.all().some(item => ['awaiting_reply', 'needs_review', 'failed'].includes(item.row.status));
   }
 
+  /** 仅在没有其他分支可以继续收件或执行时，才由局部待核验转到运行待核验。 */
+  waitingForPipelineReview(): boolean {
+    if (!this.pipeline) return false;
+    const steps = this.all();
+    return steps.some(step => step.row.status === 'needs_review') &&
+      !steps.some(step => ['running', 'assigned', 'awaiting_reply'].includes(step.row.status));
+  }
+
+  hasModelLeaf(): boolean {
+    if (!this.pipeline) return false;
+    const parents = new Set(this.pipeline.definition.edges.map(edge => edge.from));
+    return this.all().some(step => step.type === 'pipeline_step' && !parents.has(step.node.nodeId) &&
+      step.row.status === 'completed' && step.row.completionSource !== 'manual');
+  }
+
   isSettled(): boolean {
-    const all = this.all();
-    return (this.pipeline === undefined || all.length === this.pipeline.definition.nodes.length) &&
-      all.every(item => this.isReleased(item));
+    if (!this.pipeline) return this.all().every(item => this.isReleased(item));
+    return this.pipeline.definition.nodes.length > 0 && this.pipeline.definition.nodes.every(node => {
+      const step = this.stepForNode(node.nodeId);
+      return step !== undefined && this.isReleased(step) && this.dependenciesReleased(step);
+    });
   }
 
   recordProgress(tx: LedgerTransaction, status: RunRecord['status'], now: number, nextNodeId?: string, clearStep = false): void {

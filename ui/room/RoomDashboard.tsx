@@ -3,7 +3,7 @@ import type { RoomDashboardEntry } from '../../src/contracts';
 import { roomErrorText, useRoomText } from '../room-client';
 import type { RoomClient } from '../room-client';
 
-export const modes = { roundtable: '自由圆桌', supervisor: '主管-专员', pipeline: '顺序流水线', debate: '对抗辩论' } as const;
+export const modes = { roundtable: '自由圆桌', supervisor: '主管-专员', pipeline: '流水线', debate: '对抗辩论' } as const;
 export type OpenRoom = (roomId: string, approvalId?: string) => void;
 
 /** 仅在大厅可见时读取跨房间摘要，手动刷新会取消尚未完成的请求。 */

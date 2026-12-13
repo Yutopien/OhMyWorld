@@ -6,6 +6,7 @@ import type { RoomAction, RoomApprovalView, RoomArtifactView, RoomExecutionRef, 
 import { RoomArtifactPreview, useRoomText } from '../room-client';
 import { isActiveResident, jsonRecord, splitLines, useDrawerOperation } from './MembersTab';
 import type { RoomDrawerProps } from './RoomDrawer';
+import { PipelineProgress, StepInputs } from './PipelineProgress';
 
 const statusLabels = {
   pending: '待分配', assigned: '已分配', running: '运行中', awaiting_reply: '等待回复', blocked: '受阻',
@@ -101,8 +102,10 @@ export function TaskBoardTab(props: TaskBoardProps) {
         {canCreate && creating !== run.runId && <button type="button" onClick={() => setCreating(run.runId)}>{t('新建任务')}</button>}
         {canCreate && creating === run.runId && <TaskCreateForm {...props} run={run} close={() => setCreating(undefined)} />}
         {tasks.length > 0 && <ul>{tasks.map(task => branch(task, run))}</ul>}
+        {steps.length > 0 && <PipelineProgress run={run} />}
         {steps.length > 0 && <ol>{steps.map(step => <li key={step.stepRunId}>
-          <ExecutionCard {...props} item={step} run={run} title={step.definition?.role ?? step.nodeId}>
+          <ExecutionCard {...props} item={step} run={run} title={step.definition ? `${step.nodeId} · ${step.definition.role}` : step.nodeId}>
+            <StepInputs step={step} />
             {step.definition && <p>{t('验收条件')} · {step.definition.completionCriteria}</p>}
           </ExecutionCard>
         </li>)}</ol>}

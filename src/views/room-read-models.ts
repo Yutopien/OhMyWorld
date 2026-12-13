@@ -7,6 +7,7 @@ import type {
 import { roomPhase } from '../contracts/room-dashboard';
 import type { RoomDashboardEntry } from '../contracts/room-dashboard';
 import { totalTokens } from '../domain/BudgetMonitor';
+import { ExecutionGraph } from '../domain/TaskManager';
 import type { LedgerReader, LedgerTableName } from '../storage';
 import { tableSchemas } from '../types';
 import type {
@@ -92,7 +93,8 @@ function snapshotRoom(ledger: LedgerReader, roomId: string) {
 function eventLedger(data: RoomSnapshot): LedgerReader {
   const tables: Partial<{ [N in LedgerTableName]: TableRecords[N][] }> = {
     rooms: [data.room], agents: data.agents, runs: data.runs, tasks: data.tasks, pipeline_steps: data.steps,
-    checkpoints: data.checkpoints, mailbox: data.messages,
+    checkpoints: data.checkpoints, mailbox: data.messages, approvals: data.approvals,
+    pipeline_runs: data.pipelineRuns, pipelines: data.pipelines,
   };
   return {
     list<N extends LedgerTableName>(table: N): TableRecords[N][] { return tables[table] ?? []; },
@@ -345,12 +347,25 @@ function projectRuns(data: RoomSnapshot, executions: readonly Execution[], membe
     const tasks: RoomTaskDetailView[] = [];
     const pipelineSteps: NonNullable<RoomRunDetailView['pipelineSteps']>[number][] = [];
     const pipelineRun = data.pipelineRuns.find(row => row.runId === run.runId);
+    const pipeline = data.pipelines.find(row => row.pipelineId === pipelineRun?.pipelineId);
+    // Use the same release rules as dispatch, including approval gates and manual completion.
+    const released = new Set<string>();
+    if (pipeline && data.room.mode === 'pipeline' && run.mode === 'pipeline') {
+      const graph = new ExecutionGraph(eventLedger(data), run);
+      for (const step of data.steps) {
+        if (step.runId !== run.runId) continue;
+        const subject = graph.get(step.stepRunId);
+        if (subject && graph.isReleased(subject)) released.add(step.nodeId);
+      }
+    }
     for (const execution of executions) {
       if (execution.ref.runId !== run.runId) continue;
       const { row, assigneeId, definition, predecessorStepIds } = execution;
       const details = executionView(execution, data.approvals, assigneeId === undefined ? undefined : members.get(assigneeId));
       if ('taskId' in row) tasks.push({ ...row, ...details });
       else pipelineSteps.push({ ...row, ...details, predecessorStepIds,
+        inputs: pipeline?.edges.filter(edge => edge.to === row.nodeId)
+          .map(edge => ({ nodeId: edge.from, released: released.has(edge.from) })) ?? [],
         ...(assigneeId === undefined ? {} : { assigneeId }), ...(definition === undefined ? {} : { definition }) });
     }
     tasks.sort((a, b) => byCreated(a, b) || a.taskId.localeCompare(b.taskId));
