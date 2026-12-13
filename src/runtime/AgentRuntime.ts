@@ -1,3 +1,5 @@
+import { relative } from 'node:path';
+import { provisionTree, requireTree } from '../domain/GitWorktrees';
 import { isDeliveryEligible } from '../types';
 import type { AgentRecord, ModelReference, TaskRecord } from '../types';
 import { AgentSingleflight } from './AgentSingleflight';
@@ -34,6 +36,9 @@ export interface AgentRuntimeContext<A extends NativeAgent, Scope> {
 
 /** 运行时从上层读取已保存的房间环境及成员档案，并报告延迟重建失败。 */
 export interface AgentRuntimeAdapters<A extends NativeAgent, Scope> extends AgentSetupAdapters<A, Scope> {
+  /** 原生 Session 当前生效的 cwd，可能因工作目录切换而不同于创建时的 header。 */
+  workingDirectory?(agent: A): string;
+  currentSandbox?(agent: A): RuntimeRoomEnvironment['sandbox'];
   environment(roomId: string): RuntimeRoomEnvironment | Promise<RuntimeRoomEnvironment>;
   /** 在安装版 DSH 中显式注入成员作用域的配置服务。 */
   runSetup?(context: NativeAgentContext<A, Scope>, configure: (scoped: NativeAgentContext<A, Scope>) => Promise<LiveConfiguration>): Promise<LiveConfiguration>;
@@ -84,7 +89,7 @@ export class AgentRuntime<A extends NativeAgent, Scope> {
       throw new Error('成员父级与房间档案不一致');
     }
     await this.validateModel(member);
-    const room = await this.adapters.environment(member.roomId);
+    const room = await this.memberEnvironment(member, 'create');
     const agent = await this.publish(member, room, setup => this.ctx.agents.create({
       sessionId: member.sessionId,
       meta: { cwd: room.workingDirectory, ...(member.presetId && { agentPreset: member.presetId }),
@@ -95,8 +100,8 @@ export class AgentRuntime<A extends NativeAgent, Scope> {
         return setup(context, agent);
       },
     }));
-    // parentSession 记录谱系，原生工作区导航单独维护会话归属。
-    if (parent && member.lifecycle !== 'temporary') {
+    // parentSession 记录谱系。独立工作树是另一个 cwd，不能把成员会话绑定到原生根工作区。
+    if (parent && member.lifecycle !== 'temporary' && !room.gitWorktrees) {
       try {
         const workspace = this.ctx.workspaceRegistry.list?.().find(item => item.sessionIds.includes(member.roomId));
         await workspace?.attachSession(member.sessionId);
@@ -130,7 +135,7 @@ export class AgentRuntime<A extends NativeAgent, Scope> {
         try { await this.rebuild(member.agentId); } catch (error) { return { kind: 'resume-failed', error }; }
         return this.forDelivery(member);
       }
-      return { kind: 'ready', agent: live };
+      return this.checkLive(member, live);
     }
     return this.recovering.run(member.agentId, async () => {
       try {
@@ -139,7 +144,7 @@ export class AgentRuntime<A extends NativeAgent, Scope> {
         if (current.status === 'orphaned') return unknownTarget('session_missing');
         if (current.status === 'creating') return { kind: 'creating' };
         const existing = this.ctx.agents.get(current.agentId);
-        if (existing !== undefined) return { kind: 'ready', agent: existing };
+        if (existing !== undefined) return this.checkLive(current, existing);
         if (await this.ctx.sessionPersistence.stat(current.sessionId) === undefined) return unknownTarget('session_missing');
         if (!this.canDeliver(current)) return unknownTarget('ineligible');
         const agent = await this.resume(current);
@@ -243,9 +248,40 @@ export class AgentRuntime<A extends NativeAgent, Scope> {
       && !this.ctx.workspaceRegistry.archivedSessionIds.includes(member.sessionId);
   }
 
+  // 仅首次创建允许分配新树。恢复、重建和存活实例投递都必须找到原树。
+  private async memberEnvironment(member: AgentRecord, action: 'create' | 'existing'): Promise<RuntimeRoomEnvironment> {
+    const room = await this.adapters.environment(member.roomId);
+    if (!room.gitWorktrees || member.sessionId === member.roomId) return room;
+    const key = { workspace: room.workingDirectory, roomId: member.roomId, agentId: member.agentId };
+    return { ...room, workingDirectory: action === 'create' ? provisionTree(key) : requireTree(key) };
+  }
+
+  private checkDirectory(member: AgentRecord, agent: A, room: RuntimeRoomEnvironment, beforeSetup = false): void {
+    if (!room.gitWorktrees || member.sessionId === member.roomId) return;
+    const cwd = this.adapters.workingDirectory?.(agent);
+    if (!cwd || relative(room.workingDirectory, cwd) !== '') throw new Error('成员 Session 的工作目录与已登记的 Git 工作树不一致');
+    if (!beforeSetup && this.adapters.currentSandbox && this.adapters.currentSandbox(agent) !== room.sandbox) {
+      throw new Error('成员 Session 的沙箱模式与房间不一致');
+    }
+  }
+
+  async verifyWorkspace(member: AgentRecord): Promise<void> {
+    const room = await this.memberEnvironment(member, 'existing');
+    const live = this.ctx.agents.get(member.agentId);
+    if (live) this.checkDirectory(member, live, room);
+  }
+
+  private async checkLive(member: AgentRecord, agent: A): Promise<DeliveryAgent<A>> {
+    try {
+      const room = await this.memberEnvironment(member, 'existing');
+      this.checkDirectory(member, agent, room);
+      return this.canDeliver(member) ? { kind: 'ready', agent } : unknownTarget('ineligible');
+    } catch (error) { return { kind: 'resume-failed', error }; }
+  }
+
   private async resume(member: AgentRecord): Promise<A> {
     await this.validateModel(member);
-    const room = await this.adapters.environment(member.roomId);
+    const room = await this.memberEnvironment(member, 'existing');
     return this.publish(member, room, setup => this.ctx.agents.resume({
       resumeSessionId: member.sessionId, agentOptions: modelOptions(member), setup,
     }));
@@ -257,9 +293,24 @@ export class AgentRuntime<A extends NativeAgent, Scope> {
   ): Promise<A> {
     let configuration: LiveConfiguration | undefined;
     const handle = await open(async (context, agent) => {
-      const configure = (scoped: NativeAgentContext<A, Scope>) => setupAgent(scoped, agent, structuredClone(member), room, this.adapters, () => {
-        if (this.rebuildRequests.has(agent.id)) this.rebuildWhenIdle(agent);
-      });
+      this.checkDirectory(member, agent, room, true);
+      const configure = async (scoped: NativeAgentContext<A, Scope>) => {
+        const result = await setupAgent(scoped, agent, structuredClone(member), room, this.adapters, () => {
+          if (this.rebuildRequests.has(agent.id)) this.rebuildWhenIdle(agent);
+        });
+        if (room.gitWorktrees && member.sessionId !== member.roomId) {
+          this.checkDirectory(member, agent, room);
+          if (!scoped.tools.guard) throw new Error('DSH 缺少工作树工具守卫');
+          scoped.tools.guard(exec => {
+            if (exec.name === 'working_directory' && exec.arguments && typeof exec.arguments === 'object' && 'cd' in exec.arguments) {
+              return '房间成员须保留独立 Git 工作树作为工作目录';
+            }
+            try { this.checkDirectory(member, agent, room); }
+            catch { return '成员工作目录或沙箱已变化，请先核验工作树'; }
+          });
+        }
+        return result;
+      };
       configuration = this.adapters.runSetup ? await this.adapters.runSetup(context, configure) : await configure(context);
     });
     if (configuration === undefined) {

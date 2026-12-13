@@ -271,6 +271,10 @@ export class MemberManager {
       await this.deps.validateMemberTools?.(member);
       const reservation = await this.deps.records.transaction(records => {
         const currentRoom = requireRoom(records, roomId, true);
+        if (Boolean(currentRoom.configSnapshot.gitWorktrees) !== Boolean(room.configSnapshot.gitWorktrees) ||
+            (room.configSnapshot.gitWorktrees && currentRoom.configSnapshot.workingDirectory !== room.configSnapshot.workingDirectory)) {
+          throw new MemberError('invalid-config', '房间工作树配置已变化，不能创建成员');
+        }
         if (plugin && currentRoom.configSnapshot.workingDirectory !== room.configSnapshot.workingDirectory) {
           throw new MemberError('invalid-config', '房间工作区已变化，请重新选择插件模板');
         }

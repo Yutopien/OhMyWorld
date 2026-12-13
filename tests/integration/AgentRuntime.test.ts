@@ -1,4 +1,8 @@
-import { readFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { requireTree } from '../../src/domain/GitWorktrees';
 import { describe, expect, it, vi } from 'vitest';
 import { parseDocument } from 'yaml';
 import { AgentRuntime, SessionReaders, compactIdleAgent } from '../../src/runtime';
@@ -19,7 +23,7 @@ type Section = Parameters<RuntimePrompt<string>['section']>[0];
 type ContextSection = Parameters<RuntimePrompt<string>['context']>[0];
 type Assembly = Awaited<ReturnType<RuntimePrompt<string>['assemble']>>;
 type Controls = { maxTokens?: number; provider?: string };
-type FakeSession = { id: string; events: string[] };
+type FakeSession = { id: string; events: string[]; cwd?: string };
 
 class FakeAgent {
   status: 'idle' | 'running' = 'idle';
@@ -67,7 +71,11 @@ type Hooks =
 
 type Ports = AgentRuntimeContext<FakeAgent, string>;
 
-function fixture(transform: (assembly: Assembly) => Assembly = assembly => assembly) {
+function fixture(transform: (assembly: Assembly) => Assembly = assembly => assembly, workspace?: string) {
+  const skillPaths = new Map<string, string>();
+  const tools = new Map<string, Parameters<NonNullable<NativeAgentContext<FakeAgent, string>['tools']['guard']>>[0]>();
+  const currentSandbox = vi.fn<() => 'read-only' | 'workspace-write'>(() => 'workspace-write');
+  const attachSession = vi.fn(async (_id: string) => {});
   const records = new Map<string, AgentRecord>();
   const sessions = new Map<string, FakeSession>();
   const live = new Map<string, FakeAgent>();
@@ -107,9 +115,12 @@ function fixture(transform: (assembly: Assembly) => Assembly = assembly => assem
     masks.set(id, masked);
     const context: NativeAgentContext<FakeAgent, string> = {
       systemPrompt: prompt,
-      tools: { restrict(filter) { restriction(id, filter); return () => undefined; } },
+      tools: {
+        restrict(filter) { restriction(id, filter); return () => undefined; },
+        guard(check) { tools.set(id, check); return () => { tools.delete(id); }; },
+      },
       skills: {
-        list: async () => knownSkills.map(name => ({ name })),
+        list: async ({ cwd }) => { skillPaths.set(id, cwd); return knownSkills.map(name => ({ name })); },
         register(skill) {
           expect(skill.invocation).toEqual({ modelInvocable: false, userInvocable: false });
           masked.add(skill.name);
@@ -137,9 +148,9 @@ function fixture(transform: (assembly: Assembly) => Assembly = assembly => assem
   const ctx: Ports = {
     agents: {
       get: vi.fn(id => live.get(id)),
-      create: vi.fn(async ({ sessionId, setup }) => {
+      create: vi.fn(async ({ sessionId, setup, meta }) => {
         if (sessions.has(sessionId)) throw new Error('Session 已存在');
-        sessions.set(sessionId, { id: sessionId, events: [] });
+        sessions.set(sessionId, { id: sessionId, events: [], cwd: meta.cwd });
         return publish(sessionId, setup);
       }),
       resume: vi.fn(async ({ resumeSessionId, setup }) => {
@@ -148,13 +159,17 @@ function fixture(transform: (assembly: Assembly) => Assembly = assembly => assem
       }),
     },
     sessionPersistence: { stat: vi.fn(async id => sessions.get(id)) },
-    workspaceRegistry: { archivedSessionIds, archiveSession: archived },
+    workspaceRegistry: { archivedSessionIds, archiveSession: archived, list: () => [{ sessionIds: ['root'], attachSession }] },
     llm: { listModels },
   };
   const composePreset = vi.fn(async () => undefined);
   const runtime = new AgentRuntime(ctx, {
     scopeOf: agent => agent.id,
-    environment: roomId => ({ workingDirectory: `C:/workspace/${roomId}`, sandbox: 'workspace-write', modePrompt: '房间协作规则' }),
+    workingDirectory: agent => agent.session.cwd ?? '', currentSandbox,
+    readTask: taskId => ({ taskId, roomId: 'root', runId: 'run', status: 'running', attempt: 1, retryCount: 0, reworkCount: 0,
+      execution: 'temporary-agent', assigneeId: 'temp', priority: 'normal', taskVersion: 1, objective: 'test', title: 'test',
+      acceptance: [], writeScope: [], dependsOn: [], createdBy: 'root', createdAt: 1, updatedAt: 1 }),
+    environment: roomId => ({ workingDirectory: workspace ?? `C:/workspace/${roomId}`, gitWorktrees: !!workspace, sandbox: 'workspace-write', modePrompt: '房间协作规则' }),
     readMember: id => records.get(id), composePreset, setSandbox: sandbox,
     defaultMemberTools: () => ['read', 'node_result'],
     restrictableTools: () => new Set(['read', 'write', 'bash', 'send_message', 'subagent', 'wait_agent', 'interrupt_agent', 'ask_user_question',
@@ -177,12 +192,77 @@ function fixture(transform: (assembly: Assembly) => Assembly = assembly => assem
     return (await prompt.assemble({ scope: id })).sections;
   };
   return { ctx, runtime, records, sessions, live, restriction, masks, sandbox, guards, archived, knownSkills,
-    cold, root, composePreset, assembly, contexts, task, previousOpens, error };
+    cold, root, composePreset, assembly, contexts, task, previousOpens, error, skillPaths, attachSession, tools, currentSandbox };
 }
 
 const role = (sections: Assembly['sections']) => sections.find(section => section.name === 'multiagent.l2.role')?.text;
 
 describe('成员运行时', () => {
+  it('真实 Git 工作树隔离常驻和临时成员，重建保留改动，投递和冷恢复拒绝目录漂移或树丢失', async () => {
+    const base = await realpath(await mkdtemp(join(tmpdir(), 'room-worktree-')));
+    try {
+      const workspace = join(base, 'main');
+      await mkdir(workspace);
+      const git = (cwd: string, ...args: string[]) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }).trim();
+      git(workspace, 'init', '-q', '-b', 'main');
+      git(workspace, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-qm', 'init');
+      const f = fixture(undefined, workspace);
+      const root = await f.runtime.create(f.root);
+      expect(root.session.cwd).toBe(workspace);
+      const resident = member();
+      const temporary = member({ agentId: 'temp', sessionId: 'temp', lifecycle: 'temporary', inRoster: false,
+        parentAgentId: resident.agentId, currentTaskId: 'task' });
+      const child = await f.runtime.create(resident, f.root);
+      const temp = await f.runtime.create(temporary, resident);
+      const tree = (agentId: string) => requireTree({ workspace, roomId: 'root', agentId });
+      const cwd = tree('member');
+      const temporaryCwd = tree('temp');
+      expect(new Set([workspace, cwd, temporaryCwd]).size).toBe(3);
+      expect(child.session.cwd).toBe(cwd);
+      expect(temp.session.cwd).toBe(temporaryCwd);
+      expect(f.skillPaths).toEqual(new Map([['root', workspace], ['member', cwd], ['temp', temporaryCwd]]));
+      expect(f.sandbox).toHaveBeenCalledWith(temp, 'workspace-write');
+      expect(f.attachSession).not.toHaveBeenCalled();
+      expect(await f.runtime.forDelivery(temporary)).toMatchObject({ kind: 'ready' });
+      const branch = git(cwd, 'branch', '--show-current');
+      expect(branch).not.toBe('main');
+      expect(git(temporaryCwd, 'branch', '--show-current')).not.toBe(branch);
+      await writeFile(join(cwd, 'draft.txt'), 'uncommitted');
+      expect(git(workspace, 'status', '--porcelain')).toBe('');
+      await f.runtime.updateConfiguration(resident, resident, 'idle-rebuild', async () => {});
+      expect(f.live.get('member')?.session.cwd).toBe(cwd);
+      expect(await readFile(join(cwd, 'draft.txt'), 'utf8')).toBe('uncommitted');
+      const restart = fixture(undefined, workspace);
+      for (const record of [resident, temporary]) {
+        restart.records.set(record.agentId, record);
+        restart.sessions.set(record.sessionId, f.sessions.get(record.sessionId)!);
+      }
+      await Promise.all([restart.runtime.forDelivery(temporary), restart.runtime.forDelivery(temporary)]);
+      expect(restart.previousOpens).toEqual(['temp']);
+      expect(restart.skillPaths.get('temp')).toBe(temporaryCwd);
+      await restart.runtime.archive(temporary);
+      expect(tree('temp')).toBe(temporaryCwd);
+      const guard = f.tools.get('member')!;
+      expect(guard({ name: 'read', arguments: {} })).toBeUndefined();
+      expect(guard({ name: 'working_directory', arguments: { cd: workspace } })).toContain('保留');
+      f.currentSandbox.mockReturnValueOnce('read-only');
+      expect(guard({ name: 'write', arguments: {} })).toContain('沙箱');
+      child.session.cwd = workspace;
+      expect(guard({ name: 'read', arguments: {} })).toContain('工作目录');
+      expect(await f.runtime.forDelivery(resident)).toMatchObject({ kind: 'resume-failed' });
+      expect(await restart.runtime.forDelivery(resident)).toMatchObject({ kind: 'resume-failed' });
+      expect(restart.live.has('member')).toBe(false);
+      child.session.cwd = cwd;
+      await rename(cwd, join(base, 'offline'));
+      expect(await f.runtime.forDelivery(resident)).toMatchObject({ kind: 'resume-failed' });
+      await expect(f.runtime.verifyWorkspace(resident)).rejects.toThrow();
+      expect(await restart.runtime.forDelivery(resident)).toMatchObject({ kind: 'resume-failed' });
+      expect(restart.previousOpens).toEqual(['temp', 'member']);
+      await expect(realpath(cwd)).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(git(workspace, 'branch', '--list', branch)).toContain(branch);
+    } finally { await rm(base, { recursive: true, force: true }); }
+  }, 30_000);
+
   it('创建和冷恢复使用同一成员预设，预设缺失时不降级到默认组合', async () => {
     const record = member({ presetId: 'minimal', pluginTemplateId: 'reader' });
     const f = fixture();

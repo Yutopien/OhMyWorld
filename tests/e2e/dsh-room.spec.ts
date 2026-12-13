@@ -1,9 +1,10 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { dirname, join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { expect, test as base, type Locator, type Page } from '@playwright/test';
 import type { RoomHostRequest, RoomHostResult, RoomSkillOption } from '../../src/contracts';
@@ -66,10 +67,50 @@ function scriptedTool(request: ModelRequest, tool: string, args: object): ModelA
   return { tool, args };
 }
 
+const worktreeScenario = 'commits and merges an isolated member worktree';
+
+function git(cwd: string, ...args: string[]) {
+  // Do not inherit repository selectors, hooks, signing or author configuration from the developer.
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^git_/i.test(key)));
+  return execFileSync('git', args, { cwd, encoding: 'utf8', timeout: 15_000, windowsHide: true,
+    env: { ...env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null',
+      GIT_TERMINAL_PROMPT: '0' } }).trim();
+}
+
+async function initializeWorktreeFixture(runtime: Runtime, workspace: string) {
+  const parent = await realpath(runtime.workspace);
+  const scratch = dirname(parent);
+  const project = await realpath(process.cwd());
+  const fromProject = relative(project, scratch);
+  if (dirname(scratch) !== await realpath(tmpdir()) || !/^dshr-[a-zA-Z0-9]{6}$/.test(basename(scratch)) ||
+      basename(parent) !== 'w' || (!isAbsolute(fromProject) && !fromProject.startsWith(`..${sep}`))) {
+    throw new Error('Worktree test requires the isolated release directory outside the project');
+  }
+  // Require a fresh scenario directory. Never initialize a repository in a reused workspace or through a link.
+  const scenario = createHash('sha256').update(worktreeScenario).digest('hex').slice(0, 12);
+  expect(await realpath(runtime.env.DSH_HOME!)).toBe(join(scratch, 'dsh-home'));
+  const profile = join(scratch, 'profiles', scenario);
+  expect(await realpath(profile)).toBe(profile);
+  const directory = join(parent, scenario);
+  await mkdir(directory);
+  await mkdir(join(directory, 'deepseek-harness'));
+  const root = join(directory, 'deepseek-harness', 'default-workspace');
+  await mkdir(root);
+  expect(await realpath(workspace)).toBe(root);
+  git(root, 'init', '--initial-branch=main', '--template=', '.');
+  expect(await realpath(git(root, 'rev-parse', '--absolute-git-dir'))).toBe(join(root, '.git'));
+  git(root, 'config', '--local', 'user.name', 'DSH Release Test');
+  git(root, 'config', '--local', 'user.email', 'dsh-release@example.invalid');
+  await writeFile(join(root, 'baseline.txt'), 'isolated baseline\n', { flag: 'wx' });
+  git(root, 'add', '--', 'baseline.txt');
+  git(root, 'commit', '-m', 'Isolated baseline');
+}
+
 const test = base.extend<{ dsh: DshWeb }>({
   dsh: async ({}, use, info) => {
     const runtime: Runtime = JSON.parse(process.env.DSH_RELEASE_CONTEXT!);
     const web = new DshWeb(runtime, info.title);
+    if (info.title === worktreeScenario) await initializeWorktreeFixture(runtime, web.workspace);
     try {
       await web.start();
       await use(web);
@@ -267,9 +308,10 @@ async function queryRoom(page: Page, roomId: string): Promise<RoomReadView> {
   return host(page, { operation: 'query', roomId, query: { type: 'room' } });
 }
 
-async function createRoom(page: Page, web: DshWeb, title: string, mode: Mode, options: { budget?: number; autonomous?: boolean; additional?: boolean } = {}) {
+async function createRoom(page: Page, web: DshWeb, title: string, mode: Mode, options: { budget?: number; autonomous?: boolean; additional?: boolean; gitWorktrees?: boolean } = {}) {
   const form = await openCreate(page, web, options.additional);
   await form.getByLabel('协作模式').selectOption(mode);
+  if (options.gitWorktrees) await form.locator('input[name=gitWorktrees]').check();
   await form.getByLabel('房间名称').fill(title);
   await form.getByLabel('房间总预算').fill(String(options.budget ?? 1_000_000));
   if (options.autonomous) await form.getByLabel('执行模式').selectOption('autonomous');
@@ -798,4 +840,48 @@ test('shows debate as read-only', async ({ page, dsh }) => {
   await expect(form.getByRole('button', { name: '创建房间', exact: true })).toHaveCount(0);
   await expect(room(page).getByLabel('房间消息', { exact: true })).toHaveCount(0);
   expect(dsh.requests).toHaveLength(0);
+});
+
+test(worktreeScenario, async ({ page, dsh }) => {
+  const root = await realpath(dsh.workspace);
+  const baseline = git(root, 'rev-parse', 'HEAD');
+  const id = await createRoom(page, dsh, '发布验收：独立工作树', 'supervisor', { gitWorktrees: true });
+  const member = await addMember(page, id, '工作树专员', 'E2E_WORKTREE_MEMBER');
+  const panel = await drawer(page, '工作树');
+  await panel.locator('select[name=treeMember]').selectOption(member.agentId);
+  const refresh = panel.getByRole('button', { name: '刷新工作树', exact: true });
+  await refresh.click();
+  const path = panel.getByTestId('tree-directory');
+  await expect(path).toHaveText(/\.dsh-worktree-/);
+  const selected = (await path.innerText()).trim();
+  expect(isAbsolute(selected)).toBe(true);
+  const tree = await realpath(selected);
+  expect(dirname(tree)).toBe(dirname(root));
+  expect(basename(tree)).toMatch(/^\.dsh-worktree-/);
+  expect(await realpath(git(tree, 'rev-parse', '--show-toplevel'))).toBe(tree);
+  expect(await realpath(git(tree, 'rev-parse', '--path-format=absolute', '--git-common-dir'))).toBe(join(root, '.git'));
+  expect(git(tree, 'rev-parse', 'HEAD')).toBe(baseline);
+
+  const file = 'member-result.txt';
+  const contents = 'E2E isolated member result';
+  await writeFile(join(tree, file), contents, { flag: 'wx' });
+  await refresh.click();
+  const message = 'E2E commit member result';
+  await panel.locator('input[name=treeMessage]').fill(message);
+  await panel.getByRole('button', { name: '提交成员改动', exact: true }).click();
+  await panel.getByRole('button', { name: '确认提交', exact: true }).click();
+  await expect(panel.getByText('已提交成员改动', { exact: true })).toBeVisible();
+  await expect(panel.getByText(file, { exact: true })).toBeVisible();
+  expect(git(tree, 'log', '-1', '--format=%s')).toBe(message);
+  const commit = git(tree, 'rev-parse', 'HEAD');
+  expect(git(tree, 'show', `HEAD:${file}`)).toBe(contents);
+  expect(git(root, 'rev-parse', 'HEAD')).toBe(baseline);
+  await expect(readFile(join(root, file))).rejects.toMatchObject({ code: 'ENOENT' });
+  await panel.getByRole('button', { name: '合并到主工作区', exact: true }).click();
+  await panel.getByRole('button', { name: '确认合并', exact: true }).click();
+  await expect(panel.getByText('已合并到主工作区', { exact: true })).toBeVisible();
+  expect(git(root, 'rev-parse', 'HEAD')).not.toBe(baseline);
+  expect(git(root, 'merge-base', 'HEAD', commit)).toBe(commit);
+  expect(await readFile(join(root, file), 'utf8')).toBe(contents);
+  expect(git(root, 'show', `HEAD:${file}`)).toBe(contents);
 });

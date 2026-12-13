@@ -1,3 +1,4 @@
+import { requireTree } from './GitWorktrees';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   constants, copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync,
@@ -363,9 +364,16 @@ export class CompletionWriter {
   }
 
   private captureOutput(graph: ExecutionGraph, subject: ExecutionSubject, status: NodeResultStatus, refs: ArtifactReference[]): OutputEvidence {
-    const workspace = graph.room.configSnapshot.workingDirectory;
+    const archive = graph.room.configSnapshot.workingDirectory;
     if (subject.type === 'task' && refs.length === 0) return { digest: outputHash([], null), artifacts: [], save() {} };
-    if (!workspace) throw new ArtifactValidationError('node/artifact-outside-workspace', '房间没有可核验的工作区');
+    if (!archive) throw new ArtifactValidationError('node/artifact-outside-workspace', '房间没有可核验的工作区');
+    const agentId = graph.assignee(subject);
+    const member = agentId && graph.reader.get('agents', agentId);
+    let workspace = archive;
+    if (graph.room.configSnapshot.gitWorktrees) {
+      if (!member || member.roomId !== graph.room.roomId) throw invalidOutput('无法核对产物所属成员');
+      if (member.parentAgentId) workspace = requireTree({ workspace: archive, roomId: member.roomId, agentId: member.agentId });
+    }
     let manifest: JsonObject | undefined;
     let validated: readonly ArtifactReference[];
     if (subject.type === 'pipeline_step') {
@@ -382,10 +390,14 @@ export class CompletionWriter {
     } else {
       validated = this.validator.validateTask({ workspace, artifacts: refs }).artifacts;
     }
-    const root = realpathSync.native(workspace);
+    const root = realpathSync.native(archive);
+    const sourceRoot = realpathSync.native(workspace);
     const declared = Array.isArray(manifest?.artifacts) ? manifest.artifacts : [];
     const files = validated.map(({ path, role }, index) => {
-      const sourcePath = resolve(root, path);
+      if (graph.room.configSnapshot.gitWorktrees && path.split('/').some(part => part.toLowerCase() === '.git')) {
+        throw invalidOutput('禁止将 Git 管理文件作为产物');
+      }
+      const sourcePath = resolve(sourceRoot, path);
       const declaration = declared[index];
       const mime = jsonObject(declaration) && typeof declaration.mime === 'string' ? declaration.mime : undefined;
       const actual = fingerprintFile(sourcePath);
@@ -416,7 +428,7 @@ export class CompletionWriter {
     const indexBytes = Buffer.from(JSON.stringify(index));
     content.push({ path: indexRef, bytes: indexBytes, sha256: sha256(indexBytes) });
     return { digest, ref, artifacts, save: (tx, createdAt) => {
-      this.saveOutput(root, directory, content);
+      saveOutput(root, directory, content);
       for (const { sourcePath, path, ...file } of entries) {
         const { roomId } = graph.room;
         const { runId, attempt } = subject.row;
@@ -428,37 +440,37 @@ export class CompletionWriter {
       }
     } };
   }
+}
 
-  private saveOutput(root: string, directory: string, files: readonly ArchiveFile[]): void {
-    validateWriteScope(root, files.map(file => file.path));
-    const destination = resolve(root, directory);
-    const parent = dirname(destination);
-    mkdirSync(parent, { recursive: true });
-    if (realpathSync.native(parent) !== parent) throw invalidOutput('产物历史目录不能经过链接');
-    // Windows 的 mkdtemp 需要扩展路径以支持深层工作区，账本仍记录相对路径。
-    const staging = mkdtempSync(toNamespacedPath(resolve(parent, '.pending-')));
-    try {
-      for (const file of files) {
-        const path = resolve(staging, file.path.slice(directory.length + 1));
-        mkdirSync(dirname(path), { recursive: true });
-        if ('sourcePath' in file) {
-          copyFileSync(file.sourcePath, path, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
-          if (fingerprintFile(path).sha256 !== file.sha256) throw invalidOutput('产物在核验过程中发生变化');
-        } else {
-          writeFileSync(path, file.bytes, { flag: 'wx', flush: true });
-        }
+function saveOutput(root: string, directory: string, files: readonly ArchiveFile[]): void {
+  validateWriteScope(root, files.map(file => file.path));
+  const destination = resolve(root, directory);
+  const parent = dirname(destination);
+  mkdirSync(parent, { recursive: true });
+  if (realpathSync.native(parent) !== parent) throw invalidOutput('产物历史目录不能经过链接');
+  // Windows 的 mkdtemp 需要扩展路径以支持深层工作区，账本仍记录相对路径。
+  const staging = mkdtempSync(toNamespacedPath(resolve(parent, '.pending-')));
+  try {
+    for (const file of files) {
+      const path = resolve(staging, file.path.slice(directory.length + 1));
+      mkdirSync(dirname(path), { recursive: true });
+      if ('sourcePath' in file) {
+        copyFileSync(file.sourcePath, path, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
+        if (fingerprintFile(path).sha256 !== file.sha256) throw invalidOutput('产物在核验过程中发生变化');
+      } else {
+        writeFileSync(path, file.bytes, { flag: 'wx', flush: true });
       }
-      try {
-        renameSync(staging, toNamespacedPath(destination));
-      } catch (cause) {
-        // 结果未知时同一组文件可重用，不能覆盖已保存的历史证据。
-        const entries = this.validator.validateTask({ workspace: root, artifacts: files.map(({ path }) => ({ path })) }).artifacts;
-        if (files.some((file, index) => entries[index]?.path !== file.path ||
-            fingerprintFile(resolve(root, file.path)).sha256 !== file.sha256)) throw invalidOutput('同一次执行的产物存档不一致', cause);
-      }
-    } finally {
-      rmSync(staging, { recursive: true, force: true });
     }
+    try {
+      renameSync(staging, toNamespacedPath(destination));
+    } catch (cause) {
+      // 结果未知时同一组文件可重用，不能覆盖已保存的历史证据。
+      const entries = new ArtifactValidator().validateTask({ workspace: root, artifacts: files.map(({ path }) => ({ path })) }).artifacts;
+      if (files.some((file, index) => entries[index]?.path !== file.path ||
+          fingerprintFile(resolve(root, file.path)).sha256 !== file.sha256)) throw invalidOutput('同一次执行的产物存档不一致', cause);
+    }
+  } finally {
+    rmSync(staging, { recursive: true, force: true });
   }
 }
 
@@ -468,7 +480,7 @@ export function verifyArchivedOutput(graph: ExecutionGraph, subject: ExecutionSu
     registeredFiles(graph.reader, graph.room.roomId, subject)) !== undefined;
 }
 
-function readArchivedOutput(workspace: string | undefined, subject: ExecutionSubject, rows: ArtifactRecord[]): OutputEvidence | undefined {
+function readArchivedOutput(workspace: string | undefined, subject: ExecutionSubject, rows: ArtifactRecord[], destination?: string): OutputEvidence | undefined {
   const { outputDigest } = subject.row;
   const ref = executionOutputRef(subject);
   if (ref === undefined) return !rows.length && subject.type === 'task' && outputDigest === outputHash([], null)
@@ -499,8 +511,30 @@ function readArchivedOutput(workspace: string | undefined, subject: ExecutionSub
           row.mime !== file.mime || verifyArtifactSync(root, row) !== 'verified';
       })) return undefined;
     } else if (index.artifacts.some(file => file.sha256 !== fingerprintFile(resolve(root, file.path)).sha256)) return undefined;
+    if (destination) {
+      const files: ArchiveFile[] = index.artifacts.map(file => ({ path: file.path, sourcePath: resolve(root, file.path), sha256: file.sha256 }));
+      if (subject.type === 'pipeline_step') files.push({ path: ref, sourcePath: resolve(root, ref), sha256: index.manifestHash! });
+      saveOutput(destination, directory, files);
+    }
     return { digest: outputDigest, ref, artifacts: artifactReferences(index.artifacts), save() {} };
   } catch {
     return undefined;
+  }
+}
+
+/** 只投放直接上游的已发布历史文件，保持清单中的相对路径，不复制工作区的其他内容。 */
+export function deliverTreeInputs(graph: ExecutionGraph, subject: ExecutionSubject, agent: AgentRecord): void {
+  const { workingDirectory: workspace, gitWorktrees } = graph.room.configSnapshot;
+  if (!gitWorktrees || !agent.parentAgentId) return;
+  if (!workspace || agent.roomId !== graph.room.roomId || graph.assignee(subject) !== agent.agentId) throw invalidOutput('工作树成员不一致');
+  const ids = graph.dependencyIds(subject);
+  if (!ids.length) return;
+  const destination = requireTree({ workspace, roomId: agent.roomId, agentId: agent.agentId });
+  for (const id of ids) {
+    const prior = id && graph.get(id);
+    if (!prior || !graph.isReleased(prior)) throw invalidOutput('上游尚未放行');
+    if (!executionOutputRef(prior)) continue;
+    const rows = registeredFiles(graph.reader, graph.room.roomId, prior);
+    if (!readArchivedOutput(workspace, prior, rows, destination)) throw invalidOutput('无法向工作树交付上游产物');
   }
 }

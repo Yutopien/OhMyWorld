@@ -1,3 +1,4 @@
+import { commitTree, inspectTree, mergeTree } from '../domain/GitWorktrees';
 import { verifyArtifact } from '../domain/ArtifactRegistry';
 import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -61,7 +62,7 @@ const actionSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('create'), settings: z.strictObject({
     mode: z.enum(['roundtable', 'supervisor', 'pipeline']), title: text.optional(), model, budget: roomBudget.optional(),
     rootBudget: budget.optional(), selection: selection.optional(),
-    config: z.strictObject({ ...advancedSettings, executionMode: executionMode.optional(), maxRounds: count.optional(),
+    config: z.strictObject({ ...advancedSettings, gitWorktrees: z.boolean().optional(), executionMode: executionMode.optional(), maxRounds: count.optional(),
       summarizationModel: model.optional() }).optional(), deliveryPolicy: deliveryPolicy.optional(),
   }) }),
   z.strictObject({ type: z.literal('rename'), title: text }),
@@ -91,6 +92,9 @@ const actionSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.enum(['openReport', 'markReportRead']), reportId: id }),
   z.strictObject({ type: z.literal('recover'), runId: id, action: recovery }),
   z.strictObject({ type: z.literal('terminateRun'), runId: id }),
+  z.strictObject({ type: z.literal('commitTree'), agentId: id, fingerprint: z.string().regex(/^[a-f0-9]{64}$/),
+    message: z.string().trim().min(1).max(500), confirm: z.literal(true) }),
+  z.strictObject({ type: z.literal('mergeTree'), agentId: id, fingerprint: z.string().regex(/^[a-f0-9]{64}$/), confirm: z.literal(true) }),
   z.strictObject({ type: z.enum(['stopMember', 'clearQueue', 'archiveMember', 'restoreMember']), agentId: id }),
   z.strictObject({ type: z.enum(['terminateAll', 'archiveRoom', 'restoreRoom']) }),
   z.strictObject({ type: z.enum(['acknowledgeBudget', 'stopForBudget']), agentId: id.optional() }),
@@ -116,6 +120,8 @@ const querySchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('exportTemplates'), selection: templateKey.optional() }),
   z.strictObject({ type: z.literal('previewTemplateImport'), bundle: jsonObject }),
   z.strictObject({ type: z.literal('templates'), kind: templateKind.optional() }),
+  z.strictObject({ type: z.literal('treeMembers') }),
+  z.strictObject({ type: z.literal('inspectTree'), agentId: id }),
   z.strictObject({ type: z.literal('memberSettings'), agentId: id }),
 ]);
 const requestSchema = z.discriminatedUnion('operation', [
@@ -134,6 +140,7 @@ export interface RoomHostSession {
   title?: string;
 }
 export interface RoomHostPorts {
+  isAgentBusy?(agentId: string): boolean;
   resolveSession(user: RoomHostUser, roomId: string, access: 'read' | 'write' | 'create'): Promise<RoomHostSession | undefined>;
   listModels?(): readonly { provider: string; model: string; label?: string }[] | Promise<readonly { provider: string; model: string; label?: string }[]>;
   /** 仅返回可选预设的标识与名称，不向客户端发送插件声明。 */
@@ -144,7 +151,7 @@ export interface RoomHostPorts {
 }
 
 export interface RoomEndpointsOptions extends RoomHostPorts {
-  ledger: Pick<RunLedger, 'get' | 'list' | 'subscribe'>;
+  ledger: Pick<RunLedger, 'get' | 'list' | 'subscribe' | 'put'>;
   views: RoomReadModels;
   operations: RoomOperations;
   setup: RoomSetup;
@@ -245,6 +252,14 @@ export class RoomEndpoints {
       switch (query.type) {
         case 'room': return views.getRoom(roomId);
         case 'dashboard': return this.dashboard(user, session);
+        case 'treeMembers':
+          if (!room?.configSnapshot.gitWorktrees) forbidden();
+          return this.options.ledger.list('agents').filter(row => row.roomId === roomId && row.parentAgentId && row.status !== 'creating')
+            .map(({ agentId, name }) => ({ agentId, name }));
+        case 'inspectTree': {
+          if (!room?.configSnapshot.gitWorktrees || !this.member(roomId, query.agentId).parentAgentId) forbidden();
+          return inspectTree({ roomId, agentId: query.agentId, workspace: session.workspace });
+        }
         case 'artifacts':
           return this.options.ledger.list('artifacts').filter(row => row.roomId === roomId &&
             this.options.ledger.get('runs', row.runId)?.roomId === roomId)
@@ -313,6 +328,27 @@ export class RoomEndpoints {
       case 'restoreRoom': {
         await operations.restoreRoom(roomId, userId);
         if (room.status === 'archived') await this.options.afterRestore?.(roomId);
+        return;
+      }
+      case 'commitTree':
+      case 'mergeTree': {
+        const { agentId, fingerprint } = action;
+        const member = this.member(roomId, agentId);
+        if (!room.configSnapshot.gitWorktrees || !member.parentAgentId || member.status === 'creating' ||
+            session.sandbox === 'read-only' || room.configSnapshot.sandbox === 'read-only') forbidden();
+        if (this.options.isAgentBusy?.(agentId) || (action.type === 'mergeTree' && this.options.isAgentBusy?.(session.agentId ?? roomId))) {
+          fail('worktree/busy', '成员或主控正在执行，请等待空闲后再操作');
+        }
+        const key = { roomId, agentId, workspace: session.workspace };
+        const result = action.type === 'commitTree' ? commitTree(key, fingerprint, action.message) : mergeTree(key, fingerprint);
+        try {
+          await this.options.ledger.put('audit', { auditId: randomUUID(), roomId, actorId: userId, targetType: 'agent',
+            targetId: agentId, createdAt: Date.now(), action: action.type === 'commitTree' ? 'worktree/commit' : 'worktree/merge',
+            detail: { branch: result.branch, target: result.target, head: result.head, base: result.base, fingerprint } });
+        } catch (error) {
+          this.options.onError?.(error);
+          fail('worktree/audit', 'Git 操作已执行，审计写入失败，请刷新检查分支');
+        }
         return;
       }
       case 'archiveRoom': return operations.archiveRoom(roomId, userId);

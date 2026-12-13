@@ -1,3 +1,4 @@
+import { deliverTreeInputs } from '../domain/CompletionWriter';
 import { ArtifactValidationError, ArtifactValidator, ExecutionGraph, TaskError } from '../domain';
 import type { LedgerReader } from '../storage';
 import { TopologyEngine, toTopologyPipeline } from '../topology';
@@ -49,6 +50,11 @@ export class DeliveryContext {
 
   /** 保留已授权消息正文；共识快照由现有 L3 前缀读取同一来源。 */
   buildContext(message: MailboxRecord): string {
+    if (message.kind === 'task_assign' && message.targetId && this.options.ledger.get('rooms', message.roomId)?.configSnapshot.gitWorktrees) {
+      const agent = this.options.ledger.get('agents', message.targetId);
+      const assignment = agent && this.assignmentGraph(message, agent);
+      if (agent && assignment) deliverTreeInputs(assignment.graph, assignment.graph.get(assignment.taskId)!, agent);
+    }
     const plan = this.planFor(message);
     const selected = plan?.messages.some(reference => reference.contentRef === message.messageId);
     const body = message.content;

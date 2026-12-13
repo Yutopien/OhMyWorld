@@ -3,6 +3,7 @@ import { useId, useState } from 'react';
 import type { RoomExecutionRef, RoomReadView, RoomTrajectoryRef } from '../../src/contracts';
 import { useRoomText } from '../room-client';
 import type { RoomClient } from '../room-client';
+import { WorktreesTab } from './WorktreesTab';
 import { ArtifactsTab } from './ArtifactsTab';
 import { ApprovalsTab } from './ApprovalsTab';
 import { MembersTab } from './MembersTab';
@@ -19,7 +20,7 @@ export interface RoomDrawerProps {
   openTrajectory: (ref: RoomTrajectoryRef) => void;
 }
 
-type DrawerTab = 'members' | 'nodes' | 'tasks' | 'approvals' | 'recovery' | 'artifacts';
+type DrawerTab = 'members' | 'nodes' | 'tasks' | 'approvals' | 'recovery' | 'artifacts' | 'trees';
 
 export function RoomDrawer(props: RoomDrawerProps) {
   return <RoomDrawerContent key={props.room.roomId} {...props} />;
@@ -30,11 +31,12 @@ function RoomDrawerContent(props: RoomDrawerProps) {
   const [focusedExecution, setFocusedExecution] = useState<{ ref: RoomExecutionRef; history: boolean }>();
   const id = useId();
   const t = useRoomText();
-  const tabs: readonly [DrawerTab, string, number?][] = [
+  const tabs: [DrawerTab, string, number?][] = [
     ['members', t('成员')], ['nodes', t('节点图')], ['tasks', t('任务板')],
     ['approvals', t('审批'), props.room.pendingApprovalCount],
     ['recovery', t('待恢复'), props.room.pendingRecoveryCount], ['artifacts', t('产物库')],
   ];
+  if (props.room.configSnapshot.gitWorktrees) tabs.push(['trees', t('工作树')]);
   const openExecution = (ref: RoomExecutionRef, history = false) => {
     setFocusedExecution({ ref, history });
     setTab('tasks');
@@ -64,6 +66,7 @@ function RoomDrawerContent(props: RoomDrawerProps) {
       {tab === 'nodes' && <NodeGraphTab {...props} openExecution={openExecution} />}
       {tab === 'tasks' && <TaskBoardTab {...props} focusedExecution={focusedExecution} />}
       {tab === 'approvals' && <ApprovalsTab {...props} openExecution={openExecution} />}
+      {tab === 'trees' && <WorktreesTab {...props} />}
       {tab === 'artifacts' && <ArtifactsTab client={props.client} openExecution={openExecution} />}
       {tab === 'recovery' && <RecoveryTab {...props} openExecution={openExecution} />}
     </div>

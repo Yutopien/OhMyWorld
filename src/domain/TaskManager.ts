@@ -836,7 +836,7 @@ export class ExecutionGraph {
     return start;
   }
 
-  private dependencyIds(subject: ExecutionSubject): (string | undefined)[] {
+  dependencyIds(subject: ExecutionSubject): (string | undefined)[] {
     if (subject.type === 'task') return [...new Set(subject.row.dependsOn)].sort();
     return this.pipeline?.definition.edges.filter(edge => edge.to === subject.node.nodeId)
       .map(edge => this.stepForNode(edge.from)?.id) ?? [];

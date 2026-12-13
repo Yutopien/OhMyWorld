@@ -12,6 +12,7 @@ import { ROOM_ADVANCED_DEFAULTS } from '../types';
 import { roomSchema } from '../types/rooms';
 import type { RoomConfigSnapshot, RoomRecord } from '../types/rooms';
 import { dictionary, jsonObject, nonblank, oneOf, shape } from '../types/schema';
+import { validateRepository } from './GitWorktrees';
 import type { MemberActor, ResolvedMemberRole } from './MemberManager';
 import { orderOrganization, requireTemplateUser, validatePipelineConfiguration, validateTemplateTools } from './TemplateCatalog';
 import type {
@@ -248,6 +249,12 @@ export class RoomSetup {
       ...(request.deliveryPolicy === undefined ? {} : { deliveryPolicy: request.deliveryPolicy }),
       configSnapshot: { ...request.config, configVersion: 1, workingDirectory: workspace, model: request.model },
     });
+    if (room.configSnapshot.gitWorktrees) {
+      if (room.configSnapshot.sandbox !== 'workspace-write' && room.configSnapshot.sandbox !== 'danger-full-access') {
+        invalid('启用 Git 工作树需要可写的房间工作区');
+      }
+      validateRepository(workspace);
+    }
     if (!isSelection(selection)) invalid('选用的房间模板配置无效');
     if (selection.pipelineTemplateId !== undefined && mode !== 'pipeline') invalid('只有顺序流水线房间可选用流水线模板');
     if (selection.reportingStyle !== undefined && mode !== 'supervisor') invalid('只有主管-专员模式可切换主管汇报样板');

@@ -8,6 +8,8 @@ import type { JsonValue } from '../src/types';
 
 type QueryResult<Query extends RoomQuery> = Query extends { type: 'room' } ? RoomReadView :
   Query extends { type: 'artifacts' } ? readonly import('../src/types').ArtifactRecord[] :
+  Query extends { type: 'treeMembers' } ? { agentId: string; name: string }[] :
+  Query extends { type: 'inspectTree' } ? import('../src/domain/GitWorktrees').TreeStatus :
   Query extends { type: 'verifyArtifact' } ? import('../src/contracts/room-actions').ArtifactCheck :
   Query extends { type: 'dashboard' } ? readonly import('../src/contracts').RoomDashboardEntry[] :
   Query extends { type: 'timeline' } ? readonly RoomTimelineEventView[] :

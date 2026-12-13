@@ -16,6 +16,7 @@ const scenarios = [
   'restarts DSH and continues work from the recovery drawer',
   'acknowledges a token budget alert',
   'shows debate as read-only',
+  'commits and merges an isolated member worktree',
 ];
 
 function readJson(path) {

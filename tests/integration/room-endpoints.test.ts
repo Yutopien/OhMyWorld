@@ -62,7 +62,7 @@ function barrier() {
   return { promise, resolve };
 }
 
-async function fixture(executionMode: 'approval-required' | 'autonomous' = 'autonomous', durableTemplates = false) {
+async function fixture(executionMode: 'approval-required' | 'autonomous' = 'autonomous', durableTemplates = false, gitWorktrees = false) {
   const workspace = await mkdtemp(join(tmpdir(), 'room-host-'));
   cleanups.push(() => rm(workspace, { recursive: true, force: true }));
   const backend = new JsonStorageBackend(join(workspace, 'ledger'));
@@ -86,7 +86,7 @@ async function fixture(executionMode: 'approval-required' | 'autonomous' = 'auto
   const ledger = await RunLedger.open(facility);
   cleanups.push(() => ledger.close());
   const room = (roomId: string, limit: number): RoomRecord => ({
-    roomId, title: '同名房间', mode: 'supervisor', status: 'active', configSnapshot: { configVersion: 1, workingDirectory: workspace, executionMode },
+    roomId, title: '同名房间', mode: 'supervisor', status: 'active', configSnapshot: { configVersion: 1, workingDirectory: workspace, executionMode, ...(gitWorktrees && { gitWorktrees }) },
     lastEventSeq: 20, budget: { limit, policy: 'alert' }, createdAt: epoch, updatedAt: epoch,
   });
   await ledger.transaction(tx => {
@@ -169,7 +169,8 @@ async function fixture(executionMode: 'approval-required' | 'autonomous' = 'auto
     { name: 'office', description: '处理办公文件', whenToUse: '办公文档', modelInvocable: true },
     { name: 'user-guide', description: '用户命令', modelInvocable: false },
   ]);
-  const endpoints = new RoomEndpoints({ ledger, views, operations, templates, setup, recovery, resolveSession, listSkills });
+  const endpoints = new RoomEndpoints({ ledger, views, operations, templates, setup, recovery, resolveSession, listSkills,
+    isAgentBusy: id => id === workerId });
   cleanups.push(() => endpoints.close());
   return {
     ledger, approvals, endpoints, coordinator, nativeArchive, nativeRestore, nativeMessage, nativeStop, nativeClear, resolveSession,
@@ -852,4 +853,22 @@ describe('Task 8.2 房间 Host 接口', () => {
     expect(iterator).not.toHaveBeenCalled();
     expect(f.resolveSession).not.toHaveBeenCalled();
   });
+});
+
+it('只有隔离房间用户可管理本房成员工作树，禁止路径注入、无确认、忙碌或只读写入', async () => {
+  const f = await fixture('autonomous', false, true);
+  const list = await f.query<{ agentId: string }[]>({ type: 'treeMembers' });
+  expect(list.map(item => item.agentId).sort()).toEqual([workerId, reviewerId, 'temporary'].sort());
+  const action = { type: 'mergeTree', agentId: workerId, fingerprint: '0'.repeat(64), confirm: true } as const;
+  const request = { roomId: main.roomId, operation: 'action', action } as const;
+  expect(await f.send(request, guest)).toMatchObject(forbidden);
+  for (const agentId of [main.roomId, other.roomId]) expect(await f.action({ ...action, agentId })).toMatchObject(forbidden);
+  expect(await f.action(action)).toMatchObject({ ok: false, error: { code: 'worktree/busy' } });
+  for (const extra of [{ confirm: false }, { directory: '../outside' }, { target: 'main' }]) {
+    expect(await f.action({ ...action, ...extra } as RoomAction)).toMatchObject({ ok: false, error: { code: 'room/invalid-request' } });
+  }
+  f.resolveSession.mockResolvedValueOnce({ sessionId: main.roomId, workspace: f.workspace, sandbox: 'read-only' });
+  expect(await f.action(action)).toMatchObject(forbidden);
+  const shared = await fixture();
+  expect(await shared.action(action)).toMatchObject(forbidden);
 });

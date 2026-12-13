@@ -75,6 +75,7 @@ function RoomCreate({ client, nativeModel }: { client: RoomClient; nativeModel?:
     const { maxMembers, ...limits } = advanced;
     const config: RoomCreateSettings['config'] = {
       ...limits,
+      ...(fields.has('gitWorktrees') && { gitWorktrees: true }),
       ...(typeof maxMembers === 'number' && { maxMembers }),
       ...(mode === 'supervisor' && { executionMode: fields.get('execution') === 'autonomous' ? 'autonomous' : 'approval-required' }),
       ...(mode === 'roundtable' && summarizationModel && { summarizationModel: {
@@ -111,6 +112,8 @@ function RoomCreate({ client, nativeModel }: { client: RoomClient; nativeModel?:
     }}>{Object.entries(modes).map(([value, label]) => <option key={value} value={value}>{t(label)}</option>)}</select></label>
     {mode === 'debate' ? <p>{t('对抗辩论目前仅供查看')}</p> : <>
       <p className="rm-muted">{t('同一工作区内，不同房间的写文件操作由用户或主控协调。')}</p>
+      <label><input type="checkbox" name="gitWorktrees" />{t('为每位成员创建独立 Git 工作树')}</label>
+      <p className="rm-muted">{t('需要有提交记录的 Git 仓库根目录。成员从当前提交开始，主控留在原目录。仅建房时可选，合并需手动确认。')}</p>
       <label>{t('房间名称')}<input name="title" /></label>
       <label>{t('主控模型')}<select name="model" value={chosenModel} onChange={event => setModelOverride(event.currentTarget.value)} required>
         <option value="">{t('选择 DSH 模型')}</option>

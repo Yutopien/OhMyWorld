@@ -26,6 +26,8 @@ export const ROOM_ADVANCED_DEFAULTS = {
 /** 快照按字段保存房间配置和模板副本，模型配置沿用 DSH 目录引用。 */
 const configSnapshot = shape({ configVersion: positiveInteger }, {
   workingDirectory: nonblank,
+  /** 仅建房时可启用，旧快照省略时使用共享工作区。 */
+  gitWorktrees: boolean,
   sandbox: nonblank,
   executionMode: oneOf(['approval-required', 'autonomous']),
   model: modelReference,

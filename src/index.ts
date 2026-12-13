@@ -302,7 +302,8 @@ function roomEnvironment(room: RoomRecord): RuntimeRoomEnvironment {
   if (!workingDirectory || (sandbox !== 'read-only' && sandbox !== 'workspace-write' && sandbox !== 'danger-full-access')) {
     throw new Error('房间缺少已核验的工作区或 sandbox 策略');
   }
-  return { workingDirectory, sandbox, mode: room.mode, modePrompt: modePrompt[room.mode] };
+  return { workingDirectory, sandbox, gitWorktrees: room.configSnapshot.gitWorktrees ?? false,
+    mode: room.mode, modePrompt: modePrompt[room.mode] };
 }
 
 function nativeMessage(text: string, source: object = { kind: 'user' }, messageId: string = randomUUID()): RoomNativeMessage {
@@ -481,6 +482,8 @@ async function attachNativeRoom(ctx: HostContext, native: NativeRoomServices, le
     // 全局房间守卫按已提交 Agent/Session 双重身份鉴别；冷恢复复用同一份守卫。
     installGuard(_context, agent) { configured.add(agent); },
     taskPrompt: member => deliveryContext.roundtablePrompt(member) || promptTask(ledger, member),
+    workingDirectory: agent => native.workingDirectory.get(agent.session),
+    currentSandbox: agent => native.sandboxPolicy.resolve({ session: agent.session }).mode,
     environment(roomId) {
       const room = ledger.get('rooms', roomId);
       if (!room) throw new Error('房间尚未建立');
@@ -648,6 +651,7 @@ async function attachNativeRoom(ctx: HostContext, native: NativeRoomServices, le
     archive: (member: AgentRecord) => runtime.archive(member),
     async restore(member: AgentRecord) {
       if (!native.sessions.get(member.sessionId) && !await persistence.stat(member.sessionId)) return false;
+      await runtime.verifyWorkspace(member);
       await native.workspaceRegistry.unarchiveSession(member.sessionId);
       return true;
     },
@@ -717,6 +721,10 @@ async function attachNativeRoom(ctx: HostContext, native: NativeRoomServices, le
   const detachSkills = source.on('skills/change', () => skillCatalog.invalidate());
   const ports = roomHostPorts(native, sdk, ledger, readers, persistence, skillCatalog);
   const endpoints = new RoomEndpoints({ ...ports, listPresets, ledger, views, operations, setup, templates, recovery, onError,
+    isAgentBusy(agentId) {
+      const agent = native.agents.get(agentId);
+      return !!agent && (agent.status !== 'idle' || agent.inbox.nextTurn.length > 0 || agent.inbox.nextStep.length > 0);
+    },
     async afterCreate(roomId, title) {
       await bus.finishStartupReconciliation(roomId);
       if (title !== undefined) await operations.performUserAction(roomId, 'owner', { type: 'rename', title });

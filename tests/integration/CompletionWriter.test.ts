@@ -1,7 +1,9 @@
+import { execFileSync } from 'node:child_process';
+import { provisionTree } from '../../src/domain/GitWorktrees';
 import { createHash } from 'node:crypto';
 import { link, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { artifactObjectPath, verifyArtifact } from '../../src/domain/ArtifactRegistry';
-import { verifyArchivedOutput } from '../../src/domain/CompletionWriter';
+import { deliverTreeInputs, verifyArchivedOutput } from '../../src/domain/CompletionWriter';
 import { ExecutionGraph } from '../../src/domain/TaskManager';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -59,9 +61,17 @@ function checkpoint(subjectId = taskId, overrides: Partial<CheckpointRecord> = {
   };
 }
 
-async function setup(mode: RoomRecord['mode'] = 'supervisor', exitGate: AgentRecord['exitGate'] = 'none') {
-  const workspace = await mkdtemp(join(tmpdir(), 'room-completion-'));
-  cleanups.push(() => rm(workspace, { force: true, recursive: true }));
+async function setup(mode: RoomRecord['mode'] = 'supervisor', exitGate: AgentRecord['exitGate'] = 'none', isolated = false) {
+  const temp = await mkdtemp(join(tmpdir(), 'room-completion-'));
+  cleanups.push(() => rm(temp, { force: true, recursive: true }));
+  const workspace = isolated ? join(temp, 'repo') : temp;
+  if (isolated) {
+    await mkdir(workspace);
+    const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^GIT_/i.test(name)));
+    const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', ...args], { cwd: workspace, env });
+    git('init', '-q', '-b', 'main');
+    git('commit', '-q', '--allow-empty', '-m', 'fixture');
+  }
   const durableWrite = vi.fn();
   let recordsUntilFailure = 0;
   const openLedger = async () => {
@@ -91,7 +101,7 @@ async function setup(mode: RoomRecord['mode'] = 'supervisor', exitGate: AgentRec
   const ledger = await openLedger();
   const room: RoomRecord = {
     roomId: scope.roomId, mode, title: '交付房间', status: 'active', lastEventSeq: 8,
-    configSnapshot: { configVersion: 1, workingDirectory: workspace, executionMode: 'autonomous' },
+    configSnapshot: { configVersion: 1, workingDirectory: workspace, ...(isolated && { gitWorktrees: true }), executionMode: 'autonomous' },
     budget: { limit: 1000, policy: 'alert' }, createdAt: now - 100, updatedAt: now - 10,
   };
   const run: RunRecord = {
@@ -488,8 +498,8 @@ describe('Task 5.2 节点结果与联合写入', () => {
   });
 });
 
-async function setupPipeline() {
-  const s = await setup('pipeline', 'user');
+async function setupPipeline(isolated = false) {
+  const s = await setup('pipeline', isolated ? 'none' : 'user', isolated);
   const first: PipelineStepRecord = {
     runId: scope.runId, stepRunId: 'produce-step', nodeId: 'produce-node', status: 'running',
     attempt: 2, retryCount: 0, reworkCount: 0, claimedTurn: turn, lastEventSeq: 7,
@@ -585,3 +595,34 @@ it('开启用户 gate 的末端任务完成时无需审批，运行还在等待�
   expect(stage).not.toHaveBeenCalled();
   expect(s.ledger.list('approvals')).toEqual([]);
 });
+
+it('工作树流水线仅从执行成员读取文件，主库归档，向下一工序按原引用投放且不覆盖异常副本', async () => {
+  const { workspace, ledger, makeWriter, first, next, putFile, room } = await setupPipeline(true);
+  await expect(ledger.put('rooms', { ...room, configSnapshot: { ...room.configSnapshot, gitWorktrees: false } })).rejects.toThrow();
+  const tree = (agentId: string) => provisionTree({ workspace, roomId: scope.roomId, agentId });
+  const source = tree('writer');
+  const destination = tree('reviewer');
+  const manifest = '.multiagent/artifacts/run/produce-step/manifest.json';
+  await putFile(report.path, '主目录同名文件');
+  await mkdir(dirname(join(source, manifest)), { recursive: true });
+  await mkdir(dirname(join(source, report.path)), { recursive: true });
+  await writeFile(join(source, report.path), '隔离的工序文件');
+  await writeFile(join(source, manifest), JSON.stringify({ runId: scope.runId, stepRunId: first.stepRunId, nodeId: first.nodeId,
+    attempt: first.attempt, status: 'completed', summary: '工序完成', artifacts: [report], data: { passed: true }, createdAt: now }));
+  await makeWriter().writeNodeResult(scope, model(), { taskId: first.stepRunId, attempt: first.attempt, status: 'completed',
+    summary: '工序完成', artifacts: [report], payload: { passed: true } });
+  const graph = new ExecutionGraph(ledger, scope);
+  const row = ledger.list('artifacts')[0]!;
+  expect(await verifyArtifact(workspace, row)).toBe('verified');
+  expect(await readFile(join(workspace, report.path), 'utf8')).toBe('主目录同名文件');
+  const deliver = () => deliverTreeInputs(graph, graph.get(next.stepRunId)!, ledger.get('agents', 'reviewer')!);
+  deliver(); deliver();
+  const delivered = join(destination, row.historyPath);
+  expect(await readFile(delivered, 'utf8')).toBe('隔离的工序文件');
+  const ref = ledger.get('pipeline_steps', first.stepRunId)!.outputRef!;
+  expect(JSON.parse(await readFile(join(destination, ref), 'utf8')).artifacts[0].path).toBe(row.historyPath);
+  await writeFile(delivered, '异常内容');
+  expect(deliver).toThrow();
+  expect(await readFile(delivered, 'utf8')).toBe('异常内容');
+  expect(await verifyArtifact(workspace, row)).toBe('verified');
+}, 90000);

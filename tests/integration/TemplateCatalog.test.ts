@@ -1,4 +1,5 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DomainFacility } from '@deepseek-ai/dsh-storage-domain';
@@ -289,6 +290,30 @@ describe('TemplateCatalog', () => {
 });
 
 describe('RoomSetup', () => {
+  it('建房前核验可写仓库，模板预建与重选始终使用同一工作树配置', async () => {
+    const directory = await realpath(await mkdtemp(join(tmpdir(), 'room-workspace-')));
+    cleanup.push(() => rm(directory, { recursive: true, force: true }));
+    const configureRoot = vi.fn(async () => {});
+    const createRuntime = vi.fn<NonNullable<RoomSetupOptions['createRuntime']>>(async () => {});
+    const { rooms, ledger, catalog } = await setup({ configureRoot, createRuntime });
+    const request = createInput('tree-room', { workspace: directory, config: { sandbox: 'workspace-write', gitWorktrees: true } });
+    await expect(rooms.create(request)).rejects.toMatchObject({ code: 'worktree/not-repository' });
+    execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: directory });
+    execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-qm', 'init'], { cwd: directory });
+    await expect(rooms.create({ ...request, config: { sandbox: 'read-only', gitWorktrees: true } }))
+      .rejects.toMatchObject({ code: 'room/invalid-config' });
+    expect(configureRoot).not.toHaveBeenCalled();
+    expect(ledger.list('rooms')).toHaveLength(0);
+    await catalog.save(directory, user, modelRole);
+    await catalog.save(directory, user, demoPipeline);
+    const result = await rooms.create({ ...request, mode: 'pipeline', selection: { pipelineTemplateId: 'build' } });
+    expect(createRuntime).toHaveBeenCalledWith(expect.objectContaining({ status: 'creating' }),
+      expect.objectContaining({ configSnapshot: expect.objectContaining({ workingDirectory: directory, gitWorktrees: true }) }), result.root);
+    await expect(rooms.create({ ...request, config: { gitWorktrees: false } })).rejects.toMatchObject({ code: 'room/config-conflict' });
+    await rooms.reselect('tree-room', directory, { pipelineTemplateId: 'build', agentBindings: { 'step-a': result.members[0]!.agentId } });
+    expect(ledger.get('rooms', 'tree-room')?.configSnapshot.gitWorktrees).toBe(true);
+  });
+
   it('用不同根 Session 隔离同名房间和预算，拦截不可用模型与越权模板引用', async () => {
     const validateModel = vi.fn(candidate => { if (candidate.model === 'missing') throw new Error('模型不在目录中'); });
     const configureRoot = vi.fn<NonNullable<RoomSetupOptions['configureRoot']>>(async root => {

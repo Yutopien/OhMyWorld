@@ -27,7 +27,7 @@ export interface RoomCreateSettings {
   budget?: BudgetConfig;
   rootBudget?: BudgetConfig;
   selection?: RoomTemplateSelection;
-  config?: Pick<RoomConfigSnapshot, 'executionMode' | 'maxRounds' | 'summarizationModel'> & RoomAdvancedSettings;
+  config?: Pick<RoomConfigSnapshot, 'gitWorktrees' | 'executionMode' | 'maxRounds' | 'summarizationModel'> & RoomAdvancedSettings;
   deliveryPolicy?: 'conservative' | 'responsive';
 }
 
@@ -111,6 +111,8 @@ export type RoomAction =
   | { type: 'openReport' | 'markReportRead'; reportId: string }
   | { type: 'recover'; runId: string; action: RoomRecoveryCommand }
   | { type: 'terminateRun'; runId: string }
+  | { type: 'commitTree'; agentId: string; fingerprint: string; message: string; confirm: true }
+  | { type: 'mergeTree'; agentId: string; fingerprint: string; confirm: true }
   | { type: 'stopMember' | 'clearQueue' | 'archiveMember' | 'restoreMember'; agentId: string }
   | { type: 'terminateAll' | 'archiveRoom' | 'restoreRoom' }
   | { type: 'acknowledgeBudget' | 'stopForBudget'; agentId?: string }
@@ -138,6 +140,8 @@ export type ArtifactCheck = 'verified' | 'missing' | 'corrupt';
 
 export type RoomQuery =
   | { type: 'artifacts' }
+  | { type: 'treeMembers' }
+  | { type: 'inspectTree'; agentId: string }
   | { type: 'verifyArtifact'; artifactId: string }
   | { type: 'dashboard' }
   | { type: 'room' | 'timeline' | 'models' | 'skills' | 'presets' }

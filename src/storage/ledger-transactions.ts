@@ -196,6 +196,13 @@ export class LedgerDraft implements LedgerReader {
     const key = primaryKey(table, next);
     const previous = this.get(table, key);
     checkVersion(table, key, previous, expected);
+    if (table === 'rooms' && previous) {
+      const before = validateRecord('rooms', previous).configSnapshot;
+      const after = validateRecord('rooms', next).configSnapshot;
+      if (!!before.gitWorktrees !== !!after.gitWorktrees || (before.gitWorktrees && before.workingDirectory !== after.workingDirectory)) {
+        invalidTransaction('不能更改已创建房间的工作树模式或隔离仓库');
+      }
+    }
     if (table === 'mailbox') {
       const message = validateRecord('mailbox', next);
       const prior = previous === undefined ? undefined : validateRecord('mailbox', previous);

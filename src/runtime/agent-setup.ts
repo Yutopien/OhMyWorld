@@ -47,6 +47,7 @@ export interface NativeAgentContext<A extends NativeAgent, Scope> {
 /** 从根 Session 得到的房间环境，以及房间固定的模式提示词。 */
 export interface RuntimeRoomEnvironment {
   workingDirectory: string;
+  gitWorktrees?: boolean;
   sandbox: RuntimeSandbox;
   mode?: import('../types').RoomRecord['mode'];
   modePrompt: string;
