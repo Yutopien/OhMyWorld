@@ -1,4 +1,8 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { link, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { artifactObjectPath, verifyArtifact } from '../../src/domain/ArtifactRegistry';
+import { verifyArchivedOutput } from '../../src/domain/CompletionWriter';
+import { ExecutionGraph } from '../../src/domain/TaskManager';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DomainFacility } from '@deepseek-ai/dsh-storage-domain';
@@ -166,6 +170,101 @@ async function expectRejected(
   expect(committed(s.ledger)).toEqual(before);
   expect(s.durableWrite).not.toHaveBeenCalled();
 }
+
+describe('2.7 工作区内容寻址产物库', () => {
+  it('多块同内容只存一个对象，逐源登记，重放不读源，双份证据独立核验', async () => {
+    const s = await setupTask();
+    const text = '跨块完整性'.repeat(120_000);
+    const second = { path: 'second.txt' };
+    for (const ref of [report, second]) await s.putFile(ref.path, text);
+    const input = result({ artifacts: [report, second] });
+    const writer = s.makeWriter();
+    await writer.writeNodeResult(scope, model(), input);
+    const rows = s.ledger.list('artifacts');
+    expect(rows).toHaveLength(2);
+    const hash = createHash('sha256').update(text).digest('hex');
+    const object = join(s.workspace, artifactObjectPath(hash));
+    expect(await readdir(dirname(dirname(object)))).toEqual([hash]);
+    for (const row of rows) {
+      expect(row).toMatchObject({ ...scope, subjectType: 'task', subjectId: taskId, attempt: 2, sha256: hash,
+        size: Buffer.byteLength(text), createdAt: now });
+      await expect(verifyArtifact(s.workspace, row)).resolves.toBe('verified');
+    }
+    await rm(join(s.workspace, report.path));
+    await expect(writer.writeNodeResult(scope, model(), input)).resolves.toMatchObject({ replay: true });
+    expect(s.ledger.list('artifacts')).toEqual(rows);
+    const graph = new ExecutionGraph(s.ledger, scope);
+    const verify = () => verifyArchivedOutput(graph, graph.require(taskId));
+    expect(verify()).toBe(true);
+    const row = rows[0]!;
+    await expect(verifyArtifact(s.workspace, { ...row, historyPath: '../outside' })).resolves.toBe('corrupt');
+    await writeFile(object, text.slice(0, -1) + '改');
+    expect(verify()).toBe(false);
+    await expect(verifyArtifact(s.workspace, row)).resolves.toBe('corrupt');
+    expect((await readFile(join(s.workspace, row.historyPath), 'utf8')) === text).toBe(true);
+    await writeFile(object, text);
+    await s.putFile(row.historyPath, 'tampered');
+    await expect(verifyArtifact(s.workspace, row)).resolves.toBe('corrupt');
+    await expect(verifyArtifact(s.workspace, rows[1]!)).resolves.toBe('verified');
+    expect(verify()).toBe(false);
+    await rm(object);
+    await expect(verifyArtifact(s.workspace, rows[1]!)).resolves.toBe('missing');
+    await link(join(s.workspace, rows[1]!.historyPath), object);
+    await expect(verifyArtifact(s.workspace, rows[1]!)).resolves.toBe('corrupt');
+  });
+
+  it('损坏对象禁止覆盖，失败不提交账本，删除坏对象后可复用既有历史重提', async () => {
+    const s = await setupTask();
+    const path = artifactObjectPath(createHash('sha256').update('good').digest('hex'));
+    await s.putFile(report.path, 'good');
+    await s.putFile(path, 'evil');
+    const submit = () => s.makeWriter().writeNodeResult(scope, model(), result({ artifacts: [report] }));
+    const before = committed(s.ledger);
+    await expect(submit()).rejects.toMatchObject({ code: 'node/artifact-invalid' });
+    expect(committed(s.ledger)).toEqual(before);
+    expect(await readFile(join(s.workspace, path), 'utf8')).toBe('evil');
+    await rm(dirname(join(s.workspace, path)), { recursive: true });
+    await expect(submit()).resolves.toMatchObject({ accepted: true });
+    expect(s.ledger.list('artifacts')).toHaveLength(1);
+  });
+
+  it('人工复核不可把损坏的历史副本当作新源重新登记，同一源返工按 attempt 保留版本', async () => {
+    const s = await setupTask();
+    const writer = s.makeWriter();
+    await s.putFile(report.path, 'v2');
+    await writer.writeNodeResult(scope, model(), result({ artifacts: [report] }));
+    const row = s.ledger.list('artifacts')[0]!;
+    await s.ledger.update('tasks', taskId, task => ({ ...task, status: 'needs_review' }));
+    await s.putFile(row.historyPath, 'xx');
+    const before = committed(s.ledger);
+    await expect(writer.completeManually(scope, { source: 'user', userId: 'reviewer' }, {
+      taskId, artifactsConfirmed: true, completionNote: '已核验',
+    })).rejects.toMatchObject({ code: 'node/artifact-invalid' });
+    expect(committed(s.ledger)).toEqual(before);
+    await s.ledger.transaction(tx => {
+      tx.put('tasks', runningTask(taskId, { attempt: 3, claimedTurn: 'retry' }));
+      tx.put('checkpoints', checkpoint(taskId, { checkpointId: 'retry-checkpoint', attempt: 3 }));
+    });
+    await s.putFile(report.path, 'v3');
+    await writer.writeNodeResult(scope, model('writer', 'retry'), result({ attempt: 3, artifacts: [report] }));
+    const versions = s.ledger.list('artifacts').sort((a, b) => a.attempt - b.attempt);
+    expect(versions).toMatchObject([row, { attempt: 3, source: report.path }]);
+    await expect(verifyArtifact(s.workspace, versions[1]!)).resolves.toBe('verified');
+  });
+
+  it('拒绝通过目录链接在工作区之外创建内容对象', async () => {
+    const s = await setupTask();
+    const other = await mkdtemp(join(tmpdir(), 'room-external-'));
+    cleanups.push(() => rm(other, { recursive: true, force: true }));
+    await s.putFile(report.path, 'safe');
+    await mkdir(join(s.workspace, '.multiagent'), { recursive: true });
+    await symlink(other, join(s.workspace, '.multiagent/registry'), 'junction');
+    await expect(s.makeWriter().writeNodeResult(scope, model(), result({ artifacts: [report] })))
+      .rejects.toMatchObject({ code: 'node/artifact-invalid' });
+    expect(await readdir(other)).toEqual([]);
+    expect(s.ledger.list('artifacts')).toEqual([]);
+  });
+});
 
 describe('Task 5.2 节点结果与联合写入', () => {
   it.each(rejectedReports)('拒绝$name，未知结果查询和直接上报均不写盘', async ({ actor, input, task, code }) => {
@@ -428,9 +527,9 @@ it('流水线校验清单输出，以工序运行编号记录结果并用节点�
     taskId: first.stepRunId, attempt: first.attempt, status: 'completed', summary: '已生成工序产物',
     artifacts: [report], payload: { passed: true },
   };
-  const writeManifest = (passed: boolean | string) => s.putFile(manifest, JSON.stringify({
+  const writeManifest = (passed: boolean | string, claims: { size?: number; sha256?: string } = {}) => s.putFile(manifest, JSON.stringify({
     runId: scope.runId, stepRunId: first.stepRunId, nodeId: first.nodeId, attempt: first.attempt, status: input.status,
-    summary: input.summary, artifacts: [report], data: { passed }, createdAt: now,
+    summary: input.summary, artifacts: [{ ...report, ...claims }], data: { passed }, createdAt: now,
   }));
   await s.putFile(report.path, '流水线验收结果');
   await writeManifest('类型错误');
@@ -440,7 +539,13 @@ it('流水线校验清单输出，以工序运行编号记录结果并用节点�
   expect(s.durableWrite).not.toHaveBeenCalled();
   expect(stage).not.toHaveBeenCalled();
 
-  await writeManifest(true);
+  for (const invalid of [{ size: 0 }, { sha256: 'f'.repeat(64) }]) {
+    await writeManifest(true, invalid);
+    await expect(writer.writeNodeResult(scope, model(), input)).rejects.toMatchObject({ code: 'node/artifact-invalid' });
+    expect(committed(s.ledger)).toEqual(before);
+  }
+  await writeManifest(true, { size: Buffer.byteLength('流水线验收结果'),
+    sha256: createHash('sha256').update('流水线验收结果').digest('hex').toUpperCase() });
   const originalResult = await writer.writeNodeResult(scope, model(), input);
   expect(originalResult).toEqual({ accepted: true, taskId: first.stepRunId, status: 'completed', nextTaskId: next.stepRunId });
   const step = s.ledger.get('pipeline_steps', first.stepRunId);
@@ -449,6 +554,8 @@ it('流水线校验清单输出，以工序运行编号记录结果并用节点�
   expect(step.outputRef).toMatch(/^\.multiagent\/artifacts\/run\/produce-step\/history\/.+\/manifest\.json$/);
   const archivedArtifact = s.ledger.list('mailbox')[0]?.artifacts?.[0];
   expect(archivedArtifact).toMatchObject({ role: report.role, path: expect.stringMatching(/\/history\/.+\/report\.txt$/) });
+  expect(s.ledger.list('artifacts')).toMatchObject([{ subjectType: 'pipeline_step', subjectId: first.stepRunId,
+    attempt: first.attempt, source: report.path, role: report.role, historyPath: archivedArtifact?.path }]);
   const archivedManifest: unknown = JSON.parse(await readFile(join(s.workspace, step.outputRef), 'utf8'));
   expect(archivedManifest).toMatchObject({ stepRunId: first.stepRunId, data: { passed: true }, artifacts: [archivedArtifact] });
   expect(s.ledger.list('checkpoints')).toMatchObject([{

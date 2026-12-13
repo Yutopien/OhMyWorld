@@ -17,6 +17,10 @@ const agentId = 'agent-1';
 const taskId = 'task-1';
 const model = { provider: 'channel', model: 'model' };
 const rows = {
+  artifacts: {
+    artifactId: 'artifact-1', roomId, runId, subjectType: 'task', subjectId: taskId, attempt: 2,
+    source: 'output.txt', historyPath: '.multiagent/history/output.txt', sha256: 'ab'.repeat(32), size: 42, createdAt: now,
+  },
   rooms: {
     roomId, mode: 'supervisor', title: '交付房间', status: 'active', lastEventSeq: 0,
     budget: { limit: 1000, policy: 'alert' }, deliveryPolicy: 'conservative',
@@ -142,7 +146,7 @@ const missingFields = [
   ['rooms', 'budget'], ['agents', 'sessionId'], ['plans', 'planVersion'], ['tasks', 'taskVersion'],
   ['pipelines', 'nodes'], ['pipeline_runs', 'pipelineId'], ['pipeline_steps', 'nodeId'],
   ['checkpoints', 'subjectId'], ['runs', 'planVersion'], ['approvals', 'outputDigest'], ['audit', 'actorId'],
-  ['mailbox', 'idempotencyKey'], ['reports', 'hasReworkRequest'], ['interrupts', 'toolCallId'],
+  ['mailbox', 'idempotencyKey'], ['reports', 'hasReworkRequest'], ['interrupts', 'toolCallId'], ['artifacts', 'sha256'],
 ] as const satisfies readonly [LedgerTableName, string][];
 
 function without<N extends LedgerTableName>(name: N, field: string): TableRecords[N] {
@@ -205,7 +209,31 @@ describe('运行账本校验与乐观版本', () => {
     expect(ledger.get('tasks', taskId)?.acceptance).toEqual(['校验交付']);
   });
 
-  it('注册正确域名和十四表，并拒绝不兼容的磁盘版本', async () => {
+  it('读取缺少产物表的旧版账本，保留旧任务并按 attempt 校验新产物版本', async () => {
+    const { root, ledger } = await setup();
+    await ledger.put('tasks', rows.tasks);
+    await ledger.close();
+    const file = join(root, 'multiagent_room.json');
+    const stored = JSON.parse(await readFile(file, 'utf8')) as { unit: { version: number }; tables: Record<string, unknown> };
+    expect(stored.unit.version).toBe(1);
+    delete stored.tables.artifacts;
+    await writeFile(file, JSON.stringify(stored));
+    const upgraded = await RunLedger.open(openStore(root).storage);
+    expect(upgraded.list('artifacts')).toEqual([]);
+    expect(upgraded.get('tasks', taskId)).toEqual(rows.tasks);
+    const { artifactId, attempt } = rows.artifacts;
+    await upgraded.put('artifacts', rows.artifacts, 'missing');
+    await expect(upgraded.update('artifacts', artifactId, row => row, attempt - 1)).rejects
+      .toMatchObject({ code: 'ledger/version-conflict' });
+    const updated = await upgraded.update('artifacts', artifactId, row => ({ ...row, role: '交付' }), attempt);
+    await upgraded.close();
+    const reopened = await RunLedger.open(openStore(root).storage);
+    expect(reopened.get('tasks', taskId)).toEqual(rows.tasks);
+    expect(reopened.get('artifacts', artifactId)).toEqual(updated);
+    await reopened.close();
+  });
+
+  it('注册正确域名和十五表，并拒绝不兼容的磁盘版本', async () => {
     const { root, ledger } = await setup();
     expect(ledgerDomainSpec.name).toBe('multiagent_room');
     expect(Object.keys(ledgerDomainSpec.tables).sort()).toEqual(Object.keys(tableSchemas).sort());

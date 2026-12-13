@@ -701,6 +701,14 @@ test('runs an A to B pipeline with a verified manifest and artifact files', asyn
   expect(pipeline.pipelineSteps).toHaveLength(2);
   const first = pipeline.pipelineSteps?.find(step => step.nodeId === 'A');
   if (!first?.outputRef) throw new Error('Completed pipeline stage A has no archived manifest');
+  const library = await drawer(page, '产物库');
+  await expect(library.getByRole('article')).toHaveCount(2);
+  const stageA = library.getByRole('article').filter({ hasText: 'A.txt' });
+  await expect(stageA).toContainText(first.stepRunId);
+  await stageA.getByRole('button', { name: '校验完整性' }).click();
+  await expect(stageA.getByRole('status')).toHaveText('内容与历史副本校验通过');
+  await room(page).getByRole('button', { name: '房间设置', exact: true }).click();
+  await room(page).locator('.rm-pipeline-settings summary').filter({ hasText: pipeline.runId }).click();
   await room(page).getByRole('button', { name: first.outputRef, exact: true }).click();
   const preview = page.locator('[data-textpreview-content]');
   await expect(preview).toContainText('A completed');

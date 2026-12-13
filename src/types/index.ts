@@ -12,9 +12,10 @@ import { auditSchema } from './audit';
 import { mailboxSchema } from './mailbox';
 import { reportSchema } from './reports';
 import { interruptSchema } from './interrupts';
+import { artifactSchema } from './artifacts';
 import type { Infer } from './schema';
 
-/** 十四张核心表的主键和写入校验入口，表名与持久账本一致。 */
+/** 十五张核心表的主键和写入校验入口，表名与持久账本一致。 */
 export const tableSchemas = {
   rooms: roomSchema,
   agents: agentSchema,
@@ -30,6 +31,7 @@ export const tableSchemas = {
   mailbox: mailboxSchema,
   reports: reportSchema,
   interrupts: interruptSchema,
+  artifacts: artifactSchema,
 } as const;
 
 /** 根据表名取对应记录类型，供账本读写接口使用。 */
@@ -64,3 +66,4 @@ export type { AuditRecord } from './audit';
 export type { MailboxRecord, MessageKind } from './mailbox';
 export type { ReportRecord } from './reports';
 export type { InterruptRecord } from './interrupts';
+export type { ArtifactRecord } from './artifacts';

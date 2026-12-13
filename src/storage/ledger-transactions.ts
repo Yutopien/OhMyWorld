@@ -2,7 +2,7 @@ import { tableSchemas } from '../types';
 import type { ApprovalRecord, MailboxRecord, PlanRecord, ReportRecord, RunRecord, TableRecords, TaskRecord } from '../types';
 import type { LedgerTableName } from './domain-spec';
 
-/** 写入可要求记录尚未存在，或要求任务、计划、运行的业务版本仍等于给定值。 */
+/** 写入可要求记录尚未存在，或要求任务、计划、运行或产物的业务版本仍等于给定值。 */
 export type LedgerExpectedVersion = number | 'missing';
 
 /** 账本给调用方的可判别错误，DSH 后端错误按原样传播。 */
@@ -48,16 +48,18 @@ export function primaryKey<N extends LedgerTableName>(table: N, row: TableRecord
   return key;
 }
 
-function recordVersion(record: object | undefined): unknown {
-  if (record && 'taskVersion' in record) return record.taskVersion;
-  if (record && 'planVersion' in record) return record.planVersion;
+function recordVersion(table: LedgerTableName, record: object | undefined): unknown {
+  if (!record) return undefined;
+  if (table === 'artifacts' && 'attempt' in record) return record.attempt;
+  if (table === 'tasks' && 'taskVersion' in record) return record.taskVersion;
+  if ((table === 'runs' || table === 'plans') && 'planVersion' in record) return record.planVersion;
   return undefined;
 }
 
 function checkVersion<N extends LedgerTableName>(
   table: N, key: string, previous: TableRecords[N] | undefined, expected: LedgerExpectedVersion | undefined,
 ): void {
-  const actual = table === 'tasks' || table === 'runs' || table === 'plans' ? recordVersion(previous) : undefined;
+  const actual = recordVersion(table, previous);
   if (expected === undefined || (expected === 'missing' ? previous === undefined : expected === actual)) return;
   throw new LedgerError(table === 'tasks' ? 'task/version-conflict' : 'ledger/version-conflict', `${table}/${key} 预期版本不符`);
 }

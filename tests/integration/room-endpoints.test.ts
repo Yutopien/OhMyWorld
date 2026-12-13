@@ -208,6 +208,25 @@ function assignment(messageId: string, taskId: string, targetId = workerId): Led
 
 const forbidden = { ok: false, error: { code: 'room/forbidden' } };
 
+it('产物列表限定房间和运行，校验不接受客户端路径、其他房间或未授权访问', async () => {
+  const f = await fixture();
+  const row = { ...main, artifactId: 'a'.repeat(64), subjectType: 'task', subjectId: 'report', attempt: 1,
+    source: 'result.txt', historyPath: `.multiagent/artifacts/${main.runId}/report/history/task/1/${'b'.repeat(64)}/files/0/result.txt`,
+    sha256: 'c'.repeat(64), size: 3, createdAt: epoch } as const;
+  const foreign = { ...row, ...other, artifactId: 'd'.repeat(64) };
+  const mixed = { ...row, runId: other.runId, artifactId: 'e'.repeat(64) };
+  await f.ledger.transaction(tx => { for (const item of [row, foreign, mixed]) tx.put('artifacts', item); });
+  expect(await f.query({ type: 'artifacts' })).toEqual([row]);
+  const request = { roomId: main.roomId, operation: 'query', query: { type: 'verifyArtifact', artifactId: row.artifactId } } as const;
+  expect(await f.send(request, guest)).toMatchObject(forbidden);
+  expect(await f.query(request.query)).toBe('missing');
+  for (const artifactId of [foreign.artifactId, mixed.artifactId, 'unknown']) {
+    expect(await f.send({ ...request, query: { ...request.query, artifactId } })).toMatchObject(forbidden);
+  }
+  expect(await f.send({ ...request, query: { ...request.query, path: '../other' } } as RoomHostRequest))
+    .toMatchObject({ ok: false, error: { code: 'room/invalid-request' } });
+});
+
 describe('跨房间只读大厅', () => {
   const request = { roomId: main.roomId, operation: 'query', query: { type: 'dashboard' } } as const;
 

@@ -373,7 +373,7 @@ describe('Task 6.2 运行协调与任务推进', () => {
     expect(f.completionNotices()).toEqual([]);
   });
 
-  it('顺序流水线按 A→B 交接，前序结果与匹配收轮齐备后才派下一工序', async () => {
+  it.each([false, true])('顺序流水线按 A→B 交接，前序结果与匹配收轮齐备后校验已登记的产物，缺失=%s', async missing => {
     const f = await fixture({ mode: 'pipeline' });
     await f.ledger.put('pipelines', {
       pipelineId: 'pipeline', roomId,
@@ -402,6 +402,10 @@ describe('Task 6.2 运行协调与任务推进', () => {
       outputRef: 'manifest.json', outputDigest: 'digest-a', claimedTurn: 'turn-a',
     };
     await f.ledger.put('pipeline_steps', completed);
+    if (missing) await f.ledger.put('artifacts', {
+      artifactId: 'a'.repeat(64), roomId, runId, subjectType: 'pipeline_step', subjectId: stepA, attempt: 1,
+      source: 'A.txt', historyPath: 'history/A.txt', sha256: '0'.repeat(64), size: 10, createdAt: now,
+    });
     await f.ledger.put('mailbox', {
       messageId: 'result-a', roomId, runId, from: 'worker', to: 'orchestrator', kind: 'node_result', content: 'A 完成',
       status: 'completed', idempotencyKey: 'result-a', attempt: 1, createdAt: now, senderSessionId: f.worker.sessionId,
@@ -409,6 +413,13 @@ describe('Task 6.2 运行协调与任务推进', () => {
     });
     await f.coordinator.onTurnEnd({ roomId, runId, sessionId: f.worker.sessionId, turn: 'turn-a', outcome: 'completed' });
     const next = f.ledger.list('mailbox').find(message => message.kind === 'task_assign' && message.taskId === stepB);
+    if (missing) {
+      expect(next).toBeUndefined();
+      expect(f.ledger.get('pipeline_steps', stepB)).toMatchObject({ status: 'needs_review', reviewReason: 'artifact_integrity' });
+      expect(f.ledger.get('runs', runId)?.status).toBe('needs_review');
+      expect(f.ledger.list('audit')).toContainEqual(expect.objectContaining({ action: 'dispatch/artifact-integrity', targetId: stepB }));
+      return;
+    }
     expect(next).toMatchObject({ targetId: 'reviewer' });
     expect(next?.content).toContain('"upstreamManifest":"manifest.json"');
     expect(next?.content).toContain(`.multiagent/artifacts/${runId}/${stepB}/manifest.json`);

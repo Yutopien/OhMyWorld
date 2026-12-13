@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { tableSchemas } from '../types';
 import type { TableRecords } from '../types';
 
-/** 运行账本的十四张业务表。 */
+/** 运行账本的十五张业务表。 */
 export type LedgerTableName = keyof TableRecords;
 
 const tableNames = Object.keys(tableSchemas) as LedgerTableName[];
@@ -42,7 +42,7 @@ type LedgerMetadata = z.infer<typeof metadataSchema>;
 /** 可在重启后查回的创建、删除或停止意图。 */
 export type LedgerIntent = z.infer<typeof intentSchema>;
 
-/** DSH 账本域。全局槽保存写入日志和操作意图，业务记录沿用十四表的校验规则。 */
+/** DSH 账本域。全局槽保存写入日志和操作意图，业务记录沿用十五表的校验规则。 */
 export const ledgerDomainSpec = defineDomain({
   name: 'multiagent_room',
   version: 1,

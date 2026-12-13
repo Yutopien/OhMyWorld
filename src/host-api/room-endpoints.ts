@@ -1,3 +1,4 @@
+import { verifyArtifact } from '../domain/ArtifactRegistry';
 import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { z } from 'zod';
@@ -106,7 +107,8 @@ const actionSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('startPipeline'), pipelineId: id, params: jsonObject.optional() }),
 ]);
 const querySchema = z.discriminatedUnion('type', [
-  z.strictObject({ type: z.enum(['room', 'dashboard', 'timeline', 'models', 'skills', 'presets']) }),
+  z.strictObject({ type: z.enum(['room', 'artifacts', 'dashboard', 'timeline', 'models', 'skills', 'presets']) }),
+  z.strictObject({ type: z.literal('verifyArtifact'), artifactId: id }),
   z.strictObject({ type: z.literal('approvals'), filter: z.strictObject({ runId: id.optional(),
     subjectType: z.enum(['task', 'pipeline_step']).optional(), subjectId: id.optional(), agentId: id.optional(), attempt: count.optional(),
   }).optional() }),
@@ -243,6 +245,16 @@ export class RoomEndpoints {
       switch (query.type) {
         case 'room': return views.getRoom(roomId);
         case 'dashboard': return this.dashboard(user, session);
+        case 'artifacts':
+          return this.options.ledger.list('artifacts').filter(row => row.roomId === roomId &&
+            this.options.ledger.get('runs', row.runId)?.roomId === roomId)
+            .sort((a, b) => b.createdAt - a.createdAt || b.attempt - a.attempt || a.artifactId.localeCompare(b.artifactId));
+        case 'verifyArtifact': {
+          const row = this.options.ledger.get('artifacts', query.artifactId);
+          if (!row || row.roomId !== roomId || this.options.ledger.get('runs', row.runId)?.roomId !== roomId ||
+              room?.configSnapshot.workingDirectory !== session.workspace) forbidden();
+          return verifyArtifact(session.workspace, row);
+        }
         case 'timeline': return views.listTimeline(roomId);
         case 'approvals':
           if (query.filter?.runId !== undefined) this.checkRun(roomId, query.filter.runId);

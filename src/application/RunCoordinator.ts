@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { eligibleTarget } from '../bus';
 import type { RoomDeliverySignal, RoomPublishReceipt, RoomPublishRequest } from '../bus';
+import { verifyArchivedOutput } from '../domain/CompletionWriter';
 import { artifactDirectory, ExecutionGraph } from '../domain';
 import type { TaskManager, TaskScope } from '../domain';
 import { transitionApproval, transitionCheckpoint, transitionRun, transitionTask } from '../state-machines';
@@ -21,7 +22,7 @@ import type { RoundtableScheduling } from './roundtable-scheduling';
 export type SessionTurnOutcome = 'completed' | 'aborted' | 'error' | 'max-tokens' | 'interrupted';
 
 /** 调度不可用、失败与提醒的对外事实通知。 */
-export type CoordinatorNoticeKind = 'assignee_unavailable' | 'turn_failed' | 'reply_reminder' | 'temporary_agent_released';
+export type CoordinatorNoticeKind = 'artifact_integrity' | 'assignee_unavailable' | 'turn_failed' | 'reply_reminder' | 'temporary_agent_released';
 
 export interface CoordinatorNotice {
   readonly kind: CoordinatorNoticeKind;
@@ -608,6 +609,23 @@ export class RunCoordinator {
     const snapshot = this.snapshot(scope);
     if (!snapshot) return { kind: 'skipped' };
     const ledger = this.options.ledger;
+    // 旧账本没有产物索引，继续沿用原交接规则。只对当前依赖版本复核归档及内容对象。
+    const dependencies = dependencyIds(fresh, snapshot);
+    if (dependencies.length) {
+      const registered = ledger.list('artifacts').filter(row => row.roomId === scope.roomId && row.runId === scope.runId &&
+        dependencies.includes(row.subjectId) && row.subjectType === fresh.type);
+      if (registered.length) {
+        const graph = new ExecutionGraph(ledger, scope);
+        for (const id of dependencies) {
+          const prior = graph.get(id);
+          if (!prior || prior.row.status !== 'completed' || !registered.some(row => row.subjectId === id && row.attempt === prior.row.attempt)) continue;
+          if (!verifyArchivedOutput(graph, prior)) {
+            await this.markDispatchReview(scope, fresh, 'artifact_integrity');
+            return { kind: 'unavailable' };
+          }
+        }
+      }
+    }
     let agentId = subjectAssignee(fresh, snapshot);
     const root = snapshot.agents.find(member => member.parentAgentId === undefined && member.inRoster);
     let senderSessionId = root?.sessionId ?? scope.roomId;
@@ -623,7 +641,7 @@ export class RunCoordinator {
       const parentId = updated.temporaryParentAgentId ?? root?.agentId;
       const parent = parentId === undefined ? undefined : eligibleTarget(ledger, scope.roomId, parentId);
       if (!ensured || parent?.status !== 'active' || ensured.parentAgentId !== parent.agentId) {
-        await this.markAssigneeUnavailable(scope, fresh, 'temporary_executor_unavailable');
+        await this.markDispatchReview(scope, fresh, 'temporary_executor_unavailable');
         return { kind: 'unavailable' };
       }
       senderSessionId = parent.sessionId;
@@ -632,7 +650,7 @@ export class RunCoordinator {
     const agent = eligibleTarget(ledger, scope.roomId, agentId);
     if (agent?.status === 'creating') return { kind: 'skipped' };
     if (!agent || (agent.status !== 'active' && !(temporary && agent.status === 'orphaned'))) {
-      await this.markAssigneeUnavailable(scope, fresh, agent ? 'assignee_unavailable' : 'assignee_missing');
+      await this.markDispatchReview(scope, fresh, agent ? 'assignee_unavailable' : 'assignee_missing');
       return { kind: 'unavailable' };
     }
     await this.transitionToAssigned(scope, fresh);
@@ -642,7 +660,7 @@ export class RunCoordinator {
         agentId, messageId: receipt.messageId } };
     } catch (error) {
       if (!temporary) throw error;
-      await this.markAssigneeUnavailable(scope, fresh, 'temporary_dispatch_failed');
+      await this.markDispatchReview(scope, fresh, 'temporary_dispatch_failed');
       return { kind: 'unavailable' };
     }
   }
@@ -779,10 +797,11 @@ export class RunCoordinator {
     });
   }
 
-  private async markAssigneeUnavailable(scope: TaskScope, subject: SubjectRef, reason: string): Promise<void> {
+  private async markDispatchReview(scope: TaskScope, subject: SubjectRef, reason: string): Promise<void> {
     const id = subject.type === 'task' ? subject.row.taskId : subject.row.stepRunId;
     const at = this.now();
     const snapshot = this.snapshot(scope);
+    const reviewReason = reason === 'artifact_integrity' ? 'artifact_integrity' : 'assignee_unavailable';
     const assignee = snapshot === undefined ? undefined : subjectAssignee(subject, snapshot);
     await this.options.ledger.transaction(tx => {
       if (subject.type === 'task') {
@@ -790,14 +809,14 @@ export class RunCoordinator {
         if (!current || ['completed', 'failed', 'cancelled', 'skipped', 'needs_review', 'invalidated'].includes(current.status)) return;
         const next = transitionTask(taskState(current), { type: 'review_required' });
         if (!next) return;
-        tx.put('tasks', { ...current, status: next.state.status, reviewReason: 'assignee_unavailable', updatedAt: at }, current.taskVersion);
+        tx.put('tasks', { ...current, status: next.state.status, reviewReason, updatedAt: at }, current.taskVersion);
         this.stageCheckpoint(tx, scope, subject, 'needs_review', at);
       } else {
         const current = tx.get('pipeline_steps', id);
         if (!current || ['completed', 'failed', 'cancelled', 'skipped', 'needs_review', 'invalidated'].includes(current.status)) return;
         const next = transitionTask(stepState(current), { type: 'review_required' });
         if (!next) return;
-        tx.put('pipeline_steps', { ...current, status: next.state.status, reviewReason: 'assignee_unavailable' });
+        tx.put('pipeline_steps', { ...current, status: next.state.status, reviewReason });
         this.stageCheckpoint(tx, scope, subject, 'needs_review', at);
         const run = tx.get('runs', scope.runId);
         if (run) {
@@ -808,14 +827,14 @@ export class RunCoordinator {
         }
       }
       tx.put('audit', {
-        auditId: this.newId(), roomId: scope.roomId, actorId: 'orchestrator', action: 'dispatch/assignee-unavailable',
+        auditId: this.newId(), roomId: scope.roomId, actorId: 'orchestrator', action: reviewReason === 'artifact_integrity' ? 'dispatch/artifact-integrity' : 'dispatch/assignee-unavailable',
         targetType: subject.type, targetId: id, createdAt: at,
         detail: { runId: scope.runId, reason, assigneeId: assignee ?? '' },
       }, 'missing');
     });
     await this.notify({
-      kind: 'assignee_unavailable', roomId: scope.roomId, runId: scope.runId, subjectId: id, recipients: ['root', 'user'],
-      content: `「${id}」的执行者不可用，已转待核验，请处理`, createdAt: at,
+      kind: reviewReason, roomId: scope.roomId, runId: scope.runId, subjectId: id, recipients: ['root', 'user'],
+      content: reviewReason === 'artifact_integrity' ? `「${id}」的上游产物完整性校验失败，已转待核验` : `「${id}」的执行者不可用，已转待核验，请处理`, createdAt: at,
     });
   }
 
@@ -831,7 +850,7 @@ export class RunCoordinator {
     if (subject.type === 'task' && subject.row.execution === 'temporary-agent' && message.kind === 'task_assign' &&
         (message.targetId !== subject.row.assigneeId || message.taskVersion !== subject.row.taskVersion ||
           (message.payload?.executionAttempt ?? 1) !== subject.row.attempt)) return;
-    await this.markAssigneeUnavailable(scope, subject, 'assignee_unavailable');
+    await this.markDispatchReview(scope, subject, 'assignee_unavailable');
   }
 
   private claimSubject(tx: Parameters<Parameters<RunLedger['transaction']>[0]>[0], scope: TaskScope,

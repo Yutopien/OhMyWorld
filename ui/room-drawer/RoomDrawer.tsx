@@ -3,6 +3,7 @@ import { useId, useState } from 'react';
 import type { RoomExecutionRef, RoomReadView, RoomTrajectoryRef } from '../../src/contracts';
 import { useRoomText } from '../room-client';
 import type { RoomClient } from '../room-client';
+import { ArtifactsTab } from './ArtifactsTab';
 import { ApprovalsTab } from './ApprovalsTab';
 import { MembersTab } from './MembersTab';
 import { NodeGraphTab } from './NodeGraphTab';
@@ -18,7 +19,7 @@ export interface RoomDrawerProps {
   openTrajectory: (ref: RoomTrajectoryRef) => void;
 }
 
-type DrawerTab = 'members' | 'nodes' | 'tasks' | 'approvals' | 'recovery';
+type DrawerTab = 'members' | 'nodes' | 'tasks' | 'approvals' | 'recovery' | 'artifacts';
 
 export function RoomDrawer(props: RoomDrawerProps) {
   return <RoomDrawerContent key={props.room.roomId} {...props} />;
@@ -32,7 +33,7 @@ function RoomDrawerContent(props: RoomDrawerProps) {
   const tabs: readonly [DrawerTab, string, number?][] = [
     ['members', t('成员')], ['nodes', t('节点图')], ['tasks', t('任务板')],
     ['approvals', t('审批'), props.room.pendingApprovalCount],
-    ['recovery', t('待恢复'), props.room.pendingRecoveryCount],
+    ['recovery', t('待恢复'), props.room.pendingRecoveryCount], ['artifacts', t('产物库')],
   ];
   const openExecution = (ref: RoomExecutionRef, history = false) => {
     setFocusedExecution({ ref, history });
@@ -63,6 +64,7 @@ function RoomDrawerContent(props: RoomDrawerProps) {
       {tab === 'nodes' && <NodeGraphTab {...props} openExecution={openExecution} />}
       {tab === 'tasks' && <TaskBoardTab {...props} focusedExecution={focusedExecution} />}
       {tab === 'approvals' && <ApprovalsTab {...props} openExecution={openExecution} />}
+      {tab === 'artifacts' && <ArtifactsTab client={props.client} openExecution={openExecution} />}
       {tab === 'recovery' && <RecoveryTab {...props} openExecution={openExecution} />}
     </div>
   </aside>;

@@ -1,13 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
-  closeSync, copyFileSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, writeFileSync,
+  constants, copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync,
 } from 'node:fs';
 import { basename, dirname, resolve, toNamespacedPath } from 'node:path';
 import { z } from 'zod';
 import { transitionApproval, transitionCheckpoint, transitionRun, transitionTask } from '../state-machines';
 import type { TaskTransition } from '../state-machines';
 import type { LedgerReader, LedgerTransaction, RunLedger } from '../storage';
-import type { AgentRecord, JsonObject, JsonValue, MailboxRecord } from '../types';
+import type { AgentRecord, ArtifactRecord, JsonObject, JsonValue, MailboxRecord } from '../types';
+import { fingerprintFile, storeArtifact, verifyArtifactSync } from './ArtifactRegistry';
 import { jsonObject } from '../types/schema';
 import { ArtifactValidationError, ArtifactValidator, artifactDirectory, validateWriteScope } from './ArtifactValidator';
 import type { ArtifactReference, NodeResultStatus } from './ArtifactValidator';
@@ -76,7 +77,7 @@ interface OutputEvidence {
   digest: string;
   ref?: string;
   artifacts: ArtifactReference[];
-  save(): void;
+  save(tx: LedgerTransaction, at: number): void;
 }
 
 function artifactReferences(artifacts: z.output<typeof artifact>[]): ArtifactReference[] {
@@ -91,20 +92,9 @@ function outputHash(files: readonly { source: string; role?: string | undefined;
 
 const sha256 = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 
-function fingerprintFile(path: string): { sha256: string; size: number } {
-  const hash = createHash('sha256');
-  const chunk = Buffer.allocUnsafe(64 * 1024);
-  const fd = openSync(path, 'r');
-  let size = 0;
-  try {
-    for (let length = readSync(fd, chunk); length > 0; length = readSync(fd, chunk)) {
-      hash.update(chunk.subarray(0, length));
-      size += length;
-    }
-  } finally {
-    closeSync(fd);
-  }
-  return { sha256: hash.digest('hex'), size };
+function registeredFiles(reader: LedgerReader, roomId: string, subject: ExecutionSubject) {
+  return reader.list('artifacts').filter(row => row.roomId === roomId && row.runId === subject.row.runId &&
+    row.subjectType === subject.type && row.subjectId === subject.id && row.attempt === subject.row.attempt);
 }
 
 type ArchiveFile = { path: string; sha256: string } & ({ sourcePath: string } | { bytes: Buffer });
@@ -179,7 +169,7 @@ export class CompletionWriter {
         this.stageReconciliation(tx, target, subject.id);
       }
       this.stageProgress(tx, graph, subject, request.status === 'completed', false, at);
-      output.save();
+      output.save(tx, at);
       return receipt;
     });
   }
@@ -214,8 +204,13 @@ export class CompletionWriter {
       const previousRef = executionOutputRef(subject) ?? graph.checkpoint(subject)?.artifactRef;
       const refs = request.artifacts !== undefined ? artifactReferences(request.artifacts)
         : subject.type === 'task' && previousRef !== undefined ? [{ path: previousRef }] : [];
-      const verified = request.artifacts === undefined
-        ? this.readArchivedOutput(graph.room.configSnapshot.workingDirectory, subject) : undefined;
+      const registered = registeredFiles(tx, graph.room.roomId, subject);
+      const verified = request.artifacts === undefined || registered.length > 0
+        ? readArchivedOutput(graph.room.configSnapshot.workingDirectory, subject, registered) : undefined;
+      if (registered.length && (!verified || request.artifacts !== undefined &&
+          (refs.length !== registered.length || !registered.every(row => refs.some(ref => ref.path === row.source || ref.path === row.historyPath))))) {
+        throw invalidOutput('已登记的执行产物不可替换或已损坏，请返工');
+      }
       const output = verified ?? this.captureOutput(graph, subject, 'completed', refs);
       const at = this.now();
       this.stageOutcome(tx, graph, subject, changed, output, at, Math.max(graph.room.lastEventSeq, request.lastEventSeq ?? 0),
@@ -234,7 +229,7 @@ export class CompletionWriter {
       }
       this.stageReconciliation(tx, target, subject.id);
       this.stageProgress(tx, graph, subject, true, true, at);
-      output.save();
+      output.save(tx, at);
       return this.receipt(subject, 'completed', graph.downstream(subject));
     });
   }
@@ -347,7 +342,8 @@ export class CompletionWriter {
   /** 在调用方的账本事务中核对可复用的下游产物和已生效的放行证据。 */
   stageReconciliation(tx: LedgerTransaction, scope: TaskScope, taskId: string): void {
     const workspace = tx.get('rooms', scope.roomId)?.configSnapshot.workingDirectory;
-    this.deps.tasks.reconcileDownstream(tx, scope, taskId, subject => this.readArchivedOutput(workspace, subject) !== undefined);
+    this.deps.tasks.reconcileDownstream(tx, scope, taskId, subject =>
+      readArchivedOutput(workspace, subject, registeredFiles(tx, scope.roomId, subject)) !== undefined);
   }
 
   private stageProgress(tx: LedgerTransaction, graph: ExecutionGraph, subject: ExecutionSubject, completed: boolean,
@@ -392,7 +388,12 @@ export class CompletionWriter {
       const sourcePath = resolve(root, path);
       const declaration = declared[index];
       const mime = jsonObject(declaration) && typeof declaration.mime === 'string' ? declaration.mime : undefined;
-      return { source: path, sourcePath, ...fingerprintFile(sourcePath),
+      const actual = fingerprintFile(sourcePath);
+      if (jsonObject(declaration) && ((declaration.size !== undefined && declaration.size !== actual.size) ||
+          (typeof declaration.sha256 === 'string' && declaration.sha256.toLowerCase() !== actual.sha256))) {
+        throw invalidOutput('工序清单声明的产物大小或 SHA-256 与实际文件不一致');
+      }
+      return { source: path, sourcePath, ...actual,
         ...(role === undefined ? {} : { role }), ...(mime === undefined ? {} : { mime }) };
     }).sort((a, b) => a.source < b.source ? -1 : a.source === b.source ? 0 : 1);
     // 清单的时间与摘要用于留档。比较下游输入时只用文件内容、引用和结构化数据。
@@ -414,7 +415,18 @@ export class CompletionWriter {
     if (manifestBytes !== undefined) content.push({ path: manifestRef, bytes: manifestBytes, sha256: sha256(manifestBytes) });
     const indexBytes = Buffer.from(JSON.stringify(index));
     content.push({ path: indexRef, bytes: indexBytes, sha256: sha256(indexBytes) });
-    return { digest, ref, artifacts, save: () => this.saveOutput(root, directory, content) };
+    return { digest, ref, artifacts, save: (tx, createdAt) => {
+      this.saveOutput(root, directory, content);
+      for (const { sourcePath, path, ...file } of entries) {
+        const { roomId } = graph.room;
+        const { runId, attempt } = subject.row;
+        const artifactId = executionDigest(['artifact', roomId, runId, subject.type, subject.id, attempt, file.source]);
+        const row: ArtifactRecord = { ...file, artifactId, roomId, runId, attempt, subjectType: subject.type,
+          subjectId: subject.id, historyPath: path, createdAt };
+        storeArtifact(root, row);
+        tx.put('artifacts', row, 'missing');
+      }
+    } };
   }
 
   private saveOutput(root: string, directory: string, files: readonly ArchiveFile[]): void {
@@ -430,7 +442,7 @@ export class CompletionWriter {
         const path = resolve(staging, file.path.slice(directory.length + 1));
         mkdirSync(dirname(path), { recursive: true });
         if ('sourcePath' in file) {
-          copyFileSync(file.sourcePath, path);
+          copyFileSync(file.sourcePath, path, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
           if (fingerprintFile(path).sha256 !== file.sha256) throw invalidOutput('产物在核验过程中发生变化');
         } else {
           writeFileSync(path, file.bytes, { flag: 'wx', flush: true });
@@ -448,33 +460,47 @@ export class CompletionWriter {
       rmSync(staging, { recursive: true, force: true });
     }
   }
+}
 
-  private readArchivedOutput(workspace: string | undefined, subject: ExecutionSubject): OutputEvidence | undefined {
-    const { outputDigest } = subject.row;
-    const ref = executionOutputRef(subject);
-    if (ref === undefined) return subject.type === 'task' && outputDigest === outputHash([], null)
-      ? { digest: outputDigest, artifacts: [], save() {} } : undefined;
-    if (!workspace || !outputDigest || !/^[0-9a-f]{64}$/.test(outputDigest)) return undefined;
-    try {
-      const history = historyDirectory(subject);
-      const directory = subject.type === 'pipeline_step' ? ref.slice(0, ref.lastIndexOf('/')) : `${history}/${outputDigest}`;
-      if (subject.type === 'pipeline_step' && (!directory.startsWith(`${history}/`) ||
-          !/^[0-9a-f]{64}$/.test(directory.slice(history.length + 1)))) return undefined;
-      const indexRef = `${directory}/output.json`;
-      const resolveExact = (paths: string[]) => this.validator.validateTask({ workspace, artifacts: paths.map(path => ({ path })) })
-        .artifacts.every((reference, i) => reference.path === paths[i]);
-      if (!resolveExact([indexRef, ref])) return undefined;
-      const root = realpathSync.native(workspace);
-      const index = outputIndex.parse(readWorkspaceJson(resolve(root, indexRef)));
-      const paths = index.artifacts.map(artifact => artifact.path);
-      if (paths.some(path => !path.startsWith(`${directory}/files/`)) || !resolveExact(paths)) return undefined;
-      if (subject.type === 'pipeline_step' ? ref !== `${directory}/manifest.json` ||
-          index.manifestHash !== fingerprintFile(resolve(root, ref)).sha256 : ref !== paths[0]) return undefined;
-      if (outputDigest !== outputHash(index.artifacts, index.data) || index.artifacts.some(file =>
-        file.sha256 !== fingerprintFile(resolve(root, file.path)).sha256)) return undefined;
-      return { digest: outputDigest, ref, artifacts: artifactReferences(index.artifacts), save() {} };
-    } catch {
-      return undefined;
-    }
+/** 派发与返工复核共用历史索引、清单、产物登记和内容对象校验。 */
+export function verifyArchivedOutput(graph: ExecutionGraph, subject: ExecutionSubject): boolean {
+  return readArchivedOutput(graph.room.configSnapshot.workingDirectory, subject,
+    registeredFiles(graph.reader, graph.room.roomId, subject)) !== undefined;
+}
+
+function readArchivedOutput(workspace: string | undefined, subject: ExecutionSubject, rows: ArtifactRecord[]): OutputEvidence | undefined {
+  const { outputDigest } = subject.row;
+  const ref = executionOutputRef(subject);
+  if (ref === undefined) return !rows.length && subject.type === 'task' && outputDigest === outputHash([], null)
+    ? { digest: outputDigest, artifacts: [], save() {} } : undefined;
+  if (!workspace || !outputDigest || !/^[0-9a-f]{64}$/.test(outputDigest)) return undefined;
+  try {
+    const history = historyDirectory(subject);
+    const directory = subject.type === 'pipeline_step' ? ref.slice(0, ref.lastIndexOf('/')) : `${history}/${outputDigest}`;
+    if (subject.type === 'pipeline_step' && (!directory.startsWith(`${history}/`) ||
+        !/^[0-9a-f]{64}$/.test(directory.slice(history.length + 1)))) return undefined;
+    const indexRef = `${directory}/output.json`;
+    const validator = new ArtifactValidator();
+    const resolveExact = (paths: string[]) => validator.validateTask({ workspace, artifacts: paths.map(path => ({ path })) })
+      .artifacts.every((reference, i) => reference.path === paths[i]);
+    if (!resolveExact([indexRef, ref])) return undefined;
+    const root = realpathSync.native(workspace);
+    const index = outputIndex.parse(readWorkspaceJson(resolve(root, indexRef)));
+    const paths = index.artifacts.map(artifact => artifact.path);
+    if (paths.some(path => !path.startsWith(`${directory}/files/`)) || !resolveExact(paths)) return undefined;
+    if (subject.type === 'pipeline_step' ? ref !== `${directory}/manifest.json` ||
+        index.manifestHash !== fingerprintFile(resolve(root, ref)).sha256 : ref !== paths[0]) return undefined;
+    if (outputDigest !== outputHash(index.artifacts, index.data)) return undefined;
+    if (rows.length) {
+      const byPath = new Map(rows.map(row => [row.historyPath, row]));
+      if (rows.length !== paths.length || index.artifacts.some(file => {
+        const row = byPath.get(file.path);
+        return !row || row.source !== file.source || row.sha256 !== file.sha256 || row.role !== file.role ||
+          row.mime !== file.mime || verifyArtifactSync(root, row) !== 'verified';
+      })) return undefined;
+    } else if (index.artifacts.some(file => file.sha256 !== fingerprintFile(resolve(root, file.path)).sha256)) return undefined;
+    return { digest: outputDigest, ref, artifacts: artifactReferences(index.artifacts), save() {} };
+  } catch {
+    return undefined;
   }
 }

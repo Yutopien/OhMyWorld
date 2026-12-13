@@ -87,6 +87,11 @@ const fixtures = {
     reportId: 'message-report', roomId, runId, fromAgentId: agentId, toAgentId: 'agent-root',
     taskId, summary: '交付', hasReworkRequest: true, createdAt: now, readBy: 'user', readAt: now + 1,
   },
+  artifacts: {
+    artifactId: 'artifact-1', roomId, runId, subjectType: 'pipeline_step', subjectId: 'step-1', attempt: 1,
+    source: '成果/输出 1.txt', historyPath: '.multiagent/history/输出.txt', sha256: 'ab'.repeat(32), size: 0,
+    role: '交付物', mime: 'text/plain', createdAt: now,
+  },
   interrupts: {
     interruptId: 'interrupt-1', roomId, agentId, turnSeq: 4, toolCallId: 'tool-1', outcome: 'unknown',
     resolution: '等待核验', createdAt: now,
@@ -99,7 +104,7 @@ const tableCases = [
   ['pipeline_steps', 'stepRunId', 'nodeId'], ['checkpoints', 'checkpointId', 'subjectId'],
   ['runs', 'runId', 'planVersion'], ['approvals', 'approvalId', 'outputDigest'], ['audit', 'auditId', 'actorId'],
   ['mailbox', 'messageId', 'idempotencyKey'], ['reports', 'reportId', 'hasReworkRequest'],
-  ['interrupts', 'interruptId', 'toolCallId'],
+  ['interrupts', 'interruptId', 'toolCallId'], ['artifacts', 'artifactId', 'historyPath'],
 ] as const;
 
 function omitField<T, Key extends keyof T>(value: T, key: Key): Omit<T, Key> {
@@ -112,7 +117,24 @@ function roundTrip(value: unknown): unknown {
 }
 
 describe('核心表记录', () => {
-  it('公开十四张核心表，流水线扩展与运行主账共用主键名', () => {
+  it('对来源和历史副本强制使用安全、规范的工作区相对路径', () => {
+    for (const field of ['source', 'historyPath']) {
+      for (const path of ['', ' ', '/output', '../x', 'dir/../x', 'dir/./x', 'dir//x', 'dir/', 'C:/x', 'C:x',
+        '\\\\host\\share', 'dir\\..\\x', 'dir/file:stream', 'x\0y', 'aux.txt', 'COM1', 'dir./x', 'dir /x']) {
+        expect(tableSchemas.artifacts.is({ ...fixtures.artifacts, [field]: path }), `${field}=${path}`).toBe(false);
+      }
+    }
+  });
+
+  it('拒绝无效的摘要、归属类型、版本、大小与空元数据', () => {
+    for (const invalid of [{ sha256: 'x'.repeat(64) }, { sha256: 'a'.repeat(63) }, { sha256: '0'.repeat(65) },
+      { subjectType: 'plan' }, { attempt: 0 }, { attempt: 1.5 }, { size: -1 }, { size: Number.MAX_SAFE_INTEGER + 1 },
+      { role: '' }, { mime: ' ' }, { createdAt: -1 }]) {
+      expect(tableSchemas.artifacts.is({ ...fixtures.artifacts, ...invalid })).toBe(false);
+    }
+  });
+
+  it('公开十五张核心表，流水线扩展与运行主账共用主键名', () => {
     expect(Object.keys(tableSchemas).sort()).toEqual(tableCases.map(([name]) => name).sort());
     expect(tableSchemas.pipeline_runs.primaryKey).toBe(tableSchemas.runs.primaryKey);
   });

@@ -16,6 +16,7 @@ const runStatus = { pending: '待运行', running: '运行中', waiting_approval
 const deliveryStatus = { queued: '已入队', delivering: '投递中', delivered: '已送达', claimed: '已领取', completed: '已完成',
   failed: '失败', dead_letter: '无法投递', discarded: '已丢弃', suspended: '已挂起' } as const;
 const reasonLabels: Record<string, string> = {
+  artifact_integrity: '上游产物完整性校验失败',
   interrupted_turn_open: '中断时原回合仍未结束', interrupted: '执行中断', timeout: '执行超时', assignee_unavailable: '执行者不可用',
   budget_exhausted: '预算已用尽', session_missing: '会话缺失', missing_result: '缺少执行结果', checkpoint_lag: '检查点落后',
   tool_outcome_unknown: 'TOOL_OUTCOME_UNKNOWN', unknown: '原因未知',

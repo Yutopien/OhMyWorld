@@ -134,7 +134,11 @@ export type RoomSkillOption = {
   installed: boolean;
 };
 
+export type ArtifactCheck = 'verified' | 'missing' | 'corrupt';
+
 export type RoomQuery =
+  | { type: 'artifacts' }
+  | { type: 'verifyArtifact'; artifactId: string }
   | { type: 'dashboard' }
   | { type: 'room' | 'timeline' | 'models' | 'skills' | 'presets' }
   | { type: 'approvals'; filter?: RoomApprovalFilter }
@@ -155,7 +159,7 @@ export type RoomHostRequest = { roomId: string } & (
   | { operation: 'changes'; cursor?: RoomChangeCursor }
 );
 
-export type RoomQueryValue = RoomReadView | RoomDashboardEntry[] | readonly RoomTimelineEventView[] | readonly RoomApprovalView[] |
+export type RoomQueryValue = RoomReadView | import('../types').ArtifactRecord[] | RoomDashboardEntry[] | readonly RoomTimelineEventView[] | readonly RoomApprovalView[] |
   RoomReportDetailView | JsonValue;
 
 /** 成功和业务失败使用同一传输形状，错误保留原业务代码。 */

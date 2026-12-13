@@ -217,7 +217,7 @@ describe('Web 房间使用受控 Host 契约', () => {
     render(<RoomView client={fixture.client} openTrajectory={vi.fn()} />);
     fireEvent.click(await screen.findByRole('button', { name: '房间详情' }));
     const tabs = screen.getAllByRole('tab');
-    expect(tabs.map(tab => tab.textContent)).toEqual(['成员', '节点图', '任务板', '审批 (2)', '待恢复']);
+    expect(tabs.map(tab => tab.textContent)).toEqual(['成员', '节点图', '任务板', '审批 (2)', '待恢复', '产物库']);
     fireEvent.click(screen.getByRole('tab', { name: '审批 (2)' }));
     const cards = within(screen.getByRole('tabpanel')).getAllByRole('article');
     const first = within(cards[0]!);
