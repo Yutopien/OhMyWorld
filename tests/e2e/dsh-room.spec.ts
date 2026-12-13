@@ -394,6 +394,31 @@ test('creates a room from the native preset and opens it from native navigation'
     await room(page).getByRole('button', { name: '保存模式设置', exact: true }).click();
     await expect.poll(async () => (await queryRoom(page, id)).configSnapshot.hostParticipates).toBe(enabled);
   }
+
+  const role = { kind: 'role', templateId: 'editor', name: '迁移角色', role: { role: '编辑', rolePrompt: '保留原始要求' } };
+  const upload = room(page).getByLabel('导入模板 JSON');
+  const bundle = { format: 'multiagent-room.templates', version: 1, templates: [{ ...role, version: 9 }] };
+  const preview = room(page).getByRole('region', { name: '模板导入预览' });
+  const read = () => host<{ templateId: string; name: string; version: number }[]>(page,
+    { operation: 'query', roomId: id, query: { type: 'templates', kind: 'role' } }).then(rows => rows.find(row => row.templateId === 'editor'));
+  await upload.setInputFiles({ name: 'roles.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(bundle)) });
+  await expect(preview).toContainText('迁移角色');
+  expect(await read()).toBeUndefined();
+  await preview.getByRole('button', { name: '确认导入', exact: true }).click();
+  await expect.poll(read).toMatchObject({ name: '迁移角色', version: 1 });
+  await expect(preview).toHaveCount(0);
+  const download = page.waitForEvent('download');
+  await room(page).getByRole('button', { name: '导出全部用户模板 JSON' }).click();
+  const file = await (await download).path();
+  expect(JSON.parse(await readFile(file, 'utf8'))).toEqual({ ...bundle, templates: [{ ...role, version: 1 }] });
+  await host(page, { operation: 'action', roomId: id, action: { type: 'saveTemplate', input: { ...role, name: '本地修改' }, expectedVersion: 1 } });
+  await upload.setInputFiles({ name: 'exported.json', mimeType: 'application/json', buffer: await readFile(file) });
+  const conflict = preview.getByLabel('冲突处理 · role · editor');
+  await expect(conflict).toHaveValue('');
+  await expect(preview.getByRole('button', { name: '确认导入', exact: true })).toBeDisabled();
+  await conflict.selectOption('replace');
+  await preview.getByRole('button', { name: '确认导入', exact: true }).click();
+  await expect.poll(read).toMatchObject({ name: '迁移角色', version: 3 });
 });
 
 test('delivers a roundtable mention and preserves the broadcast text', async ({ page, dsh }) => {
@@ -692,7 +717,8 @@ test('restarts DSH and continues work from the recovery drawer', async ({ page, 
     if (!hasWork(request)) return { text: '恢复测试' };
     const task = (await queryRoom(page, id)).runs.flatMap(run => run.tasks).find(item => item.title === recoveryTask);
     if (!task) throw new Error('Cannot find recovered task');
-    expect(task.attempt).toBe(2);
+    // 重启后原生收件箱可能先认领上轮已投递的任务更新。结束旧回合，让重试指派被认领。
+    if (task.attempt !== 2 || task.status !== 'running') return { text: '等待本次指派' };
     expect(request.tools?.map(item => item.function.name)).toEqual(['node_result']);
     return completeNode(request, task, 'E2E 重试已完成');
   };

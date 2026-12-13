@@ -4,6 +4,7 @@ import type { RoomApprovalFilter, RoomApprovalView, RoomReadView, RoomReportDeta
 /** 由网页发送的请求标识；用户、工作区和原生成员身份由 Host 核验。 */
 export const ROOM_HOST_PATH = '/api/multiagent-room';
 export type RoomTemplateKind = 'role' | 'organization' | 'pipeline' | 'plugin';
+export type TemplateKey = { kind: RoomTemplateKind; templateId: string };
 export type ReportingStyle = 'milestone' | 'fully-automatic' | 'live-stream';
 export type RoomTemplateSelection = {
   organizationTemplateId?: string;
@@ -115,6 +116,7 @@ export type RoomAction =
   | { type: 'raiseBudget'; agentId?: string; limit: number }
   | { type: 'chat' | 'steer'; agentId: string; text: string }
   | { type: 'reselectTemplates'; selection: RoomTemplateSelection }
+  | { type: 'importTemplates'; bundle: JsonObject; fingerprint: string; confirmed: true; replace: TemplateKey[] }
   | { type: 'saveTemplate'; input: JsonObject; expectedVersion?: number }
   | { type: 'confirmTemplate'; input: JsonObject; confirmed: boolean; expectedVersion?: number }
   | { type: 'deleteTemplate'; kind: RoomTemplateKind; templateId: string; expectedVersion: number }
@@ -135,6 +137,8 @@ export type RoomQuery =
   | { type: 'room' | 'timeline' | 'models' | 'skills' | 'presets' }
   | { type: 'approvals'; filter?: RoomApprovalFilter }
   | { type: 'report'; reportId: string }
+  | { type: 'exportTemplates'; selection?: TemplateKey }
+  | { type: 'previewTemplateImport'; bundle: JsonObject }
   | { type: 'templates'; kind?: RoomTemplateKind }
   | { type: 'memberSettings'; agentId: string };
 

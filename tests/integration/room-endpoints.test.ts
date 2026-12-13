@@ -14,6 +14,7 @@ import type { RoomApprovalView, RoomReadView, RoomReportDetailView, RoomTimeline
 import { ApprovalManager, BudgetMonitor, RoomSetup, TaskManager, TemplateCatalog } from '../../src/domain';
 import { registerRoomEndpoints, RoomEndpoints } from '../../src/host-api/room-endpoints';
 import type { RoomHostPorts, RoomWebContext } from '../../src/host-api';
+import { templateStorageSpec, templateStore } from '../../src/host-api/template-store';
 import { MailboxReconciliation, RecoveryCoordinator } from '../../src/recovery';
 import { RunLedger } from '../../src/storage';
 import type { LedgerMessageDraft } from '../../src/storage';
@@ -60,7 +61,7 @@ function barrier() {
   return { promise, resolve };
 }
 
-async function fixture(executionMode: 'approval-required' | 'autonomous' = 'autonomous') {
+async function fixture(executionMode: 'approval-required' | 'autonomous' = 'autonomous', durableTemplates = false) {
   const workspace = await mkdtemp(join(tmpdir(), 'room-host-'));
   cleanups.push(() => rm(workspace, { recursive: true, force: true }));
   const backend = new JsonStorageBackend(join(workspace, 'ledger'));
@@ -80,9 +81,8 @@ async function fixture(executionMode: 'approval-required' | 'autonomous' = 'auto
     return store;
   };
   const storageContext = { emit: vi.fn(), logger: { warn: vi.fn() }, storage: { backend: { get: () => ({ kv: { open } }) } } };
-  const ledger = await RunLedger.open(new DomainFacility(
-    storageContext as unknown as ConstructorParameters<typeof DomainFacility>[0], { backend: 'json' },
-  ));
+  const facility = new DomainFacility(storageContext as unknown as ConstructorParameters<typeof DomainFacility>[0], { backend: 'json' });
+  const ledger = await RunLedger.open(facility);
   cleanups.push(() => ledger.close());
   const room = (roomId: string, limit: number): RoomRecord => ({
     roomId, title: '同名房间', mode: 'supervisor', status: 'active', configSnapshot: { configVersion: 1, workingDirectory: workspace, executionMode },
@@ -123,7 +123,9 @@ async function fixture(executionMode: 'approval-required' | 'autonomous' = 'auto
   const resolveRole = vi.fn(async (_room: RoomRecord, templateId: string) => templateId === 'arch'
     ? { role: 'architect', rolePrompt: '设计架构', skills: ['office', 'office-docx'] } : undefined);
   const decideRoundtable = vi.fn(async (_roomId: string, _userId: string, _decision: 'continue' | 'finish') => false);
-  const templates = new TemplateCatalog({ store: { list: () => [], put: () => {}, remove: () => {} }, validatePipeline: () => [] });
+  const durable = durableTemplates ? templateStore(await facility.open(templateStorageSpec), vi.fn()) : undefined;
+  if (durable) cleanups.push(durable.close);
+  const templates = new TemplateCatalog({ store: durable?.store ?? { list: () => [], put: () => {}, remove: () => {} }, validatePipeline: () => [] });
   const validateModel = vi.fn<ConstructorParameters<typeof RoomSetup>[0]['validateModel']>();
   const setup = new RoomSetup({ ledger, catalog: templates, validateModel, validatePipeline: () => [], now: () => epoch });
   const operations: RoomOperations = new RoomOperations({ ledger, now: () => epoch,
@@ -323,6 +325,26 @@ describe('Task 8.2 房间 Host 接口', () => {
     expect(unwrap(await f.action({ type: 'raiseBudget', limit: 0 }, 'zero-room'))).toBe(true);
     expect(f.ledger.get('rooms', 'zero-room')?.budget).toEqual({ limit: 0, policy: 'terminate' });
     expect(f.ledger.get('agents', 'zero-room')?.budget?.limit).toBe(40);
+  });
+
+  it('模板迁移绑定已核验工作区，拒绝伪造路径、越权操作和未经确认的写入', async () => {
+    const f = await fixture('autonomous', true);
+    const before = f.ledger.get('rooms', main.roomId);
+    const bundle = { format: 'multiagent-room.templates', version: 1, templates: [{ kind: 'role', templateId: 'editor',
+      name: '编辑', version: 1, role: { role: '编辑', rolePrompt: '核对原文' } }] };
+    const { fingerprint } = await f.query<{ fingerprint: string }>({ type: 'previewTemplateImport', bundle });
+    const action = { type: 'importTemplates', bundle, fingerprint, confirmed: true, replace: [] } satisfies RoomAction;
+    const request = { operation: 'action', roomId: main.roomId, action } as const;
+    expect(await f.send(request, guest)).toMatchObject({ ok: false, error: { code: 'room/forbidden' } });
+    for (const patch of [{ workspace: '../other' }, { confirmed: false }]) {
+      expect(await f.endpoints.handle(owner, { ...request, action: { ...action, ...patch } })).toMatchObject({ ok: false });
+    }
+    expect(await f.query({ type: 'exportTemplates' })).toMatchObject({ templates: [] });
+    expect(await f.action(action)).toEqual({ ok: true, value: { written: 1, skipped: 0 } });
+    expect(f.resolveSession).toHaveBeenLastCalledWith(owner, main.roomId, 'write');
+    expect(await f.query({ type: 'exportTemplates', selection: { kind: 'role', templateId: 'editor' } })).toEqual(bundle);
+    expect(f.ledger.get('rooms', main.roomId)).toEqual(before);
+    expect(await f.action(action)).toMatchObject({ ok: false, error: { code: 'template/version-conflict' } });
   });
 
   it('建房保存高级设置，后续按字段合并并可清除人数上限', async () => {

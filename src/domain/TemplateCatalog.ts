@@ -1,11 +1,12 @@
 import { nativeMessagingTools } from '../contracts/native-tools';
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { parse } from 'yaml';
 import { z } from 'zod';
 import { budget, modelReference, tools } from '../types/configuration';
 import { pipelineDefinition } from '../types/pipelines';
 import type { PipelineDefinition } from '../types/pipelines';
-import { jsonObject, listOf, nonblank, positiveInteger, shape } from '../types/schema';
+import { jsonObject, listOf, nonblank, oneOf, positiveInteger, shape } from '../types/schema';
 import type { Infer, JsonObject, JsonValue } from '../types/schema';
 import type { MemberActor } from './MemberManager';
 
@@ -46,6 +47,8 @@ export type TemplateExpectedVersion = number | 'missing';
 /** Scope every operation by workspace. Check the expected version atomically with the write or removal. */
 export interface WorkspaceTemplateStore {
   list(workspace: string): readonly unknown[] | Promise<readonly unknown[]>;
+  /** Compare the complete workspace snapshot and apply every write atomically. */
+  putBatch?(workspace: string, expected: readonly WorkspaceTemplate[], writes: readonly WorkspaceTemplate[]): void | Promise<void>;
   put(workspace: string, template: WorkspaceTemplate, expectedVersion: TemplateExpectedVersion): void | Promise<void>;
   remove(workspace: string, kind: TemplateKind, templateId: string, expectedVersion: number): void | Promise<void>;
 }
@@ -59,6 +62,7 @@ export interface TemplateCatalogOptions {
   validatePipeline: ValidatePipeline;
   validateOutputSchema?: ValidateOutputSchema;
   resourceDirectory?: URL;
+  listPresetIds?: () => Promise<readonly string[]>;
 }
 
 export class TemplateCatalogError extends Error {
@@ -181,6 +185,40 @@ async function readResource(path: string, directory?: URL): Promise<string> {
   }
 }
 
+const selectionGuard = shape({ kind: oneOf(['role', 'organization', 'pipeline', 'plugin']), templateId: nonblank });
+type Selection = Infer<typeof selectionGuard>;
+const bundleGuard = shape({
+  format: oneOf(['multiagent-room.templates']), version: (value): value is 1 => value === 1,
+  templates: listOf(isWorkspaceTemplate),
+});
+type TemplateBundle = Infer<typeof bundleGuard>;
+type ImportItem = Selection & { name: string; currentVersion: number | null; status: 'new' | 'identical' | 'conflict' };
+
+function checkBundleSize(bundle: TemplateBundle): void {
+  if (Buffer.byteLength(JSON.stringify(bundle)) > 1024 * 1024) invalid('模板文件不能超过 1 MiB');
+}
+
+function templateKey({ kind, templateId }: Selection): string {
+  return JSON.stringify([kind, templateId]);
+}
+
+function indexTemplates(records: WorkspaceTemplate[]): Map<string, WorkspaceTemplate> {
+  const indexed = new Map(records.map(record => [templateKey(record), record]));
+  if (indexed.size !== records.length) invalid('同类模板标识重复');
+  return indexed;
+}
+
+function roleReferences(record: WorkspaceTemplate): string[] {
+  return record.kind === 'organization' ? record.members.flatMap(member => member.roleTemplateId ?? [])
+    : record.kind === 'pipeline' ? record.definition.nodes.map(node => node.role) : [];
+}
+
+// Ignore object key order while preserving ordered arrays such as pipeline nodes.
+function stableJson(value: unknown): string {
+  return JSON.stringify(value, (_, item: unknown) => item && typeof item === 'object' && !Array.isArray(item)
+    ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) : item);
+}
+
 export class TemplateCatalog {
   private readonly builtinReads = new Map<string, Promise<WorkspaceTemplate>>();
 
@@ -205,6 +243,113 @@ export class TemplateCatalog {
       ? (await this.workspaceRecords(workspace)).find(item => item.kind === kind && item.templateId === templateId)
       : await this.builtin(kind, templateId, path);
     return record ? this.entry(record as TemplateOfKind<Kind>, path === undefined ? 'workspace' : 'builtin') : undefined;
+  }
+
+  async exportTemplates(workspace: string, selection?: Selection): Promise<TemplateBundle> {
+    checkScope(workspace);
+    if (selection !== undefined) {
+      if (!selectionGuard(selection)) invalid('导出模板标识无效');
+      this.checkWritable(selection.kind, selection.templateId);
+      selection = { ...selection };
+    }
+    const records = await this.workspaceRecords(workspace);
+    const indexed = indexTemplates(records);
+    const selected = selection ? [indexed.get(templateKey(selection))] : records;
+    const templates = new Set<WorkspaceTemplate>();
+    for (const record of selected) {
+      if (!record) throw new TemplateCatalogError('template/unknown', '工作区模板不存在');
+      for (const templateId of roleReferences(record)) {
+        if (builtinResources.role.has(templateId)) continue;
+        const role = indexed.get(templateKey({ kind: 'role', templateId }));
+        if (!role) invalid(`角色模板 ${templateId} 不可用`);
+        templates.add(role);
+      }
+      templates.add(record);
+    }
+    const bundle: TemplateBundle = { format: 'multiagent-room.templates', version: 1, templates: [...templates] };
+    checkBundleSize(bundle);
+    return structuredClone(bundle);
+  }
+
+  async previewTemplateImport(workspace: string, bundle: unknown): Promise<{ fingerprint: string; items: ImportItem[] }> {
+    const { fingerprint, items } = await this.importPlan(workspace, bundle);
+    return { fingerprint, items };
+  }
+
+  async importTemplates(
+    workspace: string, actor: MemberActor, bundle: unknown, fingerprint: string, confirmed: boolean, replace: readonly Selection[],
+  ): Promise<{ written: number; skipped: number }> {
+    requireTemplateUser(actor);
+    if (confirmed !== true) throw new TemplateCatalogError('template/confirmation-required', '请先确认导入模板');
+    if (!listOf(selectionGuard)(replace)) invalid('待覆盖模板标识无效');
+    const replacements = new Set(replace.map(templateKey));
+    if (replacements.size !== replace.length) invalid('待覆盖模板重复');
+    const plan = await this.importPlan(workspace, bundle);
+    if (fingerprint !== plan.fingerprint) throw new TemplateCatalogError('template/version-conflict', '导入内容已改变，请重新预览');
+    const writes: WorkspaceTemplate[] = [];
+    for (const item of plan.items) {
+      if (item.status === 'identical' || (item.status === 'conflict' && !replacements.delete(templateKey(item)))) continue;
+      const version = (item.currentVersion ?? 0) + 1;
+      if (!positiveInteger(version)) invalid('模板版本超出范围');
+      writes.push({ ...plan.incoming.get(templateKey(item))!, version });
+    }
+    if (replacements.size) invalid('只能选择覆盖冲突模板');
+    if (writes.length) {
+      // 冲突选择可能保留目标角色，按最终角色定义检查继承给非根成员的权限。
+      const roles = new Map<string, RoleTemplateConfig>();
+      for (const row of [...plan.expected, ...writes]) if (row.kind === 'role') roles.set(row.templateId, row.role);
+      for (const row of writes) {
+        if (row.kind === 'organization') {
+          for (const member of row.members) {
+            if (member.parentLocalId && member.roleTemplateId && !member.tools) {
+              validateTemplateTools(roles.get(member.roleTemplateId)?.tools, false);
+            }
+          }
+        } else if (row.kind === 'pipeline') {
+          for (const node of row.definition.nodes) if (!node.tools) validateTemplateTools(roles.get(node.role)?.tools, false);
+        }
+      }
+      if (!this.options.store.putBatch) invalid('当前模板存储不支持原子导入');
+      await this.options.store.putBatch(workspace, plan.expected, writes);
+    }
+    return { written: writes.length, skipped: plan.items.length - writes.length };
+  }
+
+  private async importPlan(workspace: string, input: unknown) {
+    checkScope(workspace);
+    let bundle: TemplateBundle;
+    try {
+      if (!bundleGuard(input) || !input.templates.length) invalid('模板包格式或版本无效，或未包含模板');
+      checkBundleSize(input);
+      bundle = structuredClone(input);
+      for (const record of bundle.templates) {
+        if (record.templateId.length > 512) invalid('模板标识超过 512 个字符');
+        this.checkWritable(record.kind, record.templateId);
+        this.validate(record);
+      }
+    } catch (cause) {
+      if (cause instanceof TemplateCatalogError) throw cause;
+      invalid('模板包配置无效', cause);
+    }
+    const incoming = indexTemplates(bundle.templates);
+    const expected = structuredClone(await this.workspaceRecords(workspace));
+    const current = indexTemplates(expected);
+    const presets = bundle.templates.some(record => record.kind === 'plugin')
+      ? new Set(await this.options.listPresetIds?.()) : undefined;
+    const items = bundle.templates.map((record): ImportItem => {
+      if (record.kind === 'plugin' && !presets?.has(record.presetId)) invalid(`目标预设 ${record.presetId} 不可用`);
+      for (const templateId of roleReferences(record)) {
+        const key = templateKey({ kind: 'role', templateId });
+        if (!builtinResources.role.has(templateId) && !incoming.has(key) && !current.has(key)) invalid(`角色模板 ${templateId} 不可用`);
+      }
+      const { kind, templateId, name } = record;
+      const prior = current.get(templateKey(record));
+      return { kind, templateId, name, currentVersion: prior?.version ?? null, status: !prior ? 'new'
+        : stableJson({ ...record, version: prior.version }) === stableJson(prior) ? 'identical' : 'conflict' };
+    });
+    const snapshot = Object.fromEntries(current);
+    const fingerprint = createHash('sha256').update(stableJson({ workspace, bundle, snapshot })).digest('hex');
+    return { fingerprint, items, incoming, expected };
   }
 
   async save(
@@ -307,9 +452,7 @@ export class TemplateCatalog {
   }
 
   private async checkReferences(workspace: string, record: WorkspaceTemplate): Promise<void> {
-    const ids = record.kind === 'organization' ? record.members.flatMap(member => member.roleTemplateId ?? [])
-      : record.kind === 'pipeline' ? record.definition.nodes.map(node => node.role) : [];
-    for (const id of new Set(ids)) {
+    for (const id of new Set(roleReferences(record))) {
       if (!(await this.get(workspace, 'role', id))) invalid(`角色模板 ${id} 不可用`);
     }
   }

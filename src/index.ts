@@ -3,15 +3,14 @@ import { createHash, randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
-import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain';
-import { z } from 'zod';
+import { templateStorageSpec, templateStore } from './host-api/template-store';
 import { DeliveryContext, RoomOperations, RoundtableConsensus, RoundtableDiscussion, RoundtableScheduling, RunCoordinator, UserInputFanout } from './application';
 import { PeerTransport, RoomMessageBus } from './bus';
 import type { RoomMessageBusOptions } from './bus';
 import type { RoomOperationsOptions } from './application';
-import { ApprovalManager, BudgetMonitor, CompletionWriter, MemberManager, RoomSetup, TaskManager, TemplateCatalog, TemplateCatalogError,
-  artifactDirectory, isWorkspaceTemplate, validateTemplateTools } from './domain';
-import type { BudgetMonitorOptions, MemberRecordReader, WorkspaceTemplate, WorkspaceTemplateStore } from './domain';
+import { ApprovalManager, BudgetMonitor, CompletionWriter, MemberManager, RoomSetup, TaskManager, TemplateCatalog,
+  artifactDirectory, validateTemplateTools } from './domain';
+import type { BudgetMonitorOptions, MemberRecordReader } from './domain';
 import { bindBudgetEvents, EventHandlers } from './events';
 import type { RoomEventSource } from './events';
 import { RoomEndpoints, registerRoomEndpoints } from './host-api';
@@ -263,10 +262,7 @@ const nativeServiceNames = ['agents', 'sessions', 'workspaceRegistry', 'llm', 'a
   'workingDirectory', 'sessionTitle', 'tools', 'skills'] as const;
 const agentSetupServices = ['systemPrompt', 'tools', 'skills'];
 const nativeFileToolNames = ['read', 'read_image', 'write', 'edit', 'apply_patch'];
-const templateStorageSpec = defineDomain({
-  name: 'multiagent_room_templates', version: 1, layout: 'single',
-  tables: { templates: domainTable(z.strictObject({ workspace: z.string().min(1), template: z.custom<WorkspaceTemplate>(isWorkspaceTemplate) })) },
-});
+
 
 function nativeRoomServices(ctx: HostContext): NativeRoomServices | undefined {
   if (!ctx.get || !ctx.sessionPersistence || !ctx.sessionProjections || !ctx.on) return undefined;
@@ -275,36 +271,12 @@ function nativeRoomServices(ctx: HostContext): NativeRoomServices | undefined {
   return services as unknown as NativeRoomServices;
 }
 
-async function openTemplates(ctx: HostContext) {
+async function openTemplates(ctx: HostContext, listPresetIds: () => Promise<string[]>) {
   // 同一 DSH StorageDomain 服务以具体域定义决定表和记录类型。
   const storage = ctx.storageDomain as unknown as { open(spec: typeof templateStorageSpec): Promise<import('@deepseek-ai/dsh-storage-domain').Domain<typeof templateStorageSpec>> };
-  const domain = await storage.open(templateStorageSpec);
-  const table = domain.table('templates');
-  let writes: Promise<unknown> = Promise.resolve();
-  const update = (work: () => Promise<unknown>) => {
-    const pending = writes.then(work);
-    writes = pending.catch(() => undefined);
-    return pending.then(() => undefined);
-  };
-  const keyFor = (workspace: string, kind: string, templateId: string) => Buffer.from(JSON.stringify([workspace, kind, templateId])).toString('base64url');
-  const version = (key: string) => table.get(key)?.template.version ?? 'missing';
-  const conflict = () => new TemplateCatalogError('template/version-conflict', '模板版本已变化，请重新读取');
-  const store: WorkspaceTemplateStore = {
-    list: workspace => [...table.entries()].flatMap(([, row]) => row.workspace === workspace ? [structuredClone(row.template)] : []),
-    put: (workspace, template, expected) => update(async () => {
-      const key = keyFor(workspace, template.kind, template.templateId);
-      if (version(key) !== expected || template.version !== (expected === 'missing' ? 1 : expected + 1)) throw conflict();
-      if (!isWorkspaceTemplate(template)) throw new TemplateCatalogError('template/invalid', '模板记录字段无效');
-      await table.put(key, { workspace, template: structuredClone(template) });
-    }),
-    remove: (workspace, kind, id, expected) => update(async () => {
-      const key = keyFor(workspace, kind, id);
-      if (version(key) !== expected) throw conflict();
-      await table.delete(key);
-    }),
-  };
-  ctx.effect(() => async () => { await writes; await domain.close(); });
-  return new TemplateCatalog({ store, validatePipeline });
+  const { store, close } = templateStore(await storage.open(templateStorageSpec), message => ctx.logger.warn(message));
+  ctx.effect(() => close);
+  return new TemplateCatalog({ store, validatePipeline, listPresetIds });
 }
 
 // ScopeKey 由正在运行的 DSH 实例创建，必须从同一安装解析 scopeOf。
@@ -408,7 +380,8 @@ async function attachNativeRoom(ctx: HostContext, native: NativeRoomServices, le
   if (!persistence || !projections || !source) return;
   const sdk = await installedRoomSdk();
   if (disposed()) return;
-  const templates = await openTemplates(ctx);
+  const listPresets = () => memberPresets(native.agentPresets);
+  const templates = await openTemplates(ctx, async () => (await listPresets()).map(row => row.id));
   if (disposed()) return;
   const onError = (error: unknown) => ctx.logger.warn(`房间 Host 操作失败 ${String(error)}`);
   const owner = (id: string) => id === 'owner';
@@ -616,7 +589,6 @@ async function attachNativeRoom(ctx: HostContext, native: NativeRoomServices, le
       }).catch(onError);
     },
   });
-  const listPresets = () => memberPresets(native.agentPresets);
   const members = new MemberManager({
     async resolvePluginTemplate(workspace, id) {
       const template = await templates.get(workspace, 'plugin', id);

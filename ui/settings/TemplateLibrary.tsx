@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { RoomAction, RoomReadView, RoomTemplateKind } from '../../src/contracts';
 import type { AgentRecord, JsonObject, JsonValue } from '../../src/types';
 import { ToolFields, forbiddenTool, toolDraft, toolsFromDraft } from '../agent-detail/ToolSettings';
@@ -6,8 +6,8 @@ import { roomErrorText, useRoomText } from '../room-client';
 import type { RoomClient } from '../room-client';
 import { SkillPicker, readSkillNames } from '../skills';
 import { isJsonObject, jsonText, readJsonObject } from './PipelineSettings';
-
-const kinds = { role: '角色模板', plugin: '插件模板', organization: '组织模板', pipeline: '流水线模板' } as const;
+import { downloadTemplates, kinds, previewFile, TemplateImportPreview } from './TemplateTransfer';
+import type { ImportPreview } from './TemplateTransfer';
 
 type Preset = { id: string; name: string };
 type PluginConfig = { presetId: string; tools?: AgentRecord['tools']; skills?: string[] };
@@ -97,7 +97,9 @@ export function TemplateLibrary({ client, room, readOnly }: TemplateLibraryProps
   const [snapshot, setSnapshot] = useState<{ templateId: string; name: string }>();
   const [reselection, setReselection] = useState<{ entry: TemplateEntry; bindings: Record<string, string> }>();
   const [confirmation, setConfirmation] = useState<Confirmation>();
+  const [preview, setPreview] = useState<ImportPreview>();
   const [pending, setPending] = useState(false);
+  const locked = pending || !!confirmation || !!preview;
   const [error, setError] = useState('');
   const [status, setStatus] = useState('');
   const roleSkills = editableRoleSkills(draft);
@@ -151,6 +153,32 @@ export function TemplateLibrary({ client, room, readOnly }: TemplateLibraryProps
     setConfirmation(undefined);
     setError('');
     setStatus('');
+  }
+
+  const previewGeneration = useRef(0);
+  useEffect(() => {
+    previewGeneration.current++;
+    setPreview(undefined);
+  }, [client, readOnly]);
+
+  async function transfer(work: () => Promise<void>) {
+    if (pending) return;
+    setError('');
+    setStatus('');
+    setPending(true);
+    try {
+      await work();
+    } catch (reason) {
+      setError(roomErrorText(reason, t));
+    } finally {
+      setPending(false);
+    }
+  }
+
+  function closePreview() {
+    setPreview(undefined);
+    setError('');
+    setVersion(current => current + 1);
   }
 
   async function apply(action: RoomAction) {
@@ -235,14 +263,39 @@ export function TemplateLibrary({ client, room, readOnly }: TemplateLibraryProps
   return <section className="rm-template-library">
     <h3>{t('模板库')}</h3>
     <label>{t('模板类型')}
-      <select value={kind} onChange={event => { setKind(event.target.value as RoomTemplateKind); openEditor(); }} disabled={pending || !!confirmation}>
+      <select value={kind} onChange={event => { setKind(event.target.value as RoomTemplateKind); openEditor(); }} disabled={locked}>
         {Object.entries(kinds).map(([value, label]) => <option key={value} value={value}>{t(label)}</option>)}
       </select>
     </label>
-    {!readOnly && <button type="button" disabled={pending || !!confirmation} onClick={() => openEditor(newDraft(kind))}>{t('新建用户模板')}</button>}
-    {!readOnly && kind === 'organization' && <button type="button" disabled={pending || !!confirmation} onClick={() => {
+    {!readOnly && <button type="button" disabled={locked} onClick={() => openEditor(newDraft(kind))}>{t('新建用户模板')}</button>}
+    {!readOnly && kind === 'organization' && <button type="button" disabled={locked} onClick={() => {
       openEditor(); setSnapshot({ templateId: '', name: room.title });
     }}>{t('保存当前房间组织快照')}</button>}
+    <button type="button" disabled={locked || !entries?.some(entry => entry.source === 'workspace')}
+      onClick={() => void transfer(() => downloadTemplates(client, t))}>{t('导出全部用户模板 JSON')}</button>
+    {!readOnly && <label>{t('导入模板 JSON')}
+      <input type="file" accept=".json,application/json" disabled={locked || !!draft || !!snapshot || !!reselection}
+        onChange={event => {
+          const file = event.currentTarget.files?.[0];
+          event.currentTarget.value = '';
+          if (!file) return;
+          const generation = previewGeneration.current;
+          void transfer(async () => {
+            const result = await previewFile(file, client, t);
+            if (generation === previewGeneration.current) setPreview(result);
+          });
+        }} />
+    </label>}
+    {!readOnly && preview && <TemplateImportPreview preview={preview} pending={pending} onCancel={closePreview}
+      onConfirm={replace => void transfer(async () => {
+        const result = await client.action({ type: 'importTemplates', bundle: preview.bundle,
+          fingerprint: preview.fingerprint, confirmed: true, replace });
+        closePreview();
+        if (!isJsonObject(result) || typeof result.written !== 'number' || typeof result.skipped !== 'number') {
+          throw new Error(t('无法读取模板导入结果'));
+        }
+        setStatus(`${t('已写入')} ${result.written} · ${t('已跳过')} ${result.skipped}`);
+      })} />}
     {!entries && !queryError && <p role="status">{t('正在读取模板库')}</p>}
     {queryError && <p role="alert">{queryError} <button type="button" onClick={() => setVersion(current => current + 1)}>{t('重试')}</button></p>}
     {error && <p role="alert">{error}</p>}
@@ -251,23 +304,27 @@ export function TemplateLibrary({ client, room, readOnly }: TemplateLibraryProps
       <summary>{entry.name} · {t(entry.source === 'builtin' ? '内置只读' : '工作区模板')} · v{entry.version}</summary>
       <p><code>{entry.templateId}</code></p>
       <pre className="rm-settings-text">{jsonText(templateBody(entry))}</pre>
+      {entry.source === 'workspace' && <button type="button" disabled={locked}
+        onClick={() => void transfer(() => downloadTemplates(client, t, { kind, templateId: entry.templateId }))}>
+        {t('导出模板 JSON')}
+      </button>}
       {!readOnly && entry.source === 'workspace' && <>
-        <button type="button" disabled={pending || !!confirmation} onClick={() => openEditor({
+        <button type="button" disabled={locked} onClick={() => openEditor({
           kind, templateId: entry.templateId, name: entry.name, version: entry.version, body: jsonText(templateBody(entry)),
         })}>{t('编辑模板')}</button>
-        <button type="button" disabled={pending || !!confirmation} onClick={() => {
+        <button type="button" disabled={locked} onClick={() => {
           openEditor();
           setConfirmation({ action: { type: 'deleteTemplate', kind, templateId: entry.templateId, expectedVersion: entry.version },
             prompt: t('确认删除用户模板'), preview: { name: entry.name, version: entry.version } });
         }}>{t('删除模板')}</button>
       </>}
       {!readOnly && (kind === 'organization' || (kind === 'pipeline' && room.mode === 'pipeline')) &&
-        <button type="button" disabled={pending || !!confirmation} onClick={() => { openEditor(); setReselection({ entry, bindings: {} }); }}>
+        <button type="button" disabled={locked} onClick={() => { openEditor(); setReselection({ entry, bindings: {} }); }}>
           {t('重选模板')}
         </button>}
     </details>)}
     {!readOnly && draft && <form onSubmit={event => { event.preventDefault(); saveDraft(); }}>
-      <fieldset disabled={pending || !!confirmation}>
+      <fieldset disabled={locked}>
         <legend>{t(draft.version === undefined ? '新建用户模板' : '编辑模板')}</legend>
         <label>{t('模板标识')}
           <input required readOnly={draft.version !== undefined} value={draft.templateId} onChange={event => setDraft({ ...draft, templateId: event.target.value })} />
@@ -301,7 +358,7 @@ export function TemplateLibrary({ client, room, readOnly }: TemplateLibraryProps
       </fieldset>
     </form>}
     {!readOnly && snapshot && <form onSubmit={event => { event.preventDefault(); prepareSnapshot(); }}>
-      <fieldset disabled={pending || !!confirmation}>
+      <fieldset disabled={locked}>
         <legend>{t('保存当前房间组织快照')}</legend>
         <label>{t('模板标识')} <input required value={snapshot.templateId} onChange={event => setSnapshot({ ...snapshot, templateId: event.target.value })} /></label>
         <label>{t('模板名称')} <input required value={snapshot.name} onChange={event => setSnapshot({ ...snapshot, name: event.target.value })} /></label>
@@ -309,7 +366,7 @@ export function TemplateLibrary({ client, room, readOnly }: TemplateLibraryProps
       </fieldset>
     </form>}
     {!readOnly && reselection && <form onSubmit={event => { event.preventDefault(); prepareReselection(); }}>
-      <fieldset disabled={pending || !!confirmation}>
+      <fieldset disabled={locked}>
         <legend>{t('重选模板')} · {reselection.entry.name}</legend>
         {reselection.entry.kind === 'pipeline' && pipelineNodes(reselection.entry.definition).map(node => {
           const roleTemplate = entries?.find(entry => entry.kind === 'role' && entry.templateId === node.role);

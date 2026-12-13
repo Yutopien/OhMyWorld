@@ -43,6 +43,11 @@ function templates() {
       }
       records.set(id, structuredClone(template));
     }),
+    putBatch: vi.fn<NonNullable<WorkspaceTemplateStore['putBatch']>>((scope, expected, writes) => {
+      const current = [...records].filter(([id]) => JSON.parse(id)[0] === scope).map(([, record]) => record);
+      expect(expected).toEqual(current);
+      for (const record of writes) records.set(key(scope, record.kind, record.templateId), structuredClone(record));
+    }),
     remove: vi.fn<WorkspaceTemplateStore['remove']>((scope, kind, templateId, expected) => {
       const id = key(scope, kind, templateId);
       if (records.get(id)?.version !== expected) throw new TemplateCatalogError('template/version-conflict', '模板版本已改变');
@@ -78,6 +83,107 @@ function createInput(rootSessionId: string, overrides: Partial<CreateRoomInput> 
 describe('TemplateCatalog', () => {
   const plugin = { kind: 'plugin', templateId: 'builder', name: '文档插件', presetId: 'writer',
     tools: { allow: ['read'], deny: ['bash'] }, skills: ['docx'] } satisfies TemplateDraft;
+
+  it('单项导出包含去重的用户角色依赖，全量导出按工作区隔离且不携带内置资源', async () => {
+    const { catalog } = templates();
+    const team = { kind: 'organization', templateId: 'team', name: '团队', members: [
+      { localId: 'a', name: '主管', roleTemplateId: 'builder' },
+      { localId: 'b', name: '成员', parentLocalId: 'a', roleTemplateId: 'builder' },
+      { localId: 'c', name: '测试', parentLocalId: 'a', roleTemplateId: 'tester' },
+    ] } satisfies TemplateDraft;
+    for (const draft of [modelRole, demoPipeline, team, plugin]) await catalog.save(workspace, user, draft);
+    await catalog.save(otherWorkspace, user, { ...modelRole, name: '私有' });
+    for (const draft of [team, demoPipeline]) {
+      const { kind, templateId } = draft;
+      expect(await catalog.exportTemplates(workspace, { kind, templateId })).toEqual({
+        format: 'multiagent-room.templates', version: 1, templates: [{ ...modelRole, version: 1 }, { ...draft, version: 1 }],
+      });
+    }
+    expect((await catalog.exportTemplates(workspace)).templates).toEqual([modelRole, demoPipeline, team, plugin].map(t => ({ ...t, version: 1 })));
+    await expect(catalog.exportTemplates(workspace, { kind: 'role', templateId: 'tester' })).rejects.toMatchObject({ code: 'template/read-only' });
+    await catalog.remove(workspace, user, 'role', 'builder', 1);
+    await expect(catalog.exportTemplates(workspace)).rejects.toThrow(/角色模板/u);
+  });
+
+  it('预览与批量写入按类型和标识匹配，忽略来源版本并仅覆盖指定冲突', async () => {
+    const { store } = templates();
+    const catalog = new TemplateCatalog({ store, validatePipeline, listPresetIds: async () => ['writer'] });
+    for (const draft of [modelRole, demoPipeline, plugin]) await catalog.save(workspace, user, draft);
+    await catalog.save(workspace, user, modelRole, 1);
+    await catalog.save(otherWorkspace, user, { ...modelRole, name: '保留' });
+    await catalog.save(otherWorkspace, user, { ...plugin, name: '待覆盖' });
+    await catalog.save(otherWorkspace, user, { ...modelRole, templateId: 'unrelated' });
+    const bundle = await catalog.exportTemplates(workspace);
+    const preview = await catalog.previewTemplateImport(otherWorkspace, bundle);
+    expect(preview.items.map(item => [item.kind, item.status, item.currentVersion])).toEqual([
+      ['role', 'conflict', 1], ['pipeline', 'new', null], ['plugin', 'conflict', 1],
+    ]);
+    expect(store.putBatch).not.toHaveBeenCalled();
+    const result = await catalog.importTemplates(otherWorkspace, user, bundle, preview.fingerprint, true, [{ kind: 'plugin', templateId: 'builder' }]);
+    expect(result).toEqual({ written: 2, skipped: 1 });
+    expect(store.putBatch).toHaveBeenCalledTimes(1);
+    expect(await catalog.get(otherWorkspace, 'role', 'builder')).toMatchObject({ name: '保留', version: 1 });
+    expect(await catalog.get(otherWorkspace, 'plugin', 'builder')).toMatchObject({ ...plugin, version: 2 });
+    const repeat = await catalog.previewTemplateImport(otherWorkspace, bundle);
+    expect(repeat.items.map(item => item.status)).toEqual(['conflict', 'identical', 'identical']);
+    expect(await catalog.importTemplates(otherWorkspace, user, bundle, repeat.fingerprint, true, [])).toEqual({ written: 0, skipped: 3 });
+    expect(store.putBatch).toHaveBeenCalledTimes(1);
+  });
+
+  it('确认绑定完整目标、工作区和包内容，拒绝越权、错误裁决、失效预览和非原子写入', async () => {
+    const { catalog, store } = templates();
+    const bundle = { format: 'multiagent-room.templates', version: 1, templates: [{ ...modelRole, version: 99 }] };
+    const { fingerprint } = await catalog.previewTemplateImport(workspace, bundle);
+    await expect(catalog.importTemplates(workspace, agent, bundle, fingerprint, true, [])).rejects.toMatchObject({ code: 'template/forbidden' });
+    await expect(catalog.importTemplates(workspace, user, bundle, fingerprint, false, [])).rejects.toMatchObject({ code: 'template/confirmation-required' });
+    await expect(catalog.importTemplates(workspace, user, bundle, fingerprint, true, [{ kind: 'role', templateId: 'builder' }]))
+      .rejects.toMatchObject({ code: 'template/invalid' });
+    const stale = { code: 'template/version-conflict' };
+    await expect(catalog.importTemplates(otherWorkspace, user, bundle, fingerprint, true, [])).rejects.toMatchObject(stale);
+    const changed = { ...bundle, templates: [{ ...modelRole, version: 100 }] };
+    await expect(catalog.importTemplates(workspace, user, changed, fingerprint, true, [])).rejects.toMatchObject(stale);
+    await catalog.save(workspace, user, { ...modelRole, templateId: 'other' });
+    await expect(catalog.importTemplates(workspace, user, bundle, fingerprint, true, [])).rejects.toMatchObject(stale);
+    const fresh = await catalog.previewTemplateImport(workspace, bundle);
+    const { list, put, remove } = store;
+    const legacy = new TemplateCatalog({ store: { list, put, remove }, validatePipeline });
+    await expect(legacy.importTemplates(workspace, user, bundle, fresh.fingerprint, true, [])).rejects.toThrow(/原子/u);
+    expect(store.putBatch).not.toHaveBeenCalled();
+    await catalog.importTemplates(workspace, user, bundle, fresh.fingerprint, true, []);
+    expect(await catalog.get(workspace, 'role', 'builder')).toMatchObject({ version: 1 });
+  });
+
+  it('保留目标角色时按实际继承的工具权限校验流水线，禁止将根工具交给节点', async () => {
+    const { catalog, store } = templates();
+    await catalog.save(workspace, user, { ...modelRole, role: { ...modelRole.role, tools: { allow: ['ask_user_question'] } } });
+    const bundle = { format: 'multiagent-room.templates', version: 1, templates: [{ ...modelRole, version: 1 }, { ...demoPipeline, version: 1 }] };
+    const { fingerprint } = await catalog.previewTemplateImport(workspace, bundle);
+    await expect(catalog.importTemplates(workspace, user, bundle, fingerprint, true, [])).rejects.toMatchObject({ code: 'template/invalid' });
+    expect(store.putBatch).not.toHaveBeenCalled();
+    expect(await catalog.importTemplates(workspace, user, bundle, fingerprint, true, [{ kind: 'role', templateId: 'builder' }]))
+      .toEqual({ written: 2, skipped: 0 });
+  });
+
+  it('严格验证包、目标预设、依赖、凭据和 UTF-8 字节上限，失败不写入', async () => {
+    const { store } = templates();
+    const listPresetIds = vi.fn(async () => ['writer']);
+    const catalog = new TemplateCatalog({ store, validatePipeline, listPresetIds });
+    const role = { ...modelRole, version: 1 };
+    const bundle = { format: 'multiagent-room.templates', version: 1, templates: [role] };
+    const oversized = { ...role, name: '字'.repeat(350000) };
+    for (const input of [null, { ...bundle, source: 'workspace' }, { ...bundle, format: 'other' }, { ...bundle, version: 2 },
+      ...[[], [role, role], [modelRole], [oversized], [{ ...demoPipeline, version: 1 }], [{ ...role, templateId: 'tester' }],
+        [{ ...role, role: { ...role.role, apiKey: 'secret' } }], [role, { ...plugin, version: 1, tools: { allow: ['send_message'] } }],
+      ].map(templates => ({ ...bundle, templates })),
+    ]) await expect(catalog.previewTemplateImport(workspace, input)).rejects.toBeInstanceOf(TemplateCatalogError);
+    const plugins = { ...bundle, templates: [{ ...plugin, version: 1 }] };
+    const preview = await catalog.previewTemplateImport(workspace, plugins);
+    listPresetIds.mockResolvedValue([]);
+    await expect(catalog.importTemplates(workspace, user, plugins, preview.fingerprint, true, [])).rejects.toThrow(/预设/u);
+    await catalog.save(workspace, user, { ...modelRole, name: oversized.name });
+    await expect(catalog.exportTemplates(workspace)).rejects.toThrow(/1 MiB/u);
+    expect(store.putBatch).not.toHaveBeenCalled();
+  });
 
   it('插件模板没有内置项，与同名角色和其他工作区独立，沿用版本控制', async () => {
     const { catalog } = templates();

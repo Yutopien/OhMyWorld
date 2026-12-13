@@ -17,6 +17,7 @@ const text = z.string().min(1).max(64 * 1024).refine(value => value.trim().lengt
 const stringList = z.array(id);
 const jsonObject = z.record(z.string(), z.json());
 const templateKind = z.enum(['role', 'organization', 'pipeline', 'plugin']);
+const templateKey = z.strictObject({ kind: templateKind, templateId: id });
 const executionMode = z.enum(['approval-required', 'autonomous']);
 const deliveryPolicy = z.enum(['conservative', 'responsive']);
 const exitGate = z.enum(['none', 'user']);
@@ -96,6 +97,7 @@ const actionSchema = z.discriminatedUnion('type', [
     .refine(value => value.agentId === undefined || value.limit > 0),
   z.strictObject({ type: z.enum(['chat', 'steer']), agentId: id, text }),
   z.strictObject({ type: z.literal('reselectTemplates'), selection }),
+  z.strictObject({ type: z.literal('importTemplates'), bundle: jsonObject, fingerprint: id, confirmed: z.literal(true), replace: z.array(templateKey) }),
   z.strictObject({ type: z.literal('saveTemplate'), input: jsonObject, expectedVersion: count.optional() }),
   z.strictObject({ type: z.literal('confirmTemplate'), input: jsonObject, confirmed: z.boolean(), expectedVersion: count.optional() }),
   z.strictObject({ type: z.literal('deleteTemplate'), kind: templateKind, templateId: id, expectedVersion: count }),
@@ -109,6 +111,8 @@ const querySchema = z.discriminatedUnion('type', [
     subjectType: z.enum(['task', 'pipeline_step']).optional(), subjectId: id.optional(), agentId: id.optional(), attempt: count.optional(),
   }).optional() }),
   z.strictObject({ type: z.literal('report'), reportId: id }),
+  z.strictObject({ type: z.literal('exportTemplates'), selection: templateKey.optional() }),
+  z.strictObject({ type: z.literal('previewTemplateImport'), bundle: jsonObject }),
   z.strictObject({ type: z.literal('templates'), kind: templateKind.optional() }),
   z.strictObject({ type: z.literal('memberSettings'), agentId: id }),
 ]);
@@ -224,6 +228,8 @@ export class RoomEndpoints {
           }
           return views.listApprovals(roomId, query.filter);
         case 'report': return views.getReport(roomId, query.reportId) ?? fail('room/unknown-target', '此汇报不存在');
+        case 'exportTemplates': return templates.exportTemplates(session.workspace, query.selection);
+        case 'previewTemplateImport': return templates.previewTemplateImport(session.workspace, query.bundle);
         case 'templates': return templates.list(session.workspace, query.kind);
         case 'presets': return await this.options.listPresets?.() ?? [];
         case 'models': return await this.options.listModels?.() ?? [];
@@ -288,6 +294,8 @@ export class RoomEndpoints {
       }
       case 'saveOrganization': return setup.saveOrganization(roomId, session.workspace, actor,
         { templateId: action.templateId, name: action.name }, action.expectedVersion);
+      case 'importTemplates': return templates.importTemplates(session.workspace, actor, action.bundle,
+        action.fingerprint, action.confirmed, action.replace);
       case 'saveTemplate':
       case 'confirmTemplate':
         if (action.input.kind === 'plugin' && !(await this.options.listPresets?.())?.some(item => item.id === action.input.presetId)) {
@@ -377,7 +385,8 @@ export function registerRoomEndpoints(context: RoomWebContext, endpoints: RoomEn
     try {
       for await (const chunk of req.iterator({ destroyOnReturn: false }) as AsyncIterable<Buffer>) {
         bytes += chunk.length;
-        if (bytes > 512 * 1024) {
+        // 模板文件至多 1 MiB，另为冲突选择列表和请求信封保留空间。
+        if (bytes > 2 * 1024 * 1024 + 8192) {
           send(413, { ok: false, error: { code: 'room/invalid-request', message: '请求体超过大小限制' } });
           req.resume();
           return;
@@ -385,6 +394,12 @@ export function registerRoomEndpoints(context: RoomWebContext, endpoints: RoomEn
         chunks.push(chunk);
       }
       payload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      if (bytes > 512 * 1024 && !(payload && typeof payload === 'object' && (
+        ('action' in payload && (payload.action as RoomAction | null)?.type === 'importTemplates') ||
+        ('query' in payload && (payload.query as { type?: string } | null)?.type === 'previewTemplateImport')))) {
+        send(413, { ok: false, error: { code: 'room/invalid-request', message: '请求体超过大小限制' } });
+        return;
+      }
     } catch {
       send(400, { ok: false, error: { code: 'room/invalid-request', message: '请求体不是有效 JSON' } });
       return;
