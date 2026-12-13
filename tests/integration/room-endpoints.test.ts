@@ -9,7 +9,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { RoomOperations } from '../../src/application';
 import { RoomMessageBus } from '../../src/bus';
 import { ROOM_HOST_PATH } from '../../src/contracts/room-actions';
-import type { RoomAction, RoomChangePoll, RoomCreateSettings, RoomHostRequest, RoomHostResult, RoomQuery, RoomSkillOption } from '../../src/contracts';
+import { roomPhase } from '../../src/contracts';
+import type { RoomDashboardEntry, RoomAction, RoomChangePoll, RoomCreateSettings, RoomHostRequest, RoomHostResult, RoomQuery, RoomSkillOption } from '../../src/contracts';
 import type { RoomApprovalView, RoomReadView, RoomReportDetailView, RoomTimelineEventView } from '../../src/contracts/room-views';
 import { ApprovalManager, BudgetMonitor, RoomSetup, TaskManager, TemplateCatalog } from '../../src/domain';
 import { registerRoomEndpoints, RoomEndpoints } from '../../src/host-api/room-endpoints';
@@ -206,6 +207,72 @@ function assignment(messageId: string, taskId: string, targetId = workerId): Led
 }
 
 const forbidden = { ok: false, error: { code: 'room/forbidden' } };
+
+describe('跨房间只读大厅', () => {
+  const request = { roomId: main.roomId, operation: 'query', query: { type: 'dashboard' } } as const;
+
+  it('只聚合名单、运行和待审批，区分四桶总量、零与未知，不读取轨迹', async () => {
+    const f = await fixture();
+    await f.ledger.update('rooms', main.roomId, row => ({ ...row, mode: 'roundtable', tokenUsage: {
+      uncachedInputTokens: 1, cacheReadTokens: 2, cacheWriteTokens: 4, outputTokens: 8,
+    } }));
+    const card = { ...main, gateType: 'plan_approval', subjectType: 'plan', subjectId: 'plan', requestedBy: workerId,
+      outputDigest: 'private', status: 'pending', createdAt: epoch } as const;
+    await f.ledger.transaction(tx => {
+      tx.put('approvals', { ...card, approvalId: 'plan', downstreamRefs: [] });
+      tx.put('approvals', { ...card, approvalId: 'node', downstreamRefs: [], gateType: 'node_exit', subjectType: 'agent',
+        subjectId: workerId, taskId: 'task', attempt: 1 });
+      tx.put('approvals', { ...card, approvalId: 'closed', downstreamRefs: [], status: 'approved' });
+      tx.put('approvals', { ...card, approvalId: 'foreign', downstreamRefs: [], runId: other.runId });
+    });
+    const detail = await f.query<RoomReadView>({ type: 'room' });
+    const list = vi.spyOn(f.ledger, 'list');
+    const rows = await f.query<RoomDashboardEntry[]>(request.query);
+    expect(list.mock.calls.map(([table]) => table).sort()).toEqual(['agents', 'approvals', 'rooms', 'runs']);
+    expect(rows).toEqual(expect.arrayContaining([
+      { roomId: main.roomId, title: '同名房间', mode: 'roundtable', status: 'active', phase: '等待输入', memberCount: 3,
+        tokens: 15, approvals: [{ approvalId: 'node', kind: 'node_exit', createdAt: epoch },
+          { approvalId: 'plan', kind: 'plan_approval', createdAt: epoch }] },
+      { roomId: other.roomId, title: '同名房间', mode: 'supervisor', status: 'active', phase: '运行中', memberCount: 1,
+        tokens: null, approvals: [] },
+    ]));
+    expect(roomPhase(detail)).toBe('等待输入');
+    expect(roomPhase({ ...detail, roundtableWaiting: true })).toBe('等待轮次决定');
+    expect(detail.pendingApprovalCount).toBe(2);
+    await f.ledger.update('rooms', other.roomId, row => ({ ...row, status: 'archived', tokenUsage: {
+      uncachedInputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0,
+    } }));
+    expect(unwrap(await f.send({ ...request, roomId: other.roomId }, guest))).toEqual([
+      expect.objectContaining({ roomId: other.roomId, phase: '已归档', tokens: 0 }),
+    ]);
+  });
+
+  it('仅已授权的已建房间可发起，逐根会话限并发核验并跳过失败或错配项', async () => {
+    const f = await fixture();
+    expect(await f.send(request, guest)).toMatchObject(forbidden);
+    expect(await f.send({ ...request, roomId: thirdRoomId })).toMatchObject(forbidden);
+    const source = f.ledger.get('rooms', main.roomId)!;
+    await f.ledger.transaction(tx => {
+      for (let i = 0; i < 9; i++) tx.put('rooms', { ...source, roomId: `hidden-${i}` });
+    });
+    let active = 0;
+    let peak = 0;
+    f.resolveSession.mockClear().mockImplementation(async (_, roomId) => {
+      peak = Math.max(peak, ++active);
+      await Promise.resolve();
+      active--;
+      if (roomId === 'hidden-0') throw new Error('不可读');
+      if (roomId === 'hidden-1') return undefined;
+      return { sessionId: roomId === 'hidden-2' ? main.roomId : roomId, sandbox: 'read-only',
+        workspace: roomId === 'hidden-2' || !roomId.startsWith('hidden-') ? f.workspace : 'elsewhere' };
+    });
+    const rows = await f.query<RoomDashboardEntry[]>(request.query);
+    expect(rows.map(row => row.roomId).sort()).toEqual([main.roomId, other.roomId]);
+    expect(f.resolveSession).toHaveBeenCalledTimes(11);
+    expect(f.resolveSession.mock.calls.every(([user, , access]) => user === owner && access === 'read')).toBe(true);
+    expect(peak).toBe(4);
+  });
+});
 
 it('圆桌轮次决定只接受已授权用户与明确的继续或结束操作', async () => {
   const f = await fixture();

@@ -15,23 +15,16 @@ import { rememberRoundtableView } from './view-preference';
 import { isRoomCreateTemplate, RoomTemplateSkillPreview } from './RoomTemplateSkillPreview';
 import type { RoomCreateTemplate } from './RoomTemplateSkillPreview';
 
-const modes = { roundtable: '自由圆桌', supervisor: '主管-专员', pipeline: '顺序流水线', debate: '对抗辩论' } as const;
-const runPhases = { pending: '待启动', running: '运行中', waiting_approval: '等待审批', needs_review: '待核验',
-  completed: '已完成', failed: '失败', cancelled: '已终止', archived: '已归档' } as const;
+import { roomPhase } from '../../src/contracts';
+import { modes, RoomDashboard } from './RoomDashboard';
+import type { OpenRoom } from './RoomDashboard';
+
+type HallNavigation = { openRoom?: OpenRoom | undefined; initialApproval?: string | undefined };
 
 /** 为原生会话行提供简明、无交互的房间状态。 */
 export function RoomBadge({ room }: { room: RoomReadView }) {
   const t = useRoomText();
-  const current = room.runs.find(run => ['running', 'waiting_approval', 'needs_review'].includes(run.status)) ??
-    room.runs.reduce<RoomReadView['runs'][number] | undefined>((latest, run) => !latest || run.updatedAt > latest.updatedAt ? run : latest, undefined);
-  // 圆桌暂停时显示待决定，其余时间从成员此刻的原生会话活动判断忙闲。
-  let phase: string = current ? runPhases[current.status] : '待启动';
-  if (room.mode === 'roundtable') {
-    phase = room.roundtableWaiting ? '等待轮次决定' : room.members.some(member => member.activity === 'running') ? '运行中' :
-      room.members.some(member => member.activity === 'waiting_input') ? '等待输入' : '空闲';
-  }
-  const badge = [t(modes[room.mode]), `${room.members.length} ${t('人')}`,
-    t(room.status === 'archived' ? '已归档' : phase)].join(' · ');
+  const badge = [t(modes[room.mode]), `${room.members.length} ${t('人')}`, t(roomPhase(room))].join(' · ');
   return <span title={badge} data-testid="multiagent-room-nav">{badge}</span>;
 }
 
@@ -194,12 +187,13 @@ function BudgetAlert({ label, limit, used, agentId, state, readOnly, change }: {
   </section>;
 }
 
-function RoomBody({ room, client, openTrajectory, embedded, renderMessage }: {
+function RoomBody({ room, client, openTrajectory, embedded, renderMessage, openRoom, initialApproval }: HallNavigation & {
   room: RoomReadView; client: RoomClient; openTrajectory: (ref: RoomTrajectoryRef) => void; embedded: boolean;
   renderMessage?: RoomMessageRenderer | undefined;
 }) {
   const t = useRoomText();
-  const [panel, setPanel] = useState<'timeline' | 'drawer' | 'settings'>('timeline');
+  const [panel, setPanel] = useState<'timeline' | 'drawer' | 'settings' | 'dashboard'>(initialApproval ? 'drawer' : 'timeline');
+  const [approval, setApproval] = useState(initialApproval);
   const eventFilter = useRoomEventFilter();
   const [agentId, setAgentId] = useState<string>();
   const [failure, setFailure] = useState<string>();
@@ -227,6 +221,7 @@ function RoomBody({ room, client, openTrajectory, embedded, renderMessage }: {
 
   function navigate(next: typeof panel) {
     setConfirmation(undefined);
+    setApproval(undefined);
     setPanel(next);
   }
 
@@ -272,13 +267,19 @@ function RoomBody({ room, client, openTrajectory, embedded, renderMessage }: {
       <button type="button" aria-pressed={panel === 'timeline'} onClick={() => navigate('timeline')}>{t('时间线')}</button>
       <button type="button" aria-pressed={panel === 'drawer'} onClick={() => navigate('drawer')}>{t('房间详情')}</button>
       <button type="button" aria-pressed={panel === 'settings'} onClick={() => navigate('settings')}>{t('房间设置')}</button>
+      {openRoom && <button type="button" aria-pressed={panel === 'dashboard'} onClick={() => navigate('dashboard')}>{t('房间大厅')}</button>}
     </nav>
-    {(room.pendingApprovalCount > 0 || room.pendingRecoveryCount > 0) && <p className="rm-line-meta" aria-live="polite">
+    {panel === 'dashboard' && openRoom && <RoomDashboard client={client} open={(id, approvalId) => {
+      if (id !== room.roomId) return openRoom(id, approvalId);
+      navigate(approvalId ? 'drawer' : 'timeline');
+      setApproval(approvalId);
+    }} />}
+    {panel !== 'dashboard' && (room.pendingApprovalCount > 0 || room.pendingRecoveryCount > 0) && <p className="rm-line-meta" aria-live="polite">
       {room.pendingApprovalCount > 0 && <span className="rm-tag">{t('待审批')} {room.pendingApprovalCount}</span>}
       {room.pendingRecoveryCount > 0 && <span className="rm-tag">{t('待恢复')} {room.pendingRecoveryCount}</span>}
     </p>}
     {failure && <p role="alert">{failure}</p>}
-    {panel !== 'timeline' && roundtableDecision}
+    {panel !== 'timeline' && panel !== 'dashboard' && roundtableDecision}
     {panel === 'timeline' && <>
       <MemberFilter room={room} readOnly={readOnly} change={change} />
       {eventFilter.controls}
@@ -291,7 +292,7 @@ function RoomBody({ room, client, openTrajectory, embedded, renderMessage }: {
         <button type="submit" disabled={submitting || room.roundtableWaiting || !message.trim()}>{t('发送')}</button>
       </form>}
     </>}
-    {panel === 'drawer' && <RoomDrawer room={room} client={client} readOnly={readOnly} openAgent={setAgentId} openTrajectory={openTrajectory} />}
+    {panel === 'drawer' && <RoomDrawer initialApproval={approval} room={room} client={client} readOnly={readOnly} openAgent={setAgentId} openTrajectory={openTrajectory} />}
     {panel === 'settings' && <>
       <ModeSettings room={room} client={client} readOnly={readOnly} onClose={() => navigate('timeline')} openTrajectory={openTrajectory} />
       {!readOnly && <section aria-label={t('房间管理')}>
@@ -321,7 +322,7 @@ function RoomBody({ room, client, openTrajectory, embedded, renderMessage }: {
 }
 
 /** 房间界面可显示在右侧栏，也可嵌入自由圆桌的原生会话主体。 */
-export function RoomView({ client, openTrajectory, nativeModel, surface = 'sidebar', renderMessage }: {
+export function RoomView({ client, openTrajectory, nativeModel, surface = 'sidebar', renderMessage, openRoom, initialApproval }: HallNavigation & {
   client: RoomClient;
   openTrajectory: (ref: RoomTrajectoryRef) => void;
   renderMessage?: RoomMessageRenderer | undefined;
@@ -339,7 +340,7 @@ export function RoomView({ client, openTrajectory, nativeModel, surface = 'sideb
     inner = embedded
       ? <RoomChat key={client.roomId} room={room} client={client} openTrajectory={openTrajectory}
           renderMessage={renderMessage} badge={<RoomBadge room={room} />} />
-      : <RoomBody key={client.roomId} room={room} client={client} openTrajectory={openTrajectory} embedded={false}
+      : <RoomBody openRoom={openRoom} initialApproval={initialApproval} key={client.roomId} room={room} client={client} openTrajectory={openTrajectory} embedded={false}
           renderMessage={renderMessage} />;
   } else if (room) {
     inner = <p role="status">{t('此视图仅用于自由圆桌房间')}</p>;

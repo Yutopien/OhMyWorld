@@ -10,6 +10,8 @@ export type { RoomTrajectoryRef, RoomTimelineEventView, RoomExecutionRef, RoomAr
   RoomRecoveryExecutionView, RoomRecoveryRunView } from './room-views';
 /** 整房只读快照，包含活动名单及供成员管理查看的名单外常驻成员。 */
 export type { RoomReadView } from './room-views';
+export type { RoomDashboardEntry } from './room-dashboard';
+export { roomPhase } from './room-dashboard';
 
 /** Host 路径及可序列化的查询、动作、错误与变更轮询。 */
 export { ROOM_HOST_PATH } from './room-actions';

@@ -1,4 +1,5 @@
 import type { AgentRecord, BudgetConfig, JsonObject, JsonValue, ModelReference, PipelineDefinition, RoomConfigSnapshot } from '../types';
+import type { RoomDashboardEntry } from './room-dashboard';
 import type { RoomApprovalFilter, RoomApprovalView, RoomReadView, RoomReportDetailView, RoomTimelineEventView } from './room-views';
 
 /** 由网页发送的请求标识；用户、工作区和原生成员身份由 Host 核验。 */
@@ -134,6 +135,7 @@ export type RoomSkillOption = {
 };
 
 export type RoomQuery =
+  | { type: 'dashboard' }
   | { type: 'room' | 'timeline' | 'models' | 'skills' | 'presets' }
   | { type: 'approvals'; filter?: RoomApprovalFilter }
   | { type: 'report'; reportId: string }
@@ -153,7 +155,7 @@ export type RoomHostRequest = { roomId: string } & (
   | { operation: 'changes'; cursor?: RoomChangeCursor }
 );
 
-export type RoomQueryValue = RoomReadView | readonly RoomTimelineEventView[] | readonly RoomApprovalView[] |
+export type RoomQueryValue = RoomReadView | RoomDashboardEntry[] | readonly RoomTimelineEventView[] | readonly RoomApprovalView[] |
   RoomReportDetailView | JsonValue;
 
 /** 成功和业务失败使用同一传输形状，错误保留原业务代码。 */

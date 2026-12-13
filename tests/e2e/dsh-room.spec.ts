@@ -227,18 +227,28 @@ class DshWeb {
 function room(page: Page): Locator { return page.getByTestId('multiagent-room'); }
 function openButton(page: Page): Locator { return page.getByTestId('multiagent-room-open').first(); }
 
-async function openCreate(page: Page, web: DshWeb) {
-  await page.goto(web.url);
-  const welcome = page.getByRole('dialog', { name: '预览版说明', exact: true });
-  await welcome.getByRole('button', { name: '继续', exact: true }).click();
+async function openCreate(page: Page, web: DshWeb, additional = false) {
+  if (additional) {
+    await page.getByRole('button', { name: '新建会话', exact: true }).first().click();
+  } else {
+    await page.goto(web.url);
+    const welcome = page.getByRole('dialog', { name: '预览版说明', exact: true });
+    await welcome.getByRole('button', { name: '继续', exact: true }).click();
+  }
   await expect(page.getByRole('treeitem', { name: '新会话', exact: true })).toBeVisible();
   const preset = page.getByTitle('选择新任务使用的 Agent 预设');
   await expect(preset).toBeEnabled();
   await preset.click();
   await page.getByRole('menuitem', { name: /^多智能体房间/ }).click();
   await expect(openButton(page)).toBeVisible();
-  await openButton(page).click();
+  if (additional) {
+    const composer = page.getByRole('textbox', { name: /描述你想要构建/ });
+    await composer.fill('E2E_LOBBY_SESSION');
+    await composer.press('Enter');
+    await expect.poll(() => web.requests.some(request => input(request) === 'E2E_LOBBY_SESSION')).toBe(true);
+  }
   const form = page.getByTestId('multiagent-room-create');
+  if (!await form.isVisible()) await openButton(page).click();
   await expect(form).toBeVisible();
   return form;
 }
@@ -257,8 +267,8 @@ async function queryRoom(page: Page, roomId: string): Promise<RoomReadView> {
   return host(page, { operation: 'query', roomId, query: { type: 'room' } });
 }
 
-async function createRoom(page: Page, web: DshWeb, title: string, mode: Mode, options: { budget?: number; autonomous?: boolean } = {}) {
-  const form = await openCreate(page, web);
+async function createRoom(page: Page, web: DshWeb, title: string, mode: Mode, options: { budget?: number; autonomous?: boolean; additional?: boolean } = {}) {
+  const form = await openCreate(page, web, options.additional);
   await form.getByLabel('协作模式').selectOption(mode);
   await form.getByLabel('房间名称').fill(title);
   await form.getByLabel('房间总预算').fill(String(options.budget ?? 1_000_000));
@@ -535,6 +545,11 @@ test('delivers a roundtable mention and preserves the broadcast text', async ({ 
 
 test('runs a supervisor plan and gates the handoff between resident members', async ({ page, dsh }) => {
   const id = await createRoom(page, dsh, '发布验收：主管专员', 'supervisor');
+  await sendRoom(page, 'E2E_SUPERVISOR_SESSION');
+  await expect.poll(() => dsh.requests.some(request => input(request) === 'E2E_SUPERVISOR_SESSION')).toBe(true);
+  const lobbyId = await createRoom(page, dsh, '发布验收：大厅入口', 'roundtable', { additional: true });
+  expect(lobbyId).not.toBe(id);
+  await reopenRoom(page, '发布验收：主管专员');
   const first = await addMember(page, id, '准备专员', 'E2E_PREP_MEMBER');
   const second = await addMember(page, id, '接收专员', 'E2E_NEXT_MEMBER');
   let submitted = false;
@@ -559,7 +574,17 @@ test('runs a supervisor plan and gates the handoff between resident members', as
   };
   try {
     await sendRoom(page, supervisorPrompt);
-    const panel = await drawer(page, '审批');
+    await expect.poll(async () => (await queryRoom(page, id)).pendingApprovalCount).toBe(1);
+    await room(page).getByRole('button', { name: '房间大厅' }).click();
+    await room(page).getByRole('button', { name: /发布验收：大厅入口.*自由圆桌/ }).click();
+    await expect(room(page).getByRole('heading', { name: '发布验收：大厅入口' })).toBeVisible();
+    await room(page).getByRole('button', { name: '房间大厅' }).click();
+    const hall = room(page).getByRole('region', { name: '跨房间仪表盘' });
+    await expect(hall.getByRole('button', { name: '全部阶段 2' })).toBeVisible();
+    await hall.getByRole('button', { name: /发布验收：主管专员.*计划审批/ }).click();
+    await expect(room(page).getByRole('heading', { name: '发布验收：主管专员' })).toBeVisible();
+    await expect(room(page).locator('[data-approval-id]')).toBeFocused();
+    const panel = room(page).getByRole('tabpanel');
     const plan = panel.locator('.room-drawer-card').filter({ hasText: 'E2E 完整交接计划' });
     await expect(plan.getByText(approvalTask)).toBeVisible();
     expect((await queryRoom(page, id)).runs.flatMap(run => run.tasks)).toHaveLength(0);

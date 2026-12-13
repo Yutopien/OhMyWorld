@@ -4,6 +4,9 @@ import type {
   RoomRecoveryRunView, RoomReportDetailView, RoomReportView, RoomRunDetailView, RoomTaskDetailView, RoomTaskTreeView,
   RoomTimelineEventView, RoomTrajectoryRef,
 } from '../contracts/room-views';
+import { roomPhase } from '../contracts/room-dashboard';
+import type { RoomDashboardEntry } from '../contracts/room-dashboard';
+import { totalTokens } from '../domain/BudgetMonitor';
 import type { LedgerReader, LedgerTableName } from '../storage';
 import { tableSchemas } from '../types';
 import type {
@@ -52,6 +55,8 @@ const closedExecutions: ReadonlySet<TaskRecord['status']> = new Set(['completed'
 const resumableReasons = new Set(['startup_check_pending', 'interrupted_turn_open', 'missing_result', 'checkpoint_lag', 'unknown']);
 
 function byCreated(a: { createdAt: number }, b: { createdAt: number }): number { return a.createdAt - b.createdAt; }
+function runOrder(a: RunRecord, b: RunRecord): number { return b.updatedAt - a.updatedAt || a.runId.localeCompare(b.runId); }
+function approvalOrder(a: ApprovalRecord, b: ApprovalRecord): number { return byCreated(a, b) || a.approvalId.localeCompare(b.approvalId); }
 
 /** 全部账本读取在同一同步时段完成，之后才等待原生读取。 */
 function snapshotRoom(ledger: LedgerReader, roomId: string) {
@@ -336,7 +341,7 @@ function stepOrder(steps: NonNullable<RoomRunDetailView['pipelineSteps']>): NonN
 }
 
 function projectRuns(data: RoomSnapshot, executions: readonly Execution[], members: ReadonlyMap<string, RoomMemberView>): RoomRunDetailView[] {
-  return [...data.runs].sort((a, b) => b.updatedAt - a.updatedAt || a.runId.localeCompare(b.runId)).map(run => {
+  return [...data.runs].sort(runOrder).map(run => {
     const tasks: RoomTaskDetailView[] = [];
     const pipelineSteps: NonNullable<RoomRunDetailView['pipelineSteps']>[number][] = [];
     const pipelineRun = data.pipelineRuns.find(row => row.runId === run.runId);
@@ -372,7 +377,7 @@ function projectApprovals(data: RoomSnapshot, executions: readonly Execution[], 
 ): RoomApprovalView[] {
   const plans = new Map(data.plans.map(plan => [plan.planId, plan]));
   return data.approvals.filter(card => approvalMatches(card, filter))
-    .sort((a, b) => byCreated(a, b) || a.approvalId.localeCompare(b.approvalId)).map(card => {
+    .sort(approvalOrder).map(card => {
       if (card.gateType === 'plan_approval') {
         const plan = plans.get(card.subjectId);
         if (plan?.runId !== card.runId) return card;
@@ -560,6 +565,48 @@ async function projectRecovery(data: RoomSnapshot, executions: readonly Executio
 /** 只读投影，调用方在进入这里之前核验用户和房间归属。 */
 export class RoomReadModels {
   constructor(private readonly options: RoomReadModelsOptions) {}
+
+  /** 仅扫描名单、运行与审批表各一次，按已授权的房间聚合。 */
+  async dashboard(rooms: readonly RoomRecord[]): Promise<RoomDashboardEntry[]> {
+    const { ledger, readActivity, roundtableWaiting } = this.options;
+    const groups = new Map(rooms.map(room => [room.roomId, {
+      room, roster: new Array<AgentRecord>(), runs: new Array<RunRecord>(), approvals: new Array<ApprovalRecord>(),
+    }]));
+    const runRooms = new Map<string, string>();
+    for (const run of ledger.list('runs')) {
+      const group = groups.get(run.roomId);
+      if (!group) continue;
+      group.runs.push(run);
+      runRooms.set(run.runId, run.roomId);
+    }
+    for (const agent of ledger.list('agents')) {
+      if (visibleRoster(agent)) groups.get(agent.roomId)?.roster.push(agent);
+    }
+    for (const card of ledger.list('approvals')) {
+      if (card.status === 'pending' && runRooms.get(card.runId) === card.roomId) groups.get(card.roomId)?.approvals.push(card);
+    }
+    const entries: RoomDashboardEntry[] = [];
+    for (const { room, roster, runs, approvals } of groups.values()) {
+      const { roomId, title, mode, status, tokenUsage } = room;
+      const waiting = mode === 'roundtable' && status === 'active' && !!roundtableWaiting?.(roomId);
+      const members: { activity: AgentActivity }[] = [];
+      if (mode === 'roundtable' && status === 'active' && !waiting) {
+        for (const member of roster) {
+          if (member.status !== 'active') continue;
+          const sample = await readActivity?.(member);
+          const activity = typeof sample === 'string' ? sample : sample?.activity;
+          if (activity) members.push({ activity });
+          if (activity === 'running') break;
+        }
+      }
+      const phase = roomPhase({ mode, status, runs: runs.sort(runOrder), members, roundtableWaiting: waiting });
+      entries.push({ roomId, title, mode, status, phase, memberCount: roster.length,
+        tokens: tokenUsage === undefined ? null : totalTokens(tokenUsage),
+        approvals: approvals.sort(approvalOrder).map(({ approvalId, gateType, createdAt }) => ({ approvalId, kind: gateType, createdAt })),
+      });
+    }
+    return entries;
+  }
 
   async getRoom(roomId: string): Promise<RoomReadView | undefined> {
     const data = snapshotRoom(this.options.ledger, roomId);

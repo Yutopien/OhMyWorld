@@ -11,6 +11,7 @@ import { TaskBoardTab } from './TaskBoardTab';
 
 export interface RoomDrawerProps {
   room: RoomReadView;
+  initialApproval?: string | undefined;
   client: RoomClient;
   readOnly: boolean;
   openAgent: (agentId: string) => void;
@@ -24,7 +25,7 @@ export function RoomDrawer(props: RoomDrawerProps) {
 }
 
 function RoomDrawerContent(props: RoomDrawerProps) {
-  const [tab, setTab] = useState<DrawerTab>('members');
+  const [tab, setTab] = useState<DrawerTab>(props.initialApproval ? 'approvals' : 'members');
   const [focusedExecution, setFocusedExecution] = useState<{ ref: RoomExecutionRef; history: boolean }>();
   const id = useId();
   const t = useRoomText();

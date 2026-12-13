@@ -7,6 +7,7 @@ import type {
 import type { JsonValue } from '../src/types';
 
 type QueryResult<Query extends RoomQuery> = Query extends { type: 'room' } ? RoomReadView :
+  Query extends { type: 'dashboard' } ? readonly import('../src/contracts').RoomDashboardEntry[] :
   Query extends { type: 'timeline' } ? readonly RoomTimelineEventView[] :
   Query extends { type: 'approvals' } ? readonly RoomApprovalView[] :
   Query extends { type: 'report' } ? RoomReportDetailView :

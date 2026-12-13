@@ -1,5 +1,5 @@
 /** @jsxRuntime automatic */
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { RoomApprovalView, RoomExecutionRef, RoomPlanView } from '../../src/contracts';
 import type { JsonObject } from '../../src/types';
 import { useRoomText } from '../room-client';
@@ -21,7 +21,16 @@ export function ApprovalsTab(props: ApprovalProps) {
   const pending = sorted.filter(card => card.status === 'pending' || materializing(card));
   const failed = sorted.filter(card => card.plan?.canRetryMaterialization);
   const history = sorted.filter(card => card.status !== 'pending' && !materializing(card) && !card.plan?.canRetryMaterialization).reverse();
-  return <section className="room-drawer-approvals">
+  const list = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (!props.initialApproval) return;
+    const card = Array.from(list.current?.querySelectorAll<HTMLElement>('[data-approval-id]') ?? [])
+      .find(node => node.dataset.approvalId === props.initialApproval && !node.closest('details'));
+    card?.focus();
+  }, [props.initialApproval]);
+  return <section ref={list} className="room-drawer-approvals">
+    {props.initialApproval && !pending.some(item => item.approvalId === props.initialApproval) &&
+      <p role="status">{t('所选审批已不在待审批队列中')}</p>}
     <h4>{t('待审批')} {props.room.pendingApprovalCount}</h4>
     {pending.length ? pending.map(card => <ApprovalCard key={card.approvalId} {...props} card={card} />) : <p>{t('暂无待审批')}</p>}
     {failed.length > 0 && <h4>{t('待重试的计划')}</h4>}
@@ -50,7 +59,7 @@ function ApprovalCard({ card, ...props }: ApprovalProps & { card: RoomApprovalVi
     <p role="status">{t('正在创建任务')} · {t('计划版本')} {card.plan.planVersion}</p>
   </article>;
 
-  return <article className="room-drawer-card" data-approval-id={card.approvalId}>
+  return <article className="room-drawer-card" tabIndex={-1} data-approval-id={card.approvalId}>
     <h5>{t(isPlan ? '计划审批' : '节点交接审批')}</h5>
     <p>{t(approvalStatuses[card.status])} · {new Date(card.createdAt).toLocaleString()}</p>
     {card.plan && <PlanContent plan={card.plan} {...props} />}

@@ -106,7 +106,7 @@ const actionSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('startPipeline'), pipelineId: id, params: jsonObject.optional() }),
 ]);
 const querySchema = z.discriminatedUnion('type', [
-  z.strictObject({ type: z.enum(['room', 'timeline', 'models', 'skills', 'presets']) }),
+  z.strictObject({ type: z.enum(['room', 'dashboard', 'timeline', 'models', 'skills', 'presets']) }),
   z.strictObject({ type: z.literal('approvals'), filter: z.strictObject({ runId: id.optional(),
     subjectType: z.enum(['task', 'pipeline_step']).optional(), subjectId: id.optional(), agentId: id.optional(), attempt: count.optional(),
   }).optional() }),
@@ -205,6 +205,32 @@ export class RoomEndpoints {
     }
   }
 
+  private async dashboard(user: RoomHostUser, current: RoomHostSession) {
+    const rooms = this.options.ledger.list('rooms');
+    const pending = rooms.values();
+    const workspaces = new Map([[current.sessionId, current.workspace]]);
+    // 共用迭代器限制并发，当前根会话已由 handle 以 read 权限核验。
+    await Promise.all(Array.from({ length: Math.min(4, rooms.length) }, async () => {
+      for (const { roomId } of pending) {
+        if (roomId === current.sessionId) continue;
+        try {
+          const session = await this.options.resolveSession(user, roomId, 'read');
+          if (session?.sessionId === roomId) workspaces.set(roomId, session.workspace);
+        } catch {
+          // 单个根会话不可读时不暴露其存在，也不影响其他房间。
+        }
+      }
+    }));
+    const authorized = rooms.flatMap(({ roomId }) => {
+      const workspace = workspaces.get(roomId);
+      if (workspace === undefined) return [];
+      const room = this.options.ledger.get('rooms', roomId);
+      const expected = room?.configSnapshot.workingDirectory;
+      return room && (expected === undefined || expected === workspace) ? [room] : [];
+    });
+    return this.options.views.dashboard(authorized);
+  }
+
   private async execute(user: RoomHostUser, session: RoomHostSession, room: RoomRecord | undefined, request: RoomHostRequest) {
     const { roomId } = request;
     const { views, operations, setup, templates, recovery } = this.options;
@@ -216,6 +242,7 @@ export class RoomEndpoints {
       const query = request.query;
       switch (query.type) {
         case 'room': return views.getRoom(roomId);
+        case 'dashboard': return this.dashboard(user, session);
         case 'timeline': return views.listTimeline(roomId);
         case 'approvals':
           if (query.filter?.runId !== undefined) this.checkRun(roomId, query.filter.runId);

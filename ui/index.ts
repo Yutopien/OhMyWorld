@@ -1,4 +1,4 @@
-import { createElement, useMemo, useSyncExternalStore } from 'react';
+import { createElement, useEffect, useMemo, useSyncExternalStore } from 'react';
 import type { ComponentType, ReactNode } from 'react';
 import zh from '../locale/zh.json';
 import en from '../locale/en.json';
@@ -114,6 +114,13 @@ export function apply(ctx: ClientContext): void {
   }
   const openTrajectory = (ref: RoomTrajectoryRef) => ctx.uiWorkspace.openSession(ref.sessionId);
 
+  let destination: { roomId: string; approvalId: string } | undefined;
+  function openRoom(roomId: string, approvalId?: string) {
+    destination = approvalId ? { roomId, approvalId } : undefined;
+    ctx.uiWorkspace.openSession(roomId);
+    ctx.sidebarRight.openTab(tabKind);
+  }
+
   function OpenRoom(props: SessionSlot) {
     if (!isRoomPreset(props)) return null;
     return createElement('button', { type: 'button', onClick: () => ctx.sidebarRight.openTab(tabKind),
@@ -126,6 +133,11 @@ export function apply(ctx: ClientContext): void {
     surface: 'sidebar' | 'roundtable';
   }) {
     const client = useMemo(() => new RoomClient(sessionId), [sessionId]);
+    const initialApproval = useMemo(() => surface === 'sidebar' && destination?.roomId === sessionId
+      ? destination.approvalId : undefined, [sessionId, surface]);
+    useEffect(() => {
+      if (initialApproval && destination?.approvalId === initialApproval) destination = undefined;
+    }, [initialApproval]);
     const models = useMemo(() => ctx.modelDirectories?.directoryFor(sessionId).store ?? emptyNativeModels, [sessionId]);
     const { current } = useSyncExternalStore(models.subscribe, models.getSnapshot, models.getSnapshot);
     const openArtifact = (ref: string) => {
@@ -139,7 +151,7 @@ export function apply(ctx: ClientContext): void {
     // 这个根作用域的公开工厂使用原生聊天共用的 MarkdownText。
     const renderMessage = (text: string) => renderFactorySlot('conversation.chat.reasoning.content', { text, running: false });
     return localized(t, createElement(RoomArtifactPreview.Provider, { value: openArtifact },
-      createElement(RoomView, { client, openTrajectory, nativeModel: current, surface, renderMessage })));
+      createElement(RoomView, { client, openTrajectory, openRoom, initialApproval, nativeModel: current, surface, renderMessage })));
   }
 
   function RoomSidebar({ sessionId, t, renderFactorySlot }: SessionSlot) {
