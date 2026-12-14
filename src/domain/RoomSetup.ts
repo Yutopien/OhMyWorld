@@ -13,6 +13,7 @@ import { roomSchema, validDebateNames } from '../types/rooms';
 import type { RoomConfigSnapshot, RoomRecord } from '../types/rooms';
 import { dictionary, jsonObject, nonblank, oneOf, shape } from '../types/schema';
 import { validateRepository } from './GitWorktrees';
+import { promptAuditDetail, promptVersion, revisePrompt } from './prompt-history';
 import type { MemberActor, ResolvedMemberRole } from './MemberManager';
 import { orderOrganization, requireTemplateUser, validatePipelineConfiguration, validateTemplateTools } from './TemplateCatalog';
 import type {
@@ -339,7 +340,7 @@ export class RoomSetup {
     };
   }
 
-  async reselect(roomId: string, workspace: string, selection: TemplateSelection): Promise<RoomSetupResult> {
+  async reselect(roomId: string, workspace: string, selection: TemplateSelection, actorId = 'user'): Promise<RoomSetupResult> {
     const current = requireWritableRoom(this.options.ledger, roomId, workspace);
     if (current.mode === 'debate') invalid('辩论房间不能重选模板');
     if (!isSelection(selection) || (!selection.organizationTemplateId && !selection.pipelineTemplateId && !selection.reportingStyle)) {
@@ -348,14 +349,14 @@ export class RoomSetup {
     selection = structuredClone(selection);
     if (selection.pipelineTemplateId && current.mode !== 'pipeline') invalid('只有流水线房间可选用流水线模板');
     if (selection.reportingStyle && current.mode !== 'supervisor') invalid('只有主管-专员模式可切换主管汇报样板');
+    const liveRoot = selection.reportingStyle === undefined ? undefined : this.options.ledger.list('agents').find(member =>
+      isResident(member, roomId) && member.parentAgentId === undefined && member.sessionId === roomId && member.status === 'active');
+    if (selection.reportingStyle !== undefined && !liveRoot) invalid('房间中缺少可用的主管');
     const members = selection.organizationTemplateId === undefined ? undefined
       : await this.organization(workspace, selection.organizationTemplateId);
     const definition = selection.pipelineTemplateId === undefined ? undefined
       : await this.populatePipeline(workspace, await this.pipelineTemplate(workspace, selection.pipelineTemplateId));
     const bindings = this.bindingInput(selection);
-    const liveRoot = selection.reportingStyle === undefined ? undefined : this.options.ledger.list('agents').find(member =>
-      isResident(member, roomId) && member.parentAgentId === undefined && member.sessionId === roomId && member.status === 'active');
-    if (selection.reportingStyle !== undefined && !liveRoot) invalid('房间中缺少可用的主管');
     const selectedMembers: SnapshotMember[] | undefined = members ?? current.configSnapshot.members ?? (liveRoot ? [{
       localId: 'root', name: liveRoot.name, role: liveRoot.role, promptProfile: liveRoot.promptProfile,
     }] : undefined);
@@ -387,10 +388,19 @@ export class RoomSetup {
       const pipeline = definition === undefined ? undefined : this.bindPipeline(roomId, this.newId('pipeline'), definition, records, bindings);
       if (liveRoot && reportingPrompt !== undefined) {
         const root = records.get(liveRoot.agentId);
-        if (!root || root.parentAgentId !== undefined || !isDeepStrictEqual(root.promptProfile, liveRoot.promptProfile)) {
+        if (!root || root.parentAgentId !== undefined || promptVersion(root) !== promptVersion(liveRoot) ||
+          !isDeepStrictEqual(root.promptProfile, liveRoot.promptProfile)) {
           throw new RoomSetupError('room/config-conflict', '主管提示词已改变，请重新选择汇报样板');
         }
-        tx.put('agents', { ...root, promptProfile: { ...root.promptProfile, rolePrompt: reportingPrompt } });
+        const createdAt = this.now();
+        const updated = revisePrompt(root, { ...root.promptProfile, rolePrompt: reportingPrompt }, createdAt);
+        if (promptVersion(updated) !== promptVersion(root)) {
+          tx.put('agents', updated);
+          tx.put('audit', {
+            auditId: randomUUID(), roomId, actorId, action: 'update', targetType: 'agent', targetId: root.agentId,
+            detail: { policy: 'next-turn', source: 'reportingStyle', ...promptAuditDetail(root, updated) }, createdAt,
+          }, 'missing');
+        }
       }
       const copiedMembers = definition && pipeline && members === undefined ? selectedMembers?.map(member => {
         const node = definition.nodes.find(candidate => records.get(pipeline.agentBindings[candidate.nodeId] ?? '')?.name === member.name);

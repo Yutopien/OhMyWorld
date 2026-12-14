@@ -4,7 +4,7 @@ const MODE = { name: 'multiagent.l1.mode', order: 10 };
 const ROLE = { name: 'multiagent.l2.role', order: 20 };
 const TASK = { name: 'multiagent.l3.task', order: 100 };
 
-const PLATFORM_TEXT = '遵守房间工具权限与工作区边界。使用房间业务工具协作，如实记录结果和产物。';
+export const PLATFORM_TEXT = '遵守房间工具权限与工作区边界。使用房间业务工具协作，如实记录结果和产物。';
 
 interface PromptContribution {
   name: string;

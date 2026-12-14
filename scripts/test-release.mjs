@@ -10,6 +10,7 @@ const manifest = readJson(join(project, 'package.json'));
 const targetVersion = manifest.dependencies['@deepseek-ai/dsh-storage-domain'];
 const scenarios = [
   'creates a room from the native preset and opens it from native navigation',
+  'replays a native turn without tools and restores an L2 version after restart',
   'delivers a roundtable mention and preserves the broadcast text',
   'runs a supervisor plan and gates the handoff between resident members',
   'runs an A to B pipeline with a verified manifest and artifact files',

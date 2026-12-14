@@ -1,6 +1,8 @@
 import { commitTree, inspectTree, mergeTree } from '../domain/GitWorktrees';
 import { verifyArtifact } from '../domain/ArtifactRegistry';
 import { randomUUID } from 'node:crypto';
+import { promptHistory } from '../domain/prompt-history';
+import type { PromptExperiment } from '../application/prompt-experiment';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { z } from 'zod';
 import { ROOM_HOST_PATH } from '../contracts';
@@ -92,7 +94,11 @@ const actionSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('removeMember'), agentId: id, mode: z.enum(['terminate', 'reassign']),
     reassignToAgentId: id.optional(),
   }).refine(value => (value.mode === 'reassign') === (value.reassignToAgentId !== undefined)),
+  z.strictObject({ type: z.literal('experiment'), agentId: id, stepId: id, expectedPromptVersion: count,
+    prompts: z.array(text).min(1).max(2).refine(values => values[0]?.trim() !== values[1]?.trim()),
+  }),
   z.strictObject({ type: z.literal('configureMember'), agentId: id, input: z.strictObject({
+    expectedPromptVersion: count.optional(), restorePromptVersion: count.optional(),
     ...role, model: model.optional(), budget: budget.nullable().optional(), tools: tools.optional(), skills: stringList.optional(),
   }) }),
   z.strictObject({ type: z.literal('exitGate'), agentId: id, exitGate }),
@@ -132,6 +138,7 @@ const querySchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('treeMembers') }),
   z.strictObject({ type: z.literal('inspectTree'), agentId: id }),
   z.strictObject({ type: z.literal('memberSettings'), agentId: id }),
+  z.strictObject({ type: z.literal('experimentSteps'), agentId: id }),
 ]);
 const requestSchema = z.discriminatedUnion('operation', [
   z.strictObject({ roomId: id, operation: z.literal('query'), query: querySchema }),
@@ -149,6 +156,7 @@ export interface RoomHostSession {
   title?: string;
 }
 export interface RoomHostPorts {
+  experiment?: Pick<PromptExperiment, 'steps' | 'run'>;
   isAgentBusy?(agentId: string): boolean;
   resolveSession(user: RoomHostUser, roomId: string, access: 'read' | 'write' | 'create'): Promise<RoomHostSession | undefined>;
   listModels?(): readonly { provider: string; model: string; label?: string }[] | Promise<readonly { provider: string; model: string; label?: string }[]>;
@@ -297,12 +305,17 @@ export class RoomEndpoints {
         case 'presets': return await this.options.listPresets?.() ?? [];
         case 'models': return await this.options.listModels?.() ?? [];
         case 'skills': return this.skills(session, room);
+        case 'experimentSteps': {
+          const member = this.member(roomId, query.agentId);
+          if (room?.status !== 'active' || room.mode === 'debate' || !this.options.experiment) forbidden();
+          return { steps: await this.options.experiment.steps(member) };
+        }
         case 'memberSettings': {
           const member = this.member(roomId, query.agentId);
           const { provider, model, reasoningEffort, maxTokens, tools, skills, promptProfile, budget, exitGate } = member;
           return { provider, model, reasoningEffort, maxTokens, tools, skills, promptProfile, budget, exitGate,
             ...(member.presetId && { presetId: member.presetId, pluginTemplateId: member.pluginTemplateId }),
-            prompt: await this.options.previewPrompt?.(member) ?? [],
+            promptHistory: promptHistory(member), prompt: await this.options.previewPrompt?.(member) ?? [],
           };
         }
       }
@@ -376,8 +389,11 @@ export class RoomEndpoints {
       case 'stopForBudget': return operations.stopFromBudget(this.budgetTarget(roomId, action), userId);
       case 'raiseBudget': return operations.raiseBudget(this.budgetTarget(roomId, action), userId, action.limit);
       case 'recover': return recovery.act({ roomId, runId: action.runId }, { source: 'user', userId }, action.action);
+      case 'experiment':
+        if (!this.options.experiment) forbidden();
+        return this.options.experiment.run(this.member(roomId, action.agentId), userId, action);
       case 'reselectTemplates': {
-        const result = await setup.reselect(roomId, session.workspace, action.selection);
+        const result = await setup.reselect(roomId, session.workspace, action.selection, userId);
         await this.options.afterReselect?.(roomId);
         return result;
       }

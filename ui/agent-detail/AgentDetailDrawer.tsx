@@ -8,11 +8,13 @@ import { NodeExitGate } from '../room-drawer/NodeGraphTab';
 import { AgentTrajectory } from './AgentTrajectory';
 import { ModelSettings } from './ModelSettings';
 import { PromptEditor } from './PromptEditor';
+import { PromptLab, type PromptVersion } from './PromptLab';
 import type { PromptLayer } from './PromptEditor';
 import { ToolSettings } from './ToolSettings';
 
 interface MemberSettings extends Pick<AgentRecord, 'provider' | 'model' | 'reasoningEffort' | 'maxTokens' | 'tools' | 'skills' | 'promptProfile' | 'budget'> {
   prompt: PromptLayer[];
+  promptHistory?: PromptVersion[];
   presetId?: string;
   pluginTemplateId?: string;
 }
@@ -76,22 +78,26 @@ function AgentDetail({ room, member, gate, client, readOnly, openTrajectory }: A
     return () => { active = false; };
   }, [client, agentId, refresh, room.lastEventSeq, member.status, t]);
 
-  async function apply(action: RoomAction): Promise<boolean> {
+  async function execute(work: () => Promise<unknown>, report: (message: string) => void = setError): Promise<boolean> {
     if (readOnly || busy.current) return false;
     busy.current = true;
     setPending(true);
     setError('');
     try {
-      await client.action(action);
-      setRefresh(version => version + 1);
+      await work();
       return true;
     } catch (reason) {
-      setError(roomErrorText(reason));
+      report(roomErrorText(reason, t));
       return false;
     } finally {
+      setRefresh(version => version + 1);
       busy.current = false;
       setPending(false);
     }
+  }
+
+  function apply(action: RoomAction) {
+    return execute(() => client.action(action));
   }
 
   function save(input: MemberConfigSettings): Promise<boolean> {
@@ -128,7 +134,12 @@ function AgentDetail({ room, member, gate, client, readOnly, openTrajectory }: A
     {settingsError && <p role="alert">{settingsError} <button type="button" onClick={() => setRefresh(version => version + 1)}>{t('重试')}</button></p>}
     {!settings && !settingsError && <p role="status">{t('正在读取成员设置')}</p>}
     {settings && <>
-      <PromptEditor prompt={settings.prompt} rolePrompt={settings.promptProfile.rolePrompt} readOnly={readOnly} disabled={pending} save={save} />
+      {!readOnly && room.status === 'active' && member.lifecycle === 'resident' &&
+        <PromptLab agentId={agentId} client={client} execute={execute} pending={pending} disabled={pending || !!settingsError}
+          provider={settings.provider} model={settings.model} history={settings.promptHistory?.length ? settings.promptHistory :
+            [{ version: 1, rolePrompt: settings.promptProfile.rolePrompt ?? settings.prompt.find(item => item.layer === 'L2')?.text ?? '' }]} />}
+      <PromptEditor prompt={settings.prompt} rolePrompt={settings.promptProfile.rolePrompt} version={settings.promptHistory?.at(-1)?.version ?? 1}
+        readOnly={readOnly} disabled={pending || !!settingsError} save={save} />
       <ModelSettings current={settings} client={client} nativeRoot={nativeRoot} readOnly={readOnly} disabled={pending} save={save} />
       <ToolSettings client={client} tools={settings.tools} skills={settings.skills} budget={settings.budget} budgetLimit={room.budget.limit}
         isRoot={nativeRoot} idle={member.activity === 'idle'} readOnly={readOnly} disabled={pending} save={save} />

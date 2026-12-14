@@ -396,6 +396,65 @@ async function reopenRoom(page: Page, title: string) {
   await expect(room(page).getByRole('heading', { name: title, exact: true })).toBeVisible();
 }
 
+test('replays a native turn without tools and restores an L2 version after restart', async ({ page, dsh }) => {
+  const title = '发布验收：提示词实验台';
+  const id = await createRoom(page, dsh, title, 'supervisor');
+  const member = await addMember(page, id, '实验专员', '原始角色');
+  await sendRoom(page, 'E2E_LAB_ROOT_PRIVATE');
+  await expect.poll(() => dsh.requests.some(request => input(request) === 'E2E_LAB_ROOT_PRIVATE')).toBe(true);
+  const agentId = member.agentId;
+  const message = 'E2E_LAB_SOURCE';
+  const steps = () => host<{ steps: { text: string }[] }>(page, { operation: 'query', roomId: id, query: { type: 'experimentSteps', agentId } });
+  await host(page, { operation: 'action', roomId: id, action: { type: 'chat', agentId, text: message } });
+  await expect.poll(async () => (await steps()).steps.map(step => step.text)).toEqual([message]);
+  const panel = await drawer(page, '成员');
+  await panel.getByRole('button', { name: member.name, exact: true }).click();
+  const detail = page.locator('.rm-agent-detail');
+  await detail.getByLabel('编辑 L2 角色提示词').fill('更新角色');
+  await detail.getByRole('button', { name: '保存角色提示词' }).click();
+  await detail.getByRole('button', { name: '提示词实验台' }).click();
+  await expect(detail).toContainText('当前版本 v2');
+  await expect(detail.getByLabel('输入预览')).toHaveText(message);
+  const usage = async () => Object.values((await queryRoom(page, id)).tokenUsage ?? {}).reduce<number>((sum, n) => sum + Number(n), 0);
+  await expect.poll(usage).toBeGreaterThanOrEqual(56);
+  const before = await usage();
+  const calls: ModelRequest[] = [];
+  dsh.script = request => {
+    calls.push(request);
+    return { text: request.messages.map(text).join('').includes('实验乙') ? '乙版结果' : '甲版结果' };
+  };
+  await detail.getByRole('textbox', { name: '提示词 A', exact: true }).fill('实验甲');
+  await detail.getByRole('button', { name: '单步重跑' }).click();
+  await expect(detail.getByLabel('输出 A')).toHaveText('甲版结果');
+  await detail.getByRole('textbox', { name: '提示词 B', exact: true }).fill('实验乙');
+  await detail.getByRole('button', { name: 'A/B 对比' }).click();
+  await expect(detail.getByLabel('输出 A')).toHaveText('甲版结果');
+  await expect(detail.getByLabel('输出 B')).toHaveText('乙版结果');
+  expect(calls).toHaveLength(3);
+  for (const request of calls) {
+    expect(request.tools ?? []).toEqual([]);
+    expect(input(request)).toBe(message);
+    expect(request.messages.map(text).join('')).not.toContain('E2E_LAB_ROOT_PRIVATE');
+  }
+  expect(calls[1]?.messages).toEqual(calls[0]?.messages);
+  await expect.poll(usage).toBe(before + 84);
+  await dsh.stop();
+  await dsh.start();
+  await page.goto(dsh.url);
+  await reopenRoom(page, title);
+  expect(await usage()).toBe(before + 84);
+  expect((await steps()).steps.map(step => step.text)).toEqual([message]);
+  await (await drawer(page, '成员')).getByRole('button', { name: member.name, exact: true }).click();
+  await detail.getByRole('button', { name: '提示词实验台' }).click();
+  await detail.getByLabel('历史版本').selectOption('1');
+  await detail.getByRole('button', { name: '回滚到此版本' }).click();
+  await detail.getByRole('button', { name: '确认回滚' }).click();
+  await expect(detail).toContainText('当前版本 v3');
+  await expect(detail.getByLabel('编辑 L2 角色提示词')).toHaveValue('原始角色');
+  await host(page, { operation: 'action', roomId: id, action: { type: 'chat', agentId, text: 'E2E_LAB_NEXT' } });
+  await expect.poll(() => calls.find(request => input(request) === 'E2E_LAB_NEXT')?.messages.map(text).join('')).toContain('原始角色');
+});
+
 test(navigationScenario, async ({ page, dsh }) => {
   const title = '发布验收：原生导航';
   const skillName = 'room-release-skill';

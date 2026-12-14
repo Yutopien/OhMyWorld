@@ -16,16 +16,19 @@ export interface PromptLayer {
 interface PromptEditorProps {
   prompt: readonly PromptLayer[];
   rolePrompt: string | undefined;
+  version: number;
   disabled: boolean;
   readOnly: boolean;
   save: (input: MemberConfigSettings) => Promise<boolean>;
 }
 
-export function PromptEditor({ prompt, rolePrompt, disabled, readOnly, save }: PromptEditorProps) {
+export function PromptEditor({ prompt, rolePrompt, version, disabled, readOnly, save }: PromptEditorProps) {
   const t = useRoomText();
   const currentRole = rolePrompt ?? prompt.find(item => item.layer === 'L2')?.text ?? '';
-  const [draft, setDraft] = useState<string>();
-  const value = draft ?? currentRole;
+  const [draft, setDraft] = useState<{ text: string; version: number }>();
+  const value = draft?.text ?? currentRole;
+  const stale = draft !== undefined && draft.version !== version;
+  const canSave = !disabled && !stale && !!value.trim() && value !== currentRole;
   return <section>
     <h3>{t('分层提示词')}</h3>
     {layers.map(([layer, label]) => {
@@ -37,14 +40,17 @@ export function PromptEditor({ prompt, rolePrompt, disabled, readOnly, save }: P
     })}
     {!readOnly && <form onSubmit={async event => {
       event.preventDefault();
-      if (disabled || !value.trim() || value === currentRole) return;
-      if (await save({ rolePrompt: value })) setDraft(undefined);
+      if (canSave && await save({ rolePrompt: value, expectedPromptVersion: version })) setDraft(undefined);
     }}>
       <label>{t('编辑 L2 角色提示词')}
-        <textarea rows={6} value={value} onChange={event => setDraft(event.target.value)} disabled={disabled} required maxLength={65536} />
+        <textarea rows={6} value={value} onChange={event => setDraft({ text: event.target.value, version: draft?.version ?? version })}
+          disabled={disabled} required maxLength={65536} />
       </label>
       <p>{t('提示词修改从下一轮生效')}</p>
-      <button type="submit" disabled={disabled || !value.trim() || value === currentRole}>{t('保存角色提示词')}</button>
+      {stale && <p role="alert">{t('角色提示词已更新，请复制需要保留的草稿后再载入最新版本。')}
+        <button type="button" onClick={() => setDraft(undefined)}>{t('载入最新版本')}</button>
+      </p>}
+      <button type="submit" disabled={!canSave}>{t('保存角色提示词')}</button>
     </form>}
   </section>;
 }

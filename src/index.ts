@@ -1,4 +1,5 @@
 import { pipelineInputs } from './application/pipeline-inputs';
+import { PromptExperiment, experimentUsage } from './application/prompt-experiment';
 import { memberPresets } from './runtime/member-presets';
 import { createHash, randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
@@ -693,7 +694,7 @@ async function attachNativeRoom(ctx: HostContext, native: NativeRoomServices, le
     readRoomUsage(roomId) {
       // 审计只保存用量样本，模型的输入发言和输出快照都不落账。
       const samples = ledger.list('audit').flatMap(row => {
-        if (row.roomId !== roomId || row.action !== usageAction) return [];
+        if (row.roomId !== roomId || (row.action !== usageAction && row.action !== experimentUsage)) return [];
         const usage = providerUsageSchema.safeParse(row.detail);
         return usage.success ? [{ time: row.createdAt, usage: usage.data }] : [];
       });
@@ -751,7 +752,12 @@ async function attachNativeRoom(ctx: HostContext, native: NativeRoomServices, le
   });
   const detachSkills = source.on('skills/change', () => skillCatalog.invalidate());
   const ports = roomHostPorts(native, sdk, ledger, readers, persistence, skillCatalog);
-  const endpoints = new RoomEndpoints({ ...ports, listPresets, ledger, views, operations, setup, templates, recovery, onError,
+  const experimentLifetime = new AbortController();
+  ctx.effect(() => async () => experimentLifetime.abort());
+  const experiment = new PromptExperiment({ ledger, budget, modePrompt, signal: experimentLifetime.signal,
+    events: async id => (await readers.read(id))?.events ?? [], stream: request => native.llm.stream(request),
+  });
+  const endpoints = new RoomEndpoints({ ...ports, experiment, listPresets, ledger, views, operations, setup, templates, recovery, onError,
     isAgentBusy(agentId) {
       const agent = native.agents.get(agentId);
       return !!agent && (agent.status !== 'idle' || agent.inbox.nextTurn.length > 0 || agent.inbox.nextStep.length > 0);

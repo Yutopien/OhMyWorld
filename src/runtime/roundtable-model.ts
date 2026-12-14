@@ -15,6 +15,7 @@ export const providerUsageSchema = z.object({
 export interface RoundtableModelRequest {
   provider: string;
   model: string;
+  reasoningEffort?: string;
   system: string;
   messages: { role: 'user'; content: { type: 'text'; text: string }[] }[];
   signal: AbortSignal;
@@ -35,6 +36,15 @@ export async function generateRoundtableSummary(
   signal: AbortSignal,
   settle: (usage: ProviderUsageSample) => Promise<void>,
 ): Promise<string> {
+  return generateRoomText(stream, model, system, JSON.stringify(input), signal, settle, '摘要模型没有正常返回三栏内容');
+}
+
+/** 带外纯文本调用不绑定成员会话，也不提供工具。失败时仍结算已收到的用量。 */
+export async function generateRoomText(
+  stream: (request: RoundtableModelRequest) => AsyncIterable<unknown>,
+  model: ModelReference, system: string, input: string, signal: AbortSignal,
+  settle: (usage: ProviderUsageSample) => Promise<void>, failure: string,
+): Promise<string> {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(45_000)]);
   let usage: ProviderUsageSample | undefined;
   let stopped = false;
@@ -42,7 +52,7 @@ export async function generateRoundtableSummary(
   try {
     for await (const chunk of stream({
       provider: model.provider, model: model.model,
-      system, messages: [{ role: 'user', content: [{ type: 'text', text: JSON.stringify(input) }] }],
+      system, messages: [{ role: 'user', content: [{ type: 'text', text: input }] }],
       signal: deadline, maxTokens: model.maxTokens ?? 2048,
     })) {
       if (typeof chunk !== 'object' || chunk === null || !('type' in chunk)) continue;
@@ -60,7 +70,7 @@ export async function generateRoundtableSummary(
     }
     deadline.throwIfAborted();
     const result = text.join('\n').trim();
-    if (!stopped || !result) throw new Error('摘要模型没有正常返回三栏内容');
+    if (!stopped || !result) throw new Error(failure);
     return result;
   } finally {
     if (usage) await settle(usage);

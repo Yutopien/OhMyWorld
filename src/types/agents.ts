@@ -2,7 +2,7 @@ import {
   budget, budgetTrackingFields, exitGate, exitGateConfig, modelParameterFields, modelReferenceFields,
   promptProfile, tools,
 } from './configuration';
-import { boolean, defineTable, listOf, nonblank, oneOf, shape } from './schema';
+import { boolean, defineTable, listOf, nonblank, oneOf, positiveInteger, shape, text, timestamp } from './schema';
 import type { Infer } from './schema';
 import type { TaskRecord } from './tasks';
 
@@ -26,6 +26,9 @@ export const agentSchema = defineTable('agentId', shape({
   exitGate,
 }, {
   parentAgentId: nonblank,
+  promptHistory: listOf(shape({ version: positiveInteger, rolePrompt: text }, {
+    createdAt: timestamp, restoredFrom: positiveInteger,
+  })),
   presetId: nonblank,
   pluginTemplateId: nonblank,
   ...modelParameterFields,
@@ -35,6 +38,12 @@ export const agentSchema = defineTable('agentId', shape({
   ...budgetTrackingFields,
 }), agent => {
   if (agent.lifecycle === 'temporary' && agent.inRoster) return false;
+  const history = agent.promptHistory;
+  if (history) {
+    if (history.at(-1)?.rolePrompt !== (agent.promptProfile.rolePrompt ?? '')) return false;
+    if (history.some(({ version, restoredFrom, rolePrompt }, index) => version !== index + 1 ||
+      (restoredFrom !== undefined && (restoredFrom >= version || history[restoredFrom - 1]?.rolePrompt !== rolePrompt)))) return false;
+  }
   if (agent.presetId === undefined && agent.pluginTemplateId === undefined) return true;
   return agent.lifecycle === 'resident' && agent.parentAgentId !== undefined && agent.sessionId !== agent.roomId &&
     agent.presetId !== undefined && agent.pluginTemplateId !== undefined;

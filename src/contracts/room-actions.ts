@@ -47,6 +47,8 @@ export type MemberConfigSettings = Partial<Pick<AgentRecord, 'skills' | 'tools'>
   model?: ModelReference;
   roleTemplateId?: string;
   rolePrompt?: string;
+  expectedPromptVersion?: number;
+  restorePromptVersion?: number;
   budget?: BudgetConfig | null;
 };
 
@@ -108,6 +110,7 @@ export type RoomAction =
   | { type: 'createMember'; input: MemberCreateSettings }
   | ({ type: 'removeMember'; agentId: string } & ({ mode: 'terminate' } | { mode: 'reassign'; reassignToAgentId: string }))
   | { type: 'configureMember'; agentId: string; input: MemberConfigSettings }
+  | { type: 'experiment'; agentId: string; stepId: string; expectedPromptVersion: number; prompts: string[] }
   | { type: 'exitGate'; agentId: string; exitGate: 'none' | 'user' }
   | { type: 'approve' | 'reject'; runId: string; approvalId: string; comment?: string }
   | { type: 'retryPlanMaterialization'; runId: string; planId: string }
@@ -153,6 +156,7 @@ export type RoomQuery =
   | { type: 'exportTemplates'; selection?: TemplateKey }
   | { type: 'previewTemplateImport'; bundle: JsonObject }
   | { type: 'templates'; kind?: RoomTemplateKind }
+  | { type: 'experimentSteps'; agentId: string }
   | { type: 'memberSettings'; agentId: string };
 
 export interface RoomChangeCursor { generation: string; version: number }

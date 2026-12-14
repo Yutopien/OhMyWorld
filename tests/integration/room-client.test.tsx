@@ -920,7 +920,119 @@ describe('成员配置与模板库', () => {
     enter('编辑 L2 角色提示词', '新版角色');
     clickButton('保存角色提示词');
     await editor.findByText('新版角色', { selector: 'pre' });
-    expect(fixture.actions).toEqual([{ type: 'configureMember', agentId: worker.agentId, input: { rolePrompt: '新版角色' } }]);
+    expect(fixture.actions).toEqual([{ type: 'configureMember', agentId: worker.agentId, input: { rolePrompt: '新版角色', expectedPromptVersion: 1 } }]);
+  });
+
+  function labFixture() {
+    const history: { version: number; rolePrompt: string; restoredFrom?: number }[] = [
+      { version: 1, rolePrompt: '原版' }, { version: 2, rolePrompt: '现版' },
+    ];
+    const steps = vi.fn(() => ({ steps: [{ id: 's1', label: '第一步', text: '原始输入' },
+      { id: 's2', label: '第二步', text: '检查 artifact:2' }] }));
+    const fixture = settingsClient('room', query => {
+      if (query.type === 'models') return [{ provider: worker.provider, model: worker.model }];
+      if (query.type === 'experimentSteps') return steps();
+      return { provider: worker.provider, model: worker.model, tools: {}, skills: [], promptHistory: history,
+        promptProfile: { rolePrompt: history.at(-1)!.rolePrompt }, prompt: [] };
+    }, action => {
+      if (action.type === 'experiment') {
+        if (action.prompts[0] === '失败') throw new RoomClientError('room/conflict', '步骤已变化');
+        return { provider: 'host', model: 'actual', results: action.prompts.map(text => ({ text: `结果-${text}`, tokens: 17 })) };
+      }
+      if (action.type === 'configureMember' && action.input.restorePromptVersion === 1) {
+        history.push({ version: 3, rolePrompt: '原版', restoredFrom: 1 });
+      }
+    });
+    const panel = (view = room(), readOnly = false) => <AgentDetailDrawer room={view} agentId={worker.agentId}
+      client={fixture.client} readOnly={readOnly} onClose={vi.fn()} openTrajectory={vi.fn()} />;
+    return { ...fixture, panel, steps, history };
+  }
+
+  it('实验台按需读取输入，单步和 A/B 仅提交步骤标识和 L2，关闭清除结果', async () => {
+    const { panel, steps, actions } = labFixture();
+    render(panel());
+    const toggle = await screen.findByRole('button', { name: '提示词实验台' });
+    expect(steps).not.toHaveBeenCalled();
+    fireEvent.click(toggle);
+    expect((await screen.findByLabelText('输入预览')).textContent).toBe('原始输入');
+    enter('实验步骤', 's2');
+    expect(screen.getByLabelText('输入预览').textContent).toBe('检查 artifact:2');
+    clickButton('单步重跑');
+    expect(toggle.hasAttribute('disabled')).toBe(true);
+    expect((await screen.findByLabelText('输出 A')).textContent).toBe('结果-现版');
+    expect(screen.queryByLabelText('输出 B')).toBeNull();
+    enter('提示词 B', '现版');
+    expect(screen.getByText('请使用两版不同的提示词进行对比。')).toBeTruthy();
+    expect(screen.getByText('A/B 对比').hasAttribute('disabled')).toBe(true);
+    enter('历史版本', '1');
+    clickButton('将所选版本填入 B');
+    enter('提示词 A', '测试版');
+    clickButton('A/B 对比');
+    expect((await screen.findByLabelText('输出 B')).textContent).toBe('结果-原版');
+    expect(screen.getByLabelText('输出 A').textContent).toBe('结果-测试版');
+    expect(screen.getAllByText(/17 token/)).toHaveLength(2);
+    expect(screen.getByText(/host \/ actual/)).toBeTruthy();
+    const base = { type: 'experiment', agentId: worker.agentId, stepId: 's2', expectedPromptVersion: 2 };
+    expect(actions).toEqual([{ ...base, prompts: ['现版'] }, { ...base, prompts: ['测试版', '原版'] }]);
+    enter('提示词 A', '失败');
+    clickButton('单步重跑');
+    await screen.findByText('步骤已变化');
+    expect(screen.queryByLabelText('输出 A')).toBeNull();
+    enter('提示词 A', '再试');
+    clickButton('单步重跑');
+    await screen.findByLabelText('输出 A');
+    fireEvent.click(toggle);
+    fireEvent.click(toggle);
+    await screen.findByLabelText('输入预览');
+    expect(screen.queryByLabelText('输出 A')).toBeNull();
+  }, 30000);
+
+  it('实验台回滚先确认再只提交两个版本号，刷新后可见来源', async () => {
+    const { panel, actions } = labFixture();
+    render(panel());
+    fireEvent.click(await screen.findByRole('button', { name: '提示词实验台' }));
+    enter('历史版本', '1');
+    clickButton('回滚到此版本');
+    expect(actions).toHaveLength(0);
+    expect(screen.getByText('使用 v1 创建 v3，从下一轮生效。')).toBeTruthy();
+    clickButton('确认回滚');
+    await screen.findByText('当前版本 v3');
+    expect(screen.getByText(/回滚自 v1/)).toBeTruthy();
+    expect(actions).toEqual([{ type: 'configureMember', agentId: worker.agentId,
+      input: { expectedPromptVersion: 2, restorePromptVersion: 1 } }]);
+  });
+
+  it('并发更新后保留草稿，阻止覆盖、过期回滚及实验', async () => {
+    const { panel, history, actions } = labFixture();
+    const { rerender } = render(panel());
+    fireEvent.click(await screen.findByRole('button', { name: '提示词实验台' }));
+    await screen.findByLabelText('输入预览');
+    enter('编辑 L2 角色提示词', '未保存');
+    enter('提示词 B', '实验草稿');
+    enter('历史版本', '1');
+    clickButton('回滚到此版本');
+    history.push({ version: 3, rolePrompt: '远端新版' });
+    rerender(panel(room({ lastEventSeq: 1 })));
+    await screen.findByText('当前版本 v3');
+    expect(screen.getByDisplayValue('未保存')).toBeTruthy();
+    expect(screen.getByDisplayValue('实验草稿')).toBeTruthy();
+    expect(screen.queryByText('确认回滚')).toBeNull();
+    clickButton('保存角色提示词');
+    clickButton('A/B 对比');
+    expect(actions).toHaveLength(0);
+    clickButton('载入最新版本');
+    clickButton('重置实验提示词');
+    expect(screen.getAllByDisplayValue('远端新版')).toHaveLength(2);
+  }, 30000);
+
+  it('只读和辩论成员不提供实验操作或读取实验步骤', async () => {
+    const { panel, steps } = labFixture();
+    const { rerender } = render(panel(room(), true));
+    await screen.findByText('分层提示词');
+    expect(screen.queryByText('提示词实验台')).toBeNull();
+    rerender(panel(room({ mode: 'debate' })));
+    expect(screen.queryByText('提示词实验台')).toBeNull();
+    expect(steps).not.toHaveBeenCalled();
   });
 
   it('在内置模板保持只读时创建、编辑和确认删除工作区模板', async () => {

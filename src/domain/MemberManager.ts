@@ -1,7 +1,8 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { RoomMemberView } from '../contracts';
 import { ROOM_ADVANCED_DEFAULTS, tableSchemas } from '../types';
-import { nonblank } from '../types/schema';
+import { nonblank, positiveInteger } from '../types/schema';
+import { promptAuditDetail, promptHistory, promptVersion, revisePrompt } from './prompt-history';
 import { validateTemplateTools } from './TemplateCatalog';
 import type { TemplateOfKind } from './TemplateCatalog';
 import type { AgentRecord, AuditRecord, BudgetConfig, JsonObject, ModelReference, RoomRecord } from '../types';
@@ -33,6 +34,8 @@ export type RemoveMemberInput = { readonly agentId: string } & (
 );
 
 export interface UpdateMemberConfigInput {
+  readonly expectedPromptVersion?: number;
+  readonly restorePromptVersion?: number;
   readonly roleTemplateId?: string;
   readonly rolePrompt?: string;
   readonly model?: ModelReference;
@@ -97,7 +100,7 @@ export interface MemberManagerDependencies {
 
 export class MemberError extends Error {
   constructor(readonly code: 'unknown-room' | 'unknown-member' | 'forbidden' | 'invalid-tree' |
-    'invalid-config' | 'invalid-role' | 'duplicate-name' | 'depth-limit' | 'member-limit' |
+    'invalid-config' | 'invalid-role' | 'prompt-version-conflict' | 'duplicate-name' | 'depth-limit' | 'member-limit' |
     'budget-limit' | 'model-required' | 'invalid-reassignment', message: string) {
     super(message);
     this.name = 'MemberError';
@@ -336,15 +339,33 @@ export class MemberManager {
     return this.writeRoom(roomId, async () => {
       const room = requireRoom(this.deps.records, roomId, true);
       const previous = requireMember(this.deps.records.listAgents(roomId), agentId);
+      const { expectedPromptVersion, restorePromptVersion } = request;
       const setRole = request.roleTemplateId !== undefined || request.rolePrompt !== undefined;
+      if (expectedPromptVersion !== undefined && !positiveInteger(expectedPromptVersion)) {
+        throw new MemberError('invalid-config', '提示词版本必须为正整数');
+      }
+      if (restorePromptVersion !== undefined && (expectedPromptVersion === undefined || !positiveInteger(restorePromptVersion) ||
+        Object.keys(request).some(key => key !== 'restorePromptVersion' && key !== 'expectedPromptVersion'))) {
+        throw new MemberError('invalid-config', '恢复提示词须单独提交当前版本与历史版本');
+      }
+      const expected = expectedPromptVersion ?? (setRole ? promptVersion(previous) : undefined);
+      const checkVersion = (member: AgentRecord) => {
+        if (expected !== undefined && promptVersion(member) !== expected) {
+          throw new MemberError('prompt-version-conflict', '角色提示词已更新，请刷新后重试');
+        }
+      };
+      checkVersion(previous);
+      if (restorePromptVersion !== undefined && restorePromptVersion >= promptVersion(previous)) {
+        throw new MemberError('invalid-config', '只能恢复已有的历史提示词版本');
+      }
+      const restored = restorePromptVersion === undefined ? undefined : promptHistory(previous)[restorePromptVersion - 1];
+      const changedAt = this.deps.now();
       const role = setRole ? await this.resolveRole(room, request.roleTemplateId, request.rolePrompt) : undefined;
       if (request.budget) checkBudget(room, request.budget);
       const apply = (member: AgentRecord): AgentRecord => {
-        const next: AgentRecord = { ...member };
-        if (role) {
-          next.role = role.role ?? member.role;
-          next.promptProfile = role.promptProfile;
-        }
+        const profile = restored ? { ...member.promptProfile, rolePrompt: restored.rolePrompt } : role?.promptProfile;
+        const next = profile ? revisePrompt(member, profile, changedAt, restorePromptVersion) : { ...member };
+        if (role) next.role = role.role ?? member.role;
         if (request.model) {
           delete next.reasoningEffort;
           delete next.maxTokens;
@@ -365,10 +386,11 @@ export class MemberManager {
           const currentRoom = requireRoom(records, roomId, true);
           if (request.budget) checkBudget(currentRoom, request.budget);
           const current = requireMember(records.listAgents(roomId), agentId);
+          checkVersion(current);
           if (isDeepStrictEqual(previous, next)) return current;
           const updated = validateRecord(apply(current));
           records.putAgent(updated);
-          records.putAudit(this.audit(actor.id, 'update', updated, { policy }));
+          records.putAudit(this.audit(actor.id, 'update', updated, { policy, ...promptAuditDetail(current, updated) }));
           return updated;
         });
         await committed;

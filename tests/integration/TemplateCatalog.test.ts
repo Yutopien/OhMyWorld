@@ -6,6 +6,7 @@ import { DomainFacility } from '@deepseek-ai/dsh-storage-domain';
 import { JsonStorageBackend } from '@deepseek-ai/dsh-storage-json';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { RoomSetup } from '../../src/domain/RoomSetup';
+import { promptHistory, revisePrompt } from '../../src/domain/prompt-history';
 import type { CreateRoomInput, RoomSetupOptions } from '../../src/domain/RoomSetup';
 import { TemplateCatalog, TemplateCatalogError } from '../../src/domain/TemplateCatalog';
 import type { TemplateDraft, WorkspaceTemplate, WorkspaceTemplateStore } from '../../src/domain/TemplateCatalog';
@@ -455,11 +456,35 @@ describe('RoomSetup', () => {
     });
     const recreated = await rooms.create(createInput('export-copy', { selection: { organizationTemplateId: 'saved-team' } }));
     expect(recreated.root.promptProfile.rolePrompt?.match(/在关键里程碑/gu)).toHaveLength(1);
-    const updated = await rooms.reselect('team', workspace, { reportingStyle: 'live-stream' });
+    const updated = await rooms.reselect('team', workspace, { reportingStyle: 'live-stream' }, user.id);
+    await rooms.reselect('team', workspace, { reportingStyle: 'live-stream' }, user.id);
+    expect(promptHistory(ledger.get('agents', 'team')!)).toEqual([
+      { version: 1, rolePrompt: created.root.promptProfile.rolePrompt },
+      { version: 2, rolePrompt: updated.room.configSnapshot.members?.[0]?.promptProfile?.rolePrompt, createdAt: 1000 },
+    ]);
+    expect(ledger.list('audit')).toMatchObject([{ actorId: user.id, targetId: 'team', detail: {
+      source: 'reportingStyle', previousPromptVersion: 1, promptVersion: 2,
+    } }]);
     const prompt = updated.room.configSnapshot.members?.[0]?.promptProfile?.rolePrompt;
     expect(prompt).toMatch(/甲公司的主管。\n\n通过可见/u);
     expect(ledger.get('agents', 'team')?.promptProfile.rolePrompt).toBe(prompt);
     expect(createRuntime).toHaveBeenCalledTimes(4);
+  });
+
+  it('重选汇报样板期间主管提示词发生编辑再恢复，拒绝覆盖新版本', async () => {
+    const { rooms, ledger, catalog } = await setup();
+    const { root, room } = await rooms.create(createInput('race'));
+    const original = catalog.reportingPrompt.bind(catalog);
+    vi.spyOn(catalog, 'reportingPrompt').mockImplementationOnce(async style => {
+      const edited = revisePrompt(root, { rolePrompt: '临时修改' }, 1001);
+      await ledger.transaction(tx => tx.put('agents', revisePrompt(edited, root.promptProfile, 1002, 1)));
+      return original(style);
+    });
+    await expect(rooms.reselect('race', workspace, { reportingStyle: 'live-stream' }))
+      .rejects.toMatchObject({ code: 'room/config-conflict' });
+    expect(ledger.get('rooms', 'race')).toEqual(room);
+    expect(promptHistory(ledger.get('agents', 'race')!)).toHaveLength(3);
+    expect(ledger.list('audit')).toEqual([]);
   });
 
   it('模板更新和删除不改已存流水线，仅显式重选复制新版本且保留历史定义', async () => {

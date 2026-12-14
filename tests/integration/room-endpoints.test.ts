@@ -7,6 +7,8 @@ import { DomainFacility } from '@deepseek-ai/dsh-storage-domain';
 import { JsonStorageBackend } from '@deepseek-ai/dsh-storage-json';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { RoomOperations } from '../../src/application';
+import { PromptExperiment } from '../../src/application/prompt-experiment';
+import type { RoundtableModelRequest } from '../../src/runtime';
 import { RoomMessageBus } from '../../src/bus';
 import { ROOM_HOST_PATH } from '../../src/contracts/room-actions';
 import { roomPhase } from '../../src/contracts';
@@ -55,6 +57,74 @@ function unwrap<T>(result: RoomHostResult<unknown>): T {
   if (!result.ok) throw new Error(`${result.error.code}: ${result.error.message}`);
   return result.value as T;
 }
+
+describe('实验台 Host', () => {
+  const query = { type: 'experimentSteps', agentId: workerId } as const;
+  const turn = (text: string) => [
+    { type: 'turn/start', data: { turn: 4 } },
+    { type: 'user/message', data: { source: { kind: 'multiagent-room', roomId: main.roomId }, content: [{ type: 'text', text }] } },
+    { type: 'user/message', data: { source: { kind: 'runtime-context', form: 'snapshot' }, content: [{ type: 'text', text: '内部环境' }] } },
+    { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '原结果' }] } } },
+    { type: 'turn/end', data: { turn: 4 } },
+  ];
+  const request = (stepId: string, prompts = ['甲', '乙']) => ({ roomId: main.roomId, operation: 'action',
+    action: { type: 'experiment', agentId: workerId, expectedPromptVersion: 1, stepId, prompts } } as const);
+  type Steps = { steps: { id: string; text: string }[] };
+
+  it('重读同一成员的已结束回合，隔离原始数据并仅结算每次模型调用的末份用量', async () => {
+    const f = await fixture();
+    const input = '任务派发与上游路径 manifest.json';
+    f.lab.events.mockResolvedValue([...turn(input), ...turn('未结束').slice(0, -1)]);
+    const { steps } = await f.query<Steps>(query);
+    expect(steps.map(step => step.text)).toEqual([input]);
+    const before = f.ledger.list('tasks');
+    const result = await f.send(request(steps[0]!.id));
+    expect(result).toMatchObject({ ok: true, value: { results: [{ text: '实验输出', tokens: 128 }, { text: '实验输出', tokens: 128 }] } });
+    expect(f.lab.events.mock.calls).toEqual([[workerId], [workerId]]);
+    const calls = f.lab.stream.mock.calls.map(([call]) => call);
+    expect(calls).toHaveLength(2);
+    for (const [index, call] of calls.entries()) {
+      expect(call.system).toContain('主管模式\n\n' + (index ? '乙' : '甲'));
+      expect(call.messages).toEqual([{ role: 'user', content: [{ type: 'text', text: input }] }]);
+      expect(call).not.toHaveProperty('tools');
+    }
+    expect(f.ledger.list('tasks')).toEqual(before);
+    expect(f.nativeMessage).not.toHaveBeenCalled();
+    const audit = f.ledger.list('audit').filter(row => row.action === 'experiment/usage');
+    expect(audit).toHaveLength(2);
+    expect(audit[0]?.detail).toMatchObject({ inputTokens: 120, cacheReadTokens: 20, outputTokens: 8 });
+    expect(JSON.stringify(audit)).not.toMatch(/实验输出|任务派发|甲|乙/);
+    expect(f.lab.budget.refreshRoom).toHaveBeenCalledTimes(2);
+  });
+
+  it('拒绝越权、过期、变更输入和重复提交，第二次预算拒绝后不再请求模型', async () => {
+    const f = await fixture();
+    for (const [roomId, user] of [[other.roomId, owner], [main.roomId, guest]] as const) {
+      expect(await f.send({ roomId, operation: 'query', query }, user)).toMatchObject({ ok: false });
+    }
+    expect(f.lab.events).not.toHaveBeenCalled();
+    f.lab.events.mockResolvedValue(turn('原始'));
+    const id = (await f.query<Steps>(query)).steps[0]!.id;
+    const req = request(id);
+    for (const prompts of [[], ['甲', '甲'], ['甲', '乙', '丙']]) expect(await f.send(request(id, prompts))).toMatchObject({ ok: false });
+    expect(await f.send({ ...req, action: { ...req.action, expectedPromptVersion: 2 } })).toMatchObject({ ok: false });
+    f.lab.events.mockResolvedValueOnce(turn('已变更'));
+    expect(await f.send(req)).toMatchObject({ ok: false });
+    const entered = barrier(), release = barrier();
+    f.lab.budget.admitRoomRequest.mockImplementationOnce(async () => { entered.resolve(); await release.promise; })
+      .mockRejectedValueOnce(new Error('已熔断'));
+    const first = f.send(req);
+    await entered.promise;
+    expect(await f.send(req)).toMatchObject({ ok: false, error: { code: 'room/busy' } });
+    release.resolve();
+    expect(await first).toMatchObject({ ok: false });
+    expect(f.lab.stream).toHaveBeenCalledTimes(1);
+    expect(await f.send(request(id, ['甲']))).toMatchObject({ ok: true });
+    await f.ledger.put('agents', { ...f.ledger.get('agents', workerId)!, status: 'archived' });
+    expect(await f.send(req)).toMatchObject({ ok: false });
+    expect(f.lab.stream).toHaveBeenCalledTimes(2);
+  });
+});
 
 function barrier() {
   let resolve = () => {};
@@ -170,12 +240,24 @@ async function fixture(executionMode: 'approval-required' | 'autonomous' = 'auto
     { name: 'office', description: '处理办公文件', whenToUse: '办公文档', modelInvocable: true },
     { name: 'user-guide', description: '用户命令', modelInvocable: false },
   ]);
-  const endpoints = new RoomEndpoints({ ledger, views, operations, templates, setup, recovery, resolveSession, listSkills,
+  const events = vi.fn(async (_id: string): Promise<unknown[]> => []);
+  const stream = vi.fn(function* (_request: RoundtableModelRequest) {
+    yield { type: 'usage', usage: { inputTokens: 111, outputTokens: 7 } };
+    yield { type: 'usage', usage: { inputTokens: 120, cacheReadTokens: 20, outputTokens: 8 } };
+    yield { type: 'block-end', block: { type: 'text', text: '实验输出' } };
+    yield { type: 'finish', reason: { kind: 'stop' } };
+  });
+  const budget = { admitRoomRequest: vi.fn(async (_id: string) => {}), refreshRoom: vi.fn(async (_id: string) => {}) };
+  const experiment = new PromptExperiment({ ledger, events, budget, signal: new AbortController().signal,
+    modePrompt: { supervisor: '主管模式', pipeline: '流水线', roundtable: '圆桌', debate: '辩论' },
+    async *stream(request) { yield* stream(request); },
+  });
+  const endpoints = new RoomEndpoints({ ledger, views, operations, templates, setup, recovery, resolveSession, listSkills, experiment,
     isAgentBusy: id => id === workerId });
   cleanups.push(() => endpoints.close());
   return {
     ledger, approvals, endpoints, coordinator, nativeArchive, nativeRestore, nativeMessage, nativeStop, nativeClear, resolveSession,
-    listSkills, resolveRole, workspace, decideRoundtable, decideDebate, validateModel,
+    listSkills, resolveRole, workspace, decideRoundtable, decideDebate, validateModel, lab: { events, stream, budget },
     holdPublication() {
       const entered = barrier();
       const release = barrier();

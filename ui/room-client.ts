@@ -7,6 +7,7 @@ import type {
 import type { JsonValue } from '../src/types';
 
 type QueryResult<Query extends RoomQuery> = Query extends { type: 'room' } ? RoomReadView :
+  Query extends { type: 'experimentSteps' } ? { steps: { id: string; label: string; text: string }[] } :
   Query extends { type: 'artifacts' } ? readonly import('../src/types').ArtifactRecord[] :
   Query extends { type: 'treeMembers' } ? { agentId: string; name: string }[] :
   Query extends { type: 'inspectTree' } ? import('../src/domain/GitWorktrees').TreeStatus :
@@ -18,7 +19,9 @@ type QueryResult<Query extends RoomQuery> = Query extends { type: 'room' } ? Roo
   Query extends { type: 'skills' } ? readonly RoomSkillOption[] : JsonValue;
 
 type ActionResult<Action extends RoomAction> = Action extends { type: 'openReport' | 'markReportRead' }
-  ? RoomReportDetailView : JsonValue;
+  ? RoomReportDetailView : Action extends { type: 'experiment' } ? ExperimentResult : JsonValue;
+
+export type ExperimentResult = { provider: string; model: string; results: { text: string; tokens?: number }[] };
 
 type RoomRequest = RoomHostRequest extends infer Request
   ? Request extends RoomHostRequest ? Omit<Request, 'roomId'> : never : never;
@@ -124,6 +127,7 @@ const roomErrorLabels: Readonly<Record<string, string>> = {
   'room/model-unavailable': '模型或渠道不可用，请检查 DSH 的提供商设置。',
   'room/skill-catalog-incomplete': 'DSH 技能目录暂未读取完整，请重试',
   'room/skill-catalog-unavailable': '当前 Host 无法读取 DSH 技能目录',
+  'prompt-version-conflict': '提示词版本冲突，请核对最新版本后重试',
   'task/version-conflict': '任务版本已变化，请重新打开编辑表单',
   'task/plan-required': '请先批准计划并等待任务创建完成',
 };

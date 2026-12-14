@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { MemberManager } from '../../src/domain';
+import { promptHistory } from '../../src/domain/prompt-history';
 import type { MemberActor, MemberManagerDependencies, MemberRecords } from '../../src/domain';
 import { tableSchemas } from '../../src/types';
 import type { AgentRecord, AuditRecord, RoomRecord } from '../../src/types';
@@ -424,7 +425,64 @@ describe('常驻成员管理', () => {
     expect(updated).toMatchObject({ role: '核验专员', model: 'review', budget: { limit: 500, policy: 'terminate' } });
     expect(updated).not.toHaveProperty('reasoningEffort');
     expect(updated).not.toHaveProperty('maxTokens');
-    expect(setup.audits()).toEqual([expect.objectContaining({ action: 'update', detail: { policy: 'next-turn' } })]);
+    expect(setup.audits()).toEqual([expect.objectContaining({ action: 'update', detail: {
+      policy: 'next-turn', previousPromptVersion: 1, promptVersion: 2,
+    } })]);
+  });
+
+  it('旧档从 v1 起，重复保存不增版，恢复仅追加正文且不再查模板', async () => {
+    const f = fixture({ members: [resident('legacy', root.agentId, { promptProfile: {} })] });
+    const update = (input: Parameters<MemberManager['updateConfig']>[3]) => f.manager.updateConfig(roomId, user, 'legacy', input);
+    expect(promptHistory(f.agent('legacy')!)).toEqual([{ version: 1, rolePrompt: '' }]);
+    await update({ roleTemplateId: 'reviewer' });
+    await update({ roleTemplateId: 'reviewer', expectedPromptVersion: 2 });
+    f.deps.resolveRole.mockClear();
+    const restored = await update({ expectedPromptVersion: 2, restorePromptVersion: 1 });
+    expect(restored).toMatchObject({ role: '核验专员', promptProfile: { rolePrompt: '', templateId: 'reviewer' } });
+    expect(f.deps.resolveRole).not.toHaveBeenCalled();
+    expect(promptHistory(restored)).toEqual([
+      { version: 1, rolePrompt: '' }, { version: 2, rolePrompt: '核验交付结果', createdAt: now },
+      { version: 3, rolePrompt: '', restoredFrom: 1, createdAt: now },
+    ]);
+    expect(f.audits()).toHaveLength(2);
+    expect(f.audits()[1]).toMatchObject({ actorId: user.id, targetId: 'legacy', detail: {
+      previousPromptVersion: 2, promptVersion: 3, restoredFrom: 1, policy: 'next-turn',
+    } });
+    expect(JSON.stringify(f.audits())).not.toContain('核验交付结果');
+    expect(tableSchemas.agents.is({ ...restored, promptProfile: { rolePrompt: '偏离历史' } })).toBe(false);
+    expect(tableSchemas.agents.is({ ...restored, promptHistory: promptHistory(restored).slice(1) })).toBe(false);
+    expect(tableSchemas.agents.is({ ...restored, promptHistory: promptHistory(restored).map(entry =>
+      entry.version === 3 ? { ...entry, restoredFrom: 2 } : entry) })).toBe(false);
+  });
+
+  it('拒绝过期编辑、非独立恢复和不存在的版本，不调用运行时或写审计', async () => {
+    const f = fixture();
+    const update = (input: Parameters<MemberManager['updateConfig']>[3]) => f.manager.updateConfig(roomId, user, root.agentId, input);
+    await update({ expectedPromptVersion: 1, rolePrompt: '新版' });
+    for (const input of [{ restorePromptVersion: 1 }, { restorePromptVersion: 0, expectedPromptVersion: 2 },
+      { restorePromptVersion: 2, expectedPromptVersion: 2 }, { restorePromptVersion: 3, expectedPromptVersion: 2 },
+      { restorePromptVersion: 1, expectedPromptVersion: 2, skills: [] }, { expectedPromptVersion: 1.5 }]) {
+      await expect(update(input)).rejects.toMatchObject({ code: 'invalid-config' });
+    }
+    for (const input of [{ rolePrompt: '新版' }, { restorePromptVersion: 1 }]) {
+      await expect(update({ ...input, expectedPromptVersion: 1 })).rejects.toMatchObject({ code: 'prompt-version-conflict' });
+    }
+    expect(f.deps.updateRuntimeConfig).toHaveBeenCalledTimes(1);
+    expect(f.audits()).toHaveLength(1);
+  });
+
+  it('不同管理器并发写同一版本，提交时复检可阻止正文已恢复原值的过期编辑', async () => {
+    const f = fixture();
+    const concurrent = new MemberManager(f.deps);
+    f.deps.updateRuntimeConfig.mockImplementationOnce(async (_old, _next, _policy, persist) => {
+      await concurrent.updateConfig(roomId, user, root.agentId, { rolePrompt: '临时调整' });
+      await concurrent.updateConfig(roomId, user, root.agentId, { expectedPromptVersion: 2, restorePromptVersion: 1 });
+      await persist();
+    });
+    await expect(f.manager.updateConfig(roomId, user, root.agentId, { expectedPromptVersion: 1, rolePrompt: '旧编辑' }))
+      .rejects.toMatchObject({ code: 'prompt-version-conflict' });
+    expect(promptHistory(f.agent(root.agentId)!)).toHaveLength(3);
+    expect(f.audits()).toHaveLength(2);
   });
 
   it('能力清单变更由运行时在空闲时重建，保留原 Session 和运行投影', async () => {
