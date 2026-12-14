@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { checkRoomPermission } from '../domain';
+import { debateParent } from '../domain/debate-argument';
 import type { RoomMessageActor, RoomPermissionInput } from '../domain';
 import type { DeliveryAgent, NativeAgent } from '../runtime';
 import { transitionMailbox } from '../state-machines';
@@ -228,11 +229,14 @@ export class RoomMessageBus {
       const pro = (state?.arguments.length ?? 0) % 2 === 0;
       if (!config || run?.mode !== 'debate' || run.status !== 'running' || run.roomId !== room.roomId || state?.phase !== 'speaking' ||
           state.active?.turn !== request.senderTurn || actor.agent.agentId !== (pro ? config.pro : config.con) || !actor.agent.inRoster ||
-          kind !== 'notice' || request.to !== 'broadcast' || !request.content.trim() || request.payload || request.artifacts ||
+          kind !== 'notice' || request.to !== 'broadcast' || !request.content.trim() || request.artifacts || request.executionAttempt !== undefined ||
           request.taskId || request.taskVersion || request.correlationId || (request.deliveryIntent && request.deliveryIntent !== 'final') ||
           tx.list('mailbox').some(row => row.roomId === room.roomId && row.senderSessionId === request.senderSessionId &&
             row.senderTurn === request.senderTurn && row.idempotencyKey !== request.idempotencyKey)) {
         throw new RoomMessageError('room/forbidden-target', '仅当前辩手可在已领取的发言轮提交一次公开论点');
+      }
+      if (debateParent(run, config, pro ? 'pro' : 'con', request.payload, id => tx.get('mailbox', id)) === null) {
+        throw new RoomMessageError('room/invalid-message', '辩论载荷只能用 rebuttalTo 指定已发表的对方论点编号');
       }
       targets = targets.filter(member => member.agentId === (pro ? config.con : config.pro) && member.status === 'active');
       if (targets.length !== 1) throw new RoomMessageError('room/unknown-target', '对方辩手不可用');

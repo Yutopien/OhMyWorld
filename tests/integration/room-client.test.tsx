@@ -161,6 +161,7 @@ describe('Web 房间使用受控 Host 契约', () => {
     render(<RoomView client={fixture.client} openTrajectory={vi.fn()} />);
     const panel = await screen.findByTestId('debate-panel');
     expect(within(panel).getByRole('status').textContent).toContain('轮次 1 / 3');
+    expect(screen.getByTestId('debate-verdict').textContent).toContain('已停止，未判胜负');
     expect(screen.getAllByText('原文不可用', { exact: false })).toHaveLength(2);
     const points = screen.getAllByTestId('debate-argument');
     fireEvent.click(within(points[0]!).getByRole('button', { name: '查看论点 #2' }));
@@ -204,6 +205,22 @@ describe('Web 房间使用受控 Host 契约', () => {
     fireEvent.click(screen.getByRole('button', { name: '保存预算' }));
     await waitFor(() => expect(fixture.recorded).toEqual([{ type: 'raiseBudget', limit: 200 }]));
     expect(screen.queryByRole('button', { name: '终止全部' })).toBeNull();
+  });
+
+  it('攻防树按分支列出完整反驳路径，点击编号跳至发言原文', async () => {
+    const fixture = transport(room({ mode: 'debate', debate: { topic: '辩题', pro: 'worker', con: 'other', maxRounds: 2,
+      version: 8, phase: 'waiting', inputs: [], arguments: [
+        { id: 'a', side: 'pro', text: '立论', respondsTo: [] },
+        { id: 'b', side: 'con', text: '质疑', parentId: 'a', respondsTo: [] },
+        { id: 'c', side: 'pro', text: '回应', parentId: 'b', respondsTo: [] },
+        { id: 'd', side: 'con', text: '追问立论', parentId: 'a', respondsTo: [] },
+      ] } }));
+    render(<RoomView client={fixture.client} openTrajectory={vi.fn()} />);
+    const tree = await screen.findByTestId('debate-tree');
+    fireEvent.click(within(tree).getByText('论点攻防树'));
+    expect(within(tree).getAllByRole('listitem').map(item => item.textContent)).toEqual(['#1 → #2 → #3', '#1 → #4']);
+    fireEvent.click(within(tree).getByRole('button', { name: '查看论点 #4' }));
+    expect(document.activeElement).toBe(screen.getAllByTestId('debate-argument')[3]);
   });
 
   it('发言中断后展示原因并允许用户按版本重试', async () => {

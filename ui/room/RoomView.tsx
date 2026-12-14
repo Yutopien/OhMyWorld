@@ -383,6 +383,8 @@ const styles = `
 .rm-debate article {margin-block:8px; padding:10px; border-inline-start:3px solid var(--dsw-alias-border-l1); background:var(--dsw-alias-bg-layer-2);}
 .rm-debate article[data-side=con] {margin-inline-start:12px; border-inline-start-style:double;}
 .rm-debate p {white-space:pre-wrap;}
+.rm-debate-tree li > span {display:inline-block; white-space:nowrap;}
+.rm-debate [tabindex="-1"] {scroll-margin-block-start:8px;}
 .rm-root .rm-debate-ref {padding:1px 4px; text-decoration:underline; text-underline-offset:2px;}
 .rm-debate [tabindex="-1"]:focus {outline:2px solid currentColor; outline-offset:2px; border-radius:4px;}
 .rm-root h2,.rm-root h3 {margin:0 0 10px; line-height:1.25;}

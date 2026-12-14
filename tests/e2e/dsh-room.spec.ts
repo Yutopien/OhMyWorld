@@ -859,7 +859,7 @@ test('alternates private debate sessions, answers an interruption and records th
   const debate = { topic: '图书馆应延长开放时间吗？', pro: '夜读代表', con: '运营代表', maxRounds: 2 };
   const opening = 'E2E_DEBATE_OPEN 请从读者需求出发';
   const interruption = 'E2E_DEBATE_COST 请回应夜班成本';
-  const argumentsByTurn = ['延时开放能服务晚归读者', '回应夜班成本：人力预算不足', '可用预约制降低成本', '预约制仍需安排值班'];
+  const argumentsByTurn = ['延时开放能服务晚归读者', '回应夜班成本：人力预算不足', '可用预约制降低成本', '晚归读者人数尚不足以支持延时开放' + '\n需补充客流数据。'.repeat(100)];
   const turns: string[] = [];
   const gate = new AbortController();
   const interrupted = once(gate.signal, 'abort');
@@ -886,7 +886,8 @@ test('alternates private debate sessions, answers an interruption and records th
     }
     // Stream a private assistant draft before the tool call that ends the turn.
     return { draft: `E2E_PRIVATE_${side}_${turn}`,
-      ...scriptedTool(request, 'room_message', { kind: 'notice', to: 'broadcast', content: argumentsByTurn[turn] }) };
+      ...scriptedTool(request, 'room_message', { kind: 'notice', to: 'broadcast', content: argumentsByTurn[turn],
+        ...(turn === 3 && { payload: { rebuttalTo: 1 } }) }) };
   };
 
   const id = await createRoom(page, dsh, title, 'debate', { debate });
@@ -935,7 +936,7 @@ test('alternates private debate sessions, answers an interruption and records th
   expect(waiting.inputs.map(item => item.text)).toEqual([opening, interruption]);
   const opinion = waiting.inputs[1]!;
   expect(waiting.arguments.map(item => item.respondsTo.includes(opinion.id))).toEqual([false, true, true, false]);
-  expect(waiting.arguments.slice(1).map(item => item.parentId)).toEqual(waiting.arguments.slice(0, -1).map(item => item.id));
+  expect(waiting.arguments.slice(1).map(item => item.parentId)).toEqual([0, 1, 0].map(index => waiting.arguments[index]!.id));
 
   await dsh.stop();
   await dsh.start();
@@ -948,6 +949,12 @@ test('alternates private debate sessions, answers an interruption and records th
   const publicInputs = publicView.timeline.filter(event => event.sourceTable === 'session');
   expect(publicInputs.map(event => event.text)).toEqual([opening, interruption]);
   expect(publicInputs.every(event => event.broadcast && event.actor === 'user')).toBe(true);
+  const tree = panel.getByTestId('debate-tree');
+  await tree.locator('summary').click();
+  await expect(tree.getByRole('listitem')).toHaveText(['#1 → #2 → #3', '#1 → #4']);
+  await tree.getByRole('button', { name: / #4$/ }).click();
+  await expect(speeches.nth(3)).toBeFocused();
+  await expect(speeches.nth(3).locator('strong')).toBeInViewport();
   await speeches.nth(1).getByRole('button').filter({ hasText: '#3' }).click();
   await expect(speeches.nth(2)).toBeFocused();
   await speeches.nth(2).getByRole('button', { name: /^(查看论点|View argument) #2$/ }).click();

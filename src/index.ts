@@ -296,7 +296,7 @@ const modePrompt: Record<RoomRecord['mode'], string> = {
   roundtable: '系统按点名、举手和加入顺序安排发言，收到点名或回应的成员应当回复。成员可用 room_message 向主持人发 notice，载荷设为 {"handRaise":true}。主持人负责串场和展示共识，不发表立场或投票。',
   supervisor: '主管分解目标并按房间执行模式提交计划。专员只处理授权任务，按合同记录产物并汇报阻塞。',
   pipeline: '按顺序完成分配的工序。读取前序清单和产物，写自己的 manifest 并提交节点结果。',
-  debate: '辩论由用户随时裁决。主持人只接收用户意见，不代判。正反方只在自己的发言轮逐条回应用户和对方，必须通过 room_message 向 broadcast 发一条 notice 公开完整论点和证据，不附加其他载荷。',
+  debate: '辩论由用户随时裁决。主持人只接收用户意见，不代判。正反方只在自己的发言轮逐条回应用户和对方，必须通过 room_message 向 broadcast 发一条 notice 公开完整论点和证据。默认反驳对方最新论点，如需反驳更早的对方论点，仅可附加 payload.rebuttalTo 指定其公开编号。',
 };
 
 function roomEnvironment(room: RoomRecord): RuntimeRoomEnvironment {

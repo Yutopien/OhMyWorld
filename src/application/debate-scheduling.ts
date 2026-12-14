@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { RoomMessageBus } from '../bus';
 import { budgetBlocksExecution } from '../domain/BudgetMonitor';
-import { matchesDebateArgument } from '../domain/debate-argument';
+import { debateParent, matchesDebateArgument } from '../domain/debate-argument';
 import { transitionMailbox, transitionRun } from '../state-machines';
 import type { LedgerReader, LedgerTransaction, RunLedger } from '../storage';
 import { TopologyEngine } from '../topology';
@@ -92,11 +92,18 @@ export class DebateScheduling {
         save(tx, run, blocked(state, input.outcome === 'completed' ? 'missing_argument' : 'interrupted'));
         return;
       }
-      const parentId = state.arguments.at(-1)?.id;
-      const parent = parentId ? tx.get('mailbox', parentId) : undefined;
-      if (isOpponentArgument(live, parent)) {
-        const complete = transitionMailbox(parent.status, { type: 'business_completed', matches: true });
-        if (complete) tx.put('mailbox', { ...parent, status: complete.status });
+      const parentId = debateParent(run, config, side, row.payload, id => tx.get('mailbox', id));
+      if (parentId === null) {
+        discard(tx, row);
+        save(tx, run, blocked(state, 'missing_argument'));
+        return;
+      }
+      // 结算本席位收到的最新发言，即使本次反驳的是更早的论点。
+      const latest = state.arguments.at(-1);
+      const received = latest && tx.get('mailbox', latest.id);
+      if (isOpponentArgument(live, received)) {
+        const complete = transitionMailbox(received.status, { type: 'business_completed', matches: true });
+        if (complete) tx.put('mailbox', { ...received, status: complete.status });
       }
       const node = { id: row.messageId, side, respondsTo: active.inputIds, ...(parentId && { parentId }) };
       const args = [...state.arguments, node];
@@ -180,9 +187,12 @@ export class DebateScheduling {
         if (!input) throw new Error('根会话缺少插话记录');
         return input;
       });
+      const targets = state.arguments.flatMap((point, index) => point.side !== side &&
+        matchesDebateArgument(live.run, config, point, ledger.get('mailbox', point.id)) ? [index + 1] : []);
       const heading = `【辩论·${side === 'pro' ? '正方' : '反方'}】第 ${Math.floor(state.arguments.length / 2) + 1} 轮，辩题「${config.topic}」。` +
         '请逐条回应用户意见并陈述论据。用 room_message 发送一次 to=broadcast、kind=notice，content 为全部公开发言。' +
-        (opponent ? `\n【对方公开论点】${opponent.content}` : '');
+        (targets.length > 1 ? `可反驳的对方论点编号：${targets.join('、')}。如要回应较早的论点，可附加 payload={"rebuttalTo":${targets[0]}}，将数字换成目标编号。` : '') +
+        (opponent ? `\n【对方公开论点】#${state.arguments.length} ${opponent.content}` : '');
       return fanout.debateInput(roomId, id, heading, inputs);
     } catch (error) {
       await this.block(roomId, id, 'delivery_failed');

@@ -107,6 +107,15 @@ async function fixture(maxRounds = 2) {
   return { ...current, async reopen() { await current.close(); current = await open(); return current; } };
 }
 
+async function publishFirstThree(f: Awaited<ReturnType<typeof fixture>>) {
+  await f.debate.onUserInput(roomId, 'u1');
+  for (const [agent, turn] of [[pro, 'p1'], [con, 'c1'], [pro, 'p2']] as const) {
+    await f.claim(agent, turn);
+    await f.bus.publish(request(agent, turn));
+    await f.finish(agent, turn);
+  }
+}
+
 describe('辩论调度与真实账本、总线', () => {
   it('去重并冻结输入，收轮后只投给对手，迟到回执不会占用新席位', async () => {
     const f = await fixture();
@@ -284,6 +293,52 @@ describe('辩论调度与真实账本、总线', () => {
     expect(view?.debate).toBeUndefined();
     expect(view?.timeline.filter(event => ['session', 'mailbox'].includes(event.sourceTable))).toEqual([]);
     expect(await views.listTimeline(roomId)).toEqual(view?.timeline);
+  });
+
+  it('跨轮反驳可形成分支，重启恢复仍结算实际收到的上一条发言', async () => {
+    const f = await fixture();
+    await publishFirstThree(f);
+    expect(f.deliveries.at(-1)?.text).toContain('可反驳的对方论点编号：1、3');
+    await f.claim(con, 'c2');
+    for (const payload of [{ rebuttalTo: 0 }, { rebuttalTo: 2 }, { rebuttalTo: 4 }, { rebuttalTo: 1.1 },
+      { rebuttalTo: '1' }, { rebuttalTo: 1, verdict: 'con' }, { handRaise: true }]) {
+      await expect(f.bus.publish({ ...request(con, 'c2'), payload })).rejects.toMatchObject({ code: 'room/invalid-message' });
+    }
+    const [first, second, third] = f.state().arguments;
+    const original = f.ledger.get('mailbox', first!.id)!;
+    await f.ledger.transaction(tx => tx.put('mailbox', { ...original, runId: 'other' }));
+    const reply = { ...request(con, 'c2'), payload: { rebuttalTo: 1 } };
+    await expect(f.bus.publish(reply)).rejects.toMatchObject({ code: 'room/invalid-message' });
+    await f.ledger.transaction(tx => tx.put('mailbox', original));
+    await f.bus.publish(reply);
+    f.turns.set(con.sessionId, [{ turn: 'c2', id: third!.id, completed: true }]);
+    const restored = await f.reopen();
+    await restored.debate.recover(roomId);
+    expect(restored.state().phase).toBe('waiting');
+    expect(restored.state().arguments.map(point => point.parentId)).toEqual([undefined, first!.id, second!.id, first!.id]);
+    expect(restored.ledger.get('mailbox', third!.id)?.status).toBe('completed');
+    expect(restored.deliveries).toHaveLength(4);
+  });
+
+  it('收轮复核反驳目标，引用失效时阻塞，重试后沿最新发言轮转', async () => {
+    const f = await fixture(3);
+    await publishFirstThree(f);
+    const original = f.ledger.get('mailbox', f.state().arguments[0]!.id)!;
+    await f.claim(con, 'c2');
+    const bad = await f.bus.publish({ ...request(con, 'c2'), payload: { rebuttalTo: 1 } });
+    await f.ledger.transaction(tx => tx.put('mailbox', { ...original, runId: 'other' }));
+    await f.finish(con, 'c2');
+    expect(f.state()).toMatchObject({ phase: 'blocked', reason: 'missing_argument' });
+    expect(f.ledger.get('mailbox', bad.messageId)?.status).toBe('discarded');
+    expect(f.state().arguments).toHaveLength(3);
+    await f.ledger.transaction(tx => tx.put('mailbox', original));
+    await f.debate.decide(roomId, 'user', 'retry', f.state().version);
+    await f.claim(con, 'retry');
+    const reply = await f.bus.publish({ ...request(con, 'retry'), payload: { rebuttalTo: 1 } });
+    await f.finish(con, 'retry');
+    expect(f.state().arguments.at(-1)?.parentId).toBe(original.messageId);
+    expect(f.state().active?.id).toBe(reply.messageId);
+    expect(f.deliveries.at(-1)).toMatchObject({ target: 'a', text: expect.stringContaining('#4 公开论点-retry') });
   });
 
   it('重开账本后由收轮证据恢复已发表论点，只唤醒一次对手', async () => {

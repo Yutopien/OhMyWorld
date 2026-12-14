@@ -584,6 +584,8 @@
     "裁决结果": "Verdict",
     "用户消息": "User messages",
     "论点与回应": "Arguments and responses",
+    "论点攻防树": "Argument tree",
+    "已停止，未判胜负": "Stopped without a verdict",
     "回应论点": "Reply to argument",
     "回应用户消息": "Reply to user message",
     "开场消息": "Opening message",

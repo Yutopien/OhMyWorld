@@ -41,10 +41,18 @@ export function DebatePanel({ room, client }: { room: RoomReadView; client: Room
     return <Fragment key={id}>{index > 0 && ', '}{number === undefined ? id :
       <button className="rm-debate-ref" type="button" aria-label={`${label} #${number}`} onClick={event => {
         const target = event.currentTarget.ownerDocument.getElementById(`${prefix}-${kind}-${number}`);
-        target?.scrollIntoView?.({ block: 'center' });
+        const viewport = target?.closest('.rm-root');
+        const tall = target && viewport && target.clientHeight > viewport.clientHeight;
+        target?.scrollIntoView?.({ block: tall ? 'start' : 'center' });
         target?.focus({ preventScroll: true });
       }}>#{number}</button>}</Fragment>;
   });
+  // 按发表顺序继承父节点的路径，只展示通往叶节点的完整分支。
+  const paths = new Map<string, string[]>();
+  for (const point of points) {
+    const ancestors = point.parentId && paths.get(point.parentId);
+    paths.set(point.id, [...(ancestors || []), point.id]);
+  }
   const writable = room.status === 'active' && phase !== 'ended';
   const decide = (decision: keyof typeof verdicts | 'retry') =>
     void perform(() => client.action({ type: 'debateDecision', decision, version }));
@@ -53,11 +61,19 @@ export function DebatePanel({ room, client }: { room: RoomReadView; client: Room
     <p>{sideName('pro')} / {sideName('con')}</p>
     <p role="status">{t('轮次')} {round} / {maxRounds} · {t(phases[phase])}
       {(phase === 'speaking' || phase === 'blocked') && ` · ${sideName(current)}`}</p>
+    {points.length > 0 && <details className="rm-debate-tree" data-testid="debate-tree">
+      <summary>{t('论点攻防树')}</summary>
+      <ul>{points.filter(point => !rebuttals.has(point.id)).map(point => <li key={point.id}>
+        {paths.get(point.id)?.map((id, index) => <span key={id}>
+          {index > 0 && ' → '}{references('point', [id])}
+        </span>)}
+      </li>)}</ul>
+    </details>}
     {phase === 'speaking' && debate.activeInputIds && <p data-testid="debate-active-inputs">
       {t('本次发言包含的用户消息')} · {debate.activeInputIds.length ? references('input', debate.activeInputIds) : t('无')}
     </p>}
     {reason && <p className="rm-alert">{t(reasons.get(reason) ?? reason)}</p>}
-    {verdict && <strong data-testid="debate-verdict" data-verdict={verdict}>{t('裁决结果')} · {t(verdicts[verdict])}</strong>}
+    {verdict && <strong data-testid="debate-verdict" data-verdict={verdict}>{t('裁决结果')} · {t(verdict === 'stop' ? '已停止，未判胜负' : verdicts[verdict])}</strong>}
     {writable && <>
       {phase === 'waiting' && <p className="rm-alert">{t('已达轮次上限，新增意见仅记录，不再安排发言')}</p>}
       <form onSubmit={async event => {
