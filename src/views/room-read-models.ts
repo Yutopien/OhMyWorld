@@ -689,6 +689,9 @@ export class RoomReadModels {
       ...config, phase: state.phase, version: state.version,
       ...(state.phase === 'speaking' && state.active && { activeInputIds: [...state.active.inputIds] }),
       ...(state.reason && { reason: state.reason }), ...(state.verdict && { verdict: state.verdict }),
+      ...(state.phase === 'ended' && state.verdict && state.basis && { basis: {
+        note: state.basis.note, argumentIds: state.basis.argumentIds.filter(id => state.arguments.some(point => point.id === id)),
+      } }),
       arguments: state.arguments.map(node => ({ ...node, text: messages.get(node.id)?.content ?? '' })),
       inputs: state.inputs.map(({ id }) => ({ id, text: originals.get(id) ?? '' })),
     };

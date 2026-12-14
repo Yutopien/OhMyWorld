@@ -173,6 +173,28 @@ describe('辩论调度与真实账本、总线', () => {
     expect(f.state().verdict).toBe('draw');
   });
 
+  it('裁决只引用本场已公开论点，重启保留依据且不向辩手发送理由', async () => {
+    const f = await fixture(2);
+    await publishFirstThree(f);
+    await f.claim(con, 'c2');
+    const pending = await f.bus.publish(request(con, 'c2'));
+    const { version, arguments: points } = f.state();
+    const basis = { note: '仍需客流数据', argumentIds: [points[0]!.id, points[2]!.id] };
+    for (const id of [pending.messageId, 'u1', 'unknown']) {
+      await expect(f.debate.decide(roomId, 'user', 'draw', version, { ...basis, argumentIds: [id] }))
+        .rejects.toMatchObject({ code: 'room/config-conflict' });
+    }
+    expect(f.state().version).toBe(version);
+    await f.debate.decide(roomId, 'user', 'draw', version, basis);
+    await f.finish(con, 'c2');
+    expect(JSON.stringify(f.deliveries)).not.toContain(basis.note);
+    const reopened = await f.reopen();
+    expect(reopened.state()).toMatchObject({ phase: 'ended', verdict: 'draw', basis, arguments: points });
+    const audit = reopened.ledger.list('audit').filter(row => row.action === 'debate/draw');
+    expect(audit).toHaveLength(1);
+    expect(JSON.stringify(audit)).not.toContain(basis.note);
+  });
+
   it.each(['pro', 'con', 'draw', 'stop'] as const)('发言中裁决 %s，版本冲突和迟到收轮不覆盖裁决', async verdict => {
     const f = await fixture();
     await f.debate.onUserInput(roomId, 'u1');

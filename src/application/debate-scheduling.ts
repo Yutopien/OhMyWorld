@@ -6,7 +6,8 @@ import { transitionMailbox, transitionRun } from '../state-machines';
 import type { LedgerReader, LedgerTransaction, RunLedger } from '../storage';
 import { TopologyEngine } from '../topology';
 import type { AgentRecord, MailboxRecord, RunRecord } from '../types';
-import type { DebateState } from '../types/debate';
+import { validVerdictBasis } from '../types/debate';
+import type { DebateState, VerdictBasis } from '../types/debate';
 import type { InboxClaimedInput, TurnEndInput } from './RunCoordinator';
 import type { RootUserInput, UserInputFanout } from './UserInputFanout';
 
@@ -215,12 +216,18 @@ export class DebateScheduling {
     });
   }
 
-  async decide(roomId: string, userId: string, decision: Decision, version: number) {
+  async decide(roomId: string, userId: string, decision: Decision, version: number, basis?: VerdictBasis) {
     const speaker = await this.options.ledger.transaction(tx => {
       const live = current(tx, roomId);
       if (!live || live.state.version !== version || !['running', 'needs_review'].includes(live.run.status) ||
           (decision === 'retry' && live.state.phase !== 'blocked')) {
         throw Object.assign(new Error('辩论状态已变化，请刷新后重试'), { code: 'room/config-conflict' });
+      }
+      if (basis !== undefined && (decision === 'retry' || !validVerdictBasis(basis) || basis.argumentIds.some(id => {
+        const point = live.state.arguments.find(item => item.id === id);
+        return !matchesDebateArgument(live.run, live.config, point, tx.get('mailbox', id));
+      }))) {
+        throw Object.assign(new Error('裁决依据无效，请检查引用的公开论点'), { code: 'room/config-conflict' });
       }
       const { active: _active, reason: _reason, ...state } = live.state;
       const { reviewReason: _review, ...run } = live.run;
@@ -230,7 +237,7 @@ export class DebateScheduling {
       } else {
         const status = transitionRun(running, decision === 'stop' ? { type: 'terminate' } : { type: 'finish', result: 'completed' });
         if (!status) throw new Error('辩论已结束');
-        save(tx, { ...run, status }, { ...state, phase: 'ended', verdict: decision });
+        save(tx, { ...run, status }, { ...state, phase: 'ended', verdict: decision, ...(basis && { basis }) });
         for (const row of tx.list('mailbox')) {
           if (row.roomId === roomId && row.runId === run.runId && row.to === 'broadcast') discard(tx, row);
         }

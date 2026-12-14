@@ -966,17 +966,28 @@ test('alternates private debate sessions, answers an interruption and records th
   await replies.last().click();
   await expect(speeches.nth(1)).toBeFocused();
   for (const decision of ['pro', 'con', 'draw', 'stop']) await expect(panel.getByTestId(`debate-decision-${decision}`)).toBeEnabled();
+  const basis = { note: '客流数据仍然不足。\n需要补充夜班预算。', argumentIds: [waiting.arguments[1]!.id, waiting.arguments[3]!.id] };
+  await speeches.nth(1).getByRole('checkbox').check();
+  await speeches.nth(3).getByRole('checkbox').check();
+  await panel.getByTestId('debate-note').fill(basis.note);
   const deciding = page.waitForResponse(response => response.url().endsWith(hostPath) && response.request().method() === 'POST' &&
     response.request().postDataJSON()?.action?.type === 'debateDecision');
   await panel.getByTestId('debate-decision-con').click();
   const response = await deciding;
-  expect(response.request().postDataJSON().action).toEqual({ type: 'debateDecision', decision: 'con', version: waiting.version });
+  expect(response.request().postDataJSON().action).toEqual({ type: 'debateDecision', decision: 'con', version: waiting.version, basis });
   expect(await response.json()).toMatchObject({ ok: true });
   await expect(panel.getByTestId('debate-verdict')).toHaveAttribute('data-verdict', 'con');
   await page.reload();
   await reopenRoom(page, title);
   await expect(panel).toHaveAttribute('data-phase', 'ended');
   await expect(panel.getByTestId('debate-verdict')).toHaveAttribute('data-verdict', 'con');
+  const recorded = panel.getByTestId('debate-basis');
+  await expect(recorded.locator('p').first()).toHaveText(basis.note);
+  await expect(recorded.getByRole('button')).toHaveText(['#2', '#4']);
+  await recorded.getByRole('button').last().click();
+  await expect(speeches.nth(3)).toBeFocused();
+  expect((await queryRoom(page, id)).debate?.basis).toEqual(basis);
+  await expect(panel.getByRole('checkbox')).toHaveCount(0);
   await expect(panel).not.toContainText('E2E_PRIVATE_');
   expect(turns).toHaveLength(4);
   expect(dsh.requests).toHaveLength(6);
@@ -1140,7 +1151,8 @@ test(dagScenario, async ({ page, dsh }) => {
   const statuses = async () => Object.fromEntries((await pipeline())?.pipelineSteps?.map(step => [step.nodeId, step.status]) ?? []);
   try {
     await expect.poll(() => [...started].sort(), { timeout: 60_000 }).toEqual(['A', 'B', 'C']);
-    expect(await statuses()).toEqual({ A: 'completed', B: 'running', C: 'running', D: 'pending' });
+    // 模型请求可能先于领取回执写入。保持两个分支阻塞，直到读模型也确认并行运行。
+    await expect.poll(statuses, { timeout: 60_000 }).toEqual({ A: 'completed', B: 'running', C: 'running', D: 'pending' });
     releaseBranches();
     await expect.poll(statuses, { timeout: 60_000 }).toEqual({ A: 'completed', B: 'completed', C: 'running', D: 'pending' });
     expect(started.has('D')).toBe(false);

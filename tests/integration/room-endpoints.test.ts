@@ -424,7 +424,16 @@ describe('Task 8.2 房间 Host 接口', () => {
     expect(await f.action(action)).toMatchObject(forbidden);
     expect(f.decideDebate).not.toHaveBeenCalled();
     unwrap(await f.action(action, thirdRoomId));
-    expect(f.decideDebate).toHaveBeenCalledExactlyOnceWith(thirdRoomId, owner.userId, 'draw', 0);
+    expect(f.decideDebate).toHaveBeenCalledExactlyOnceWith(thirdRoomId, owner.userId, 'draw', 0, undefined);
+    const basis = { note: '证据不足', argumentIds: [] };
+    for (const patch of [{ decision: 'retry', basis }, { basis: { ...basis, note: ' ' } },
+      { basis: { ...basis, note: '字'.repeat(2001) } }, { basis: { ...basis, argumentIds: ['a', 'a'] } },
+      { basis: { ...basis, actorId: 'fake' } }]) {
+      expect(await raw({ ...action, ...patch })).toMatchObject(invalid);
+    }
+    expect(f.decideDebate).toHaveBeenCalledTimes(1);
+    unwrap(await f.action({ ...action, basis }, thirdRoomId));
+    expect(f.decideDebate).toHaveBeenLastCalledWith(thirdRoomId, owner.userId, 'draw', 0, basis);
   });
 
   it.each(['archiveRoom', 'stopForBudget'] as const)('辩论发言遇到 %s 时清除在途引用，等待用户重试', async operation => {

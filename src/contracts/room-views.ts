@@ -226,6 +226,7 @@ export interface RoomReadView extends RoomView, Readonly<RoomRecord> {
     phase: 'ready' | 'speaking' | 'waiting' | 'blocked' | 'ended';
     reason?: string;
     verdict?: 'pro' | 'con' | 'draw' | 'stop';
+    basis?: import('../types/debate').VerdictBasis;
     arguments: { id: string; side: 'pro' | 'con'; parentId?: string; text: string; respondsTo: string[] }[];
     inputs: { id: string; text: string }[];
     /** 当前发言派发时冻结的用户消息，不包含领取回合或内部投递 ID。 */

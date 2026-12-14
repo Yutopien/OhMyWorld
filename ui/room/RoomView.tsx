@@ -301,7 +301,7 @@ function RoomBody({ room, client, openTrajectory, embedded, renderMessage, openR
     </p>}
     {failure && <p role="alert">{failure}</p>}
     {panel !== 'timeline' && panel !== 'dashboard' && roundtableDecision}
-    {panel === 'timeline' && (room.mode === 'debate' && room.debate ? <DebatePanel room={room} client={client} /> : <>
+    {panel === 'timeline' && (room.mode === 'debate' && room.debate ? <DebatePanel key={room.roomId} room={room} client={client} /> : <>
       <MemberFilter room={room} readOnly={readOnly} change={change} />
       {eventFilter.controls}
       <RoomTimeline room={room} openTrajectory={openTrajectory} eventKinds={eventFilter.kinds} renderMessage={renderMessage} />

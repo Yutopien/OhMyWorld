@@ -79,7 +79,7 @@ export interface RoomUserServices {
   approvals: Pick<ApprovalManager, 'decide' | 'retryPlanMaterialization'>;
   reports: Pick<RoomMessageBus, 'readReport'>;
   coordinator: Pick<RunCoordinator, 'startPipeline' | 'onApprovalDecided' | 'reconcile' | 'releaseTemporary'>;
-  debate?: { decide(roomId: string, userId: string, decision: Extract<RoomAction, { type: 'debateDecision' }>['decision'], version: number): Promise<void> };
+  debate?: Pick<import('./debate-scheduling').DebateScheduling, 'decide'>;
   roundtableScheduling?: { decide(roomId: string, userId: string, decision: 'continue' | 'finish'): Promise<boolean> };
   rename(roomId: string, title: string): Promise<string>;
   validateModel: RoomSetup['validateModel'];
@@ -336,7 +336,7 @@ export class RoomOperations {
             !['pro', 'con', 'draw', 'stop', 'retry'].includes(action.decision)) {
           throw new RoomOperationError('room/forbidden', '无效的辩论裁决');
         }
-        await users.debate.decide(roomId, userId, action.decision, action.version);
+        await users.debate.decide(roomId, userId, action.decision, action.version, action.basis);
         return { accepted: true };
       }
       case 'rename': {

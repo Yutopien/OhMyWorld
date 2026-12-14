@@ -228,6 +228,7 @@ describe('Web 房间使用受控 Host 契约', () => {
       version: 7, phase: 'blocked', reason: 'interrupted', inputs: [], arguments: [] } }));
     render(<RoomView client={fixture.client} openTrajectory={vi.fn()} />);
     expect(await screen.findByText('发言已中断，请重试。')).toBeTruthy();
+    fireEvent.change(screen.getByTestId('debate-note'), { target: { value: '尚未决定的理由' } });
     fireEvent.click(screen.getByTestId('debate-decision-retry'));
     await waitFor(() => expect(fixture.recorded).toEqual([{ type: 'debateDecision', decision: 'retry', version: 7 }]));
   });

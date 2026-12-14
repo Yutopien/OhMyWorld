@@ -99,7 +99,8 @@ export type RoomAction =
     /** 圆桌摘要模型引用，传 null 恢复使用房间模型。 */
     summarizationModel?: ModelReference | null;
   } & RoomAdvancedSettingsPatch)
-  | { type: 'debateDecision'; decision: 'pro' | 'con' | 'draw' | 'stop' | 'retry'; version: number }
+  | { type: 'debateDecision'; decision: 'pro' | 'con' | 'draw' | 'stop' | 'retry'; version: number;
+      basis?: import('../types/debate').VerdictBasis }
   | { type: 'roundtableDecision'; decision: 'continue' | 'finish' }
   | { type: 'createTask'; runId: string; input: TaskDraft }
   | { type: 'updateTask'; runId: string; input: TaskUpdate }

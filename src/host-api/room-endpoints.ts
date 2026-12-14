@@ -9,6 +9,8 @@ import type { RoomOperations } from '../application';
 import type { RoomSetup, TemplateCatalog } from '../domain';
 import type { RecoveryCoordinator } from '../recovery';
 import type { LedgerChange, RunLedger } from '../storage';
+import { validVerdictBasis } from '../types/debate';
+import type { VerdictBasis } from '../types/debate';
 import { validDebateNames } from '../types/rooms';
 import { tableSchemas } from '../types';
 import type { AgentRecord, PipelineDefinition, RoomRecord } from '../types';
@@ -69,7 +71,9 @@ const actionSchema = z.discriminatedUnion('type', [
   }).refine(settings => settings.mode === 'debate'
     ? !!settings.debate && !settings.selection && !settings.deliveryPolicy && !Object.keys(settings.config ?? {}).length
     : !settings.debate) }),
-  z.strictObject({ type: z.literal('debateDecision'), decision: z.enum(['pro', 'con', 'draw', 'stop', 'retry']), version: z.int().nonnegative() }),
+  z.strictObject({ type: z.literal('debateDecision'), decision: z.enum(['pro', 'con', 'draw', 'stop', 'retry']), version: z.int().nonnegative(),
+    basis: z.custom<VerdictBasis>(validVerdictBasis).optional(),
+  }).refine(action => action.decision !== 'retry' || action.basis === undefined),
   z.strictObject({ type: z.literal('rename'), title: text }),
   z.strictObject({ type: z.literal('display'), memberId: id.optional(), visible: z.boolean().optional(), onlyRoot: z.boolean().optional() }),
   z.strictObject({ type: z.literal('settings'), ...advancedSettings, maxMembers: advancedSettings.maxMembers.nullable(),
