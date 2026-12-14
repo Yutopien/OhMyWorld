@@ -598,6 +598,9 @@
     "已达轮次上限，新增意见仅记录，不再安排发言": "The round limit has been reached. New comments will be recorded without scheduling further speeches.",
     "裁决或停止将立即结束辩论，操作不可撤销。": "A verdict or stop ends the debate immediately. This cannot be undone.",
     "查看用户消息": "View user message",
-    "查看论点": "View argument"
+    "查看论点": "View argument",
+    "本次发言包含的用户消息": "User messages included in this turn",
+    "正方回应": "Pro reply",
+    "反方回应": "Con reply"
   }
 }

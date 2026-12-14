@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { RoomMessageBus } from '../bus';
 import { budgetBlocksExecution } from '../domain/BudgetMonitor';
+import { matchesDebateArgument } from '../domain/debate-argument';
 import { transitionMailbox, transitionRun } from '../state-machines';
 import type { LedgerReader, LedgerTransaction, RunLedger } from '../storage';
 import { TopologyEngine } from '../topology';
@@ -28,6 +29,10 @@ function current(reader: LedgerReader, roomId: string) {
       run.mode !== 'debate' || run.roomId !== roomId || run.debate.phase === 'ended') return;
   const side = run.debate.arguments.length % 2 === 0 ? 'pro' : 'con';
   return { room, config, run, state: run.debate, member: reader.get('agents', config[side]), side } as const;
+}
+
+function isOpponentArgument(live: NonNullable<ReturnType<typeof current>>, row: MailboxRecord | undefined): row is MailboxRecord {
+  return matchesDebateArgument(live.run, live.config, live.state.arguments.at(-1), row) && row.targetId === live.config[live.side];
 }
 
 function save(tx: LedgerTransaction, run: RunRecord, state: DebateState) {
@@ -88,8 +93,8 @@ export class DebateScheduling {
         return;
       }
       const parentId = state.arguments.at(-1)?.id;
-      const parent = parentId && tx.get('mailbox', parentId);
-      if (parent && parent.roomId === roomId && parent.runId === run.runId && parent.targetId === member.agentId) {
+      const parent = parentId ? tx.get('mailbox', parentId) : undefined;
+      if (isOpponentArgument(live, parent)) {
         const complete = transitionMailbox(parent.status, { type: 'business_completed', matches: true });
         if (complete) tx.put('mailbox', { ...parent, status: complete.status });
       }
@@ -122,8 +127,12 @@ export class DebateScheduling {
       engine.init(agents, { debate: config });
       const decision = engine.selectNextSpeaker({ debate: state });
       if (decision.agentId !== member.agentId) return;
-      const parent = decision.parentId && tx.get('mailbox', decision.parentId);
-      const peer = parent && parent.status === 'queued' && parent.targetId === member.agentId;
+      const parent = decision.parentId ? tx.get('mailbox', decision.parentId) : undefined;
+      if (decision.parentId && !isOpponentArgument(live, parent)) {
+        save(tx, run, blocked(state, 'delivery_failed'));
+        return;
+      }
+      const peer = parent?.status === 'queued';
       const id = peer ? parent.messageId : randomUUID();
       const active = { id, inputIds: [...(decision.inputIds ?? [])] };
       save(tx, run, { ...state, phase: 'speaking', active });
@@ -146,8 +155,7 @@ export class DebateScheduling {
   allowDelivery(row: MailboxRecord) {
     const live = current(this.options.ledger, row.roomId);
     return live?.run.status === 'running' && live.state.phase === 'speaking' && live.state.active?.id === row.messageId &&
-      live.state.arguments.at(-1)?.id === row.messageId && live.member?.agentId === row.targetId &&
-      row.from === live.config[live.side === 'pro' ? 'con' : 'pro'] && row.to === 'broadcast' && row.kind === 'notice';
+      live.member?.agentId === row.targetId && isOpponentArgument(live, row);
   }
 
   async context(roomId: string, id: string, message?: MailboxRecord) {
@@ -162,9 +170,8 @@ export class DebateScheduling {
       // 手工重试不会重新发布已入账的论点。只从策略许可的引用重建该席位的提示。
       const parentId = state.arguments.at(-1)?.id;
       const opponent = message ?? (parentId ? ledger.get('mailbox', parentId) : undefined);
-      if (parentId && (!opponent || opponent.roomId !== roomId || opponent.targetId !== member.agentId ||
-          opponent.from !== config[side === 'pro' ? 'con' : 'pro'] || opponent.kind !== 'notice' || opponent.to !== 'broadcast' ||
-          opponent.messageId !== parentId || !plan.messages.some(ref => ref.kind === 'message' && ref.contentRef === parentId))) {
+      if (parentId && (!isOpponentArgument(live, opponent) ||
+          !plan.messages.some(ref => ref.kind === 'message' && ref.contentRef === parentId))) {
         throw new Error('论点引用不匹配');
       }
       const originals = new Map((await this.options.readInputs(roomId)).map(input => [input.originalMessageId, input]));
@@ -214,7 +221,9 @@ export class DebateScheduling {
         const status = transitionRun(running, decision === 'stop' ? { type: 'terminate' } : { type: 'finish', result: 'completed' });
         if (!status) throw new Error('辩论已结束');
         save(tx, { ...run, status }, { ...state, phase: 'ended', verdict: decision });
-        for (const row of tx.list('mailbox')) if (row.roomId === roomId && row.to === 'broadcast') discard(tx, row);
+        for (const row of tx.list('mailbox')) {
+          if (row.roomId === roomId && row.runId === run.runId && row.to === 'broadcast') discard(tx, row);
+        }
       }
       tx.put('audit', { auditId: randomUUID(), actorId: userId, roomId, action: `debate/${decision}`,
         targetType: 'run', targetId: run.runId, detail: { version }, createdAt: Date.now() }, 'missing');

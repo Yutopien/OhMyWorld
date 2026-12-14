@@ -7,6 +7,7 @@ import type {
 import { roomPhase } from '../contracts/room-dashboard';
 import type { RoomDashboardEntry } from '../contracts/room-dashboard';
 import { totalTokens } from '../domain/BudgetMonitor';
+import { matchesDebateArgument } from '../domain/debate-argument';
 import { ExecutionGraph } from '../domain/TaskManager';
 import type { LedgerReader, LedgerTableName } from '../storage';
 import { tableSchemas } from '../types';
@@ -82,8 +83,14 @@ function snapshotRoom(ledger: LedgerReader, roomId: string) {
   const steps = ledger.list('pipeline_steps').filter(row => pipelineIds.has(row.runId));
   const checkpoints = ledger.list('checkpoints').filter(row => runIds.has(row.runId) &&
     (row.subjectType !== 'task' || !hiddenTasks.has(row.subjectId)));
-  const messages = ledger.list('mailbox').filter(row => row.roomId === roomId &&
-    (row.taskId === undefined || !hiddenTasks.has(row.taskId)));
+  const debateRun = room.mode === 'debate' ? runs.find(run => run.mode === 'debate' && run.debate) : undefined;
+  const config = room.configSnapshot.debate;
+  const points = debateRun && new Map(debateRun.debate?.arguments.map(point => [point.id, point]));
+  const messages = ledger.list('mailbox').filter(row => {
+    if (row.roomId !== roomId || (row.taskId !== undefined && hiddenTasks.has(row.taskId))) return false;
+    const point = points?.get(row.messageId);
+    return !point || !!(debateRun && config && matchesDebateArgument(debateRun, config, point, row));
+  });
   const reports = ledger.list('reports').filter(row => row.roomId === roomId && runIds.has(row.runId) &&
     (row.taskId === undefined || !hiddenTasks.has(row.taskId)));
   const interrupts = ledger.list('interrupts').filter(row => row.roomId === roomId);
@@ -680,6 +687,7 @@ export class RoomReadModels {
     }
     const debate = config && state && data.room.mode === 'debate' && {
       ...config, phase: state.phase, version: state.version,
+      ...(state.phase === 'speaking' && state.active && { activeInputIds: [...state.active.inputIds] }),
       ...(state.reason && { reason: state.reason }), ...(state.verdict && { verdict: state.verdict }),
       arguments: state.arguments.map(node => ({ ...node, text: messages.get(node.id)?.content ?? '' })),
       inputs: state.inputs.map(({ id }) => ({ id, text: originals.get(id) ?? '' })),

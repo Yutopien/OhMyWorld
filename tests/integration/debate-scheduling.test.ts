@@ -8,6 +8,7 @@ import { DebateScheduling } from '../../src/application/debate-scheduling';
 import { UserInputFanout } from '../../src/application/UserInputFanout';
 import { RoomMessageBus, type RoomPublishRequest } from '../../src/bus';
 import { RunLedger } from '../../src/storage';
+import { RoomReadModels } from '../../src/views/room-read-models';
 import type { AgentRecord } from '../../src/types';
 
 const roomId = 'host';
@@ -217,6 +218,32 @@ describe('辩论调度与真实账本、总线', () => {
     await f.debate.onUserInput(roomId, 'private');
     expect(f.deliveries).toHaveLength(3);
     expect(f.state().arguments.at(-1)?.respondsTo).toEqual(['u1', 'u2']);
+  });
+
+  it.each(['queued', 'claimed'] as const)('重试时拒绝引用同房间其他运行的 %s 消息，修复后可继续', async status => {
+    const f = await fixture();
+    await f.debate.onUserInput(roomId, 'u1');
+    await f.claim(pro, 'p1');
+    const { messageId } = await f.bus.publish(request(pro, 'p1'));
+    await f.finish(pro, 'p1');
+    await f.claim(con, 'c1');
+    await f.finish(con, 'c1');
+    const original = f.ledger.get('mailbox', messageId)!;
+    await f.ledger.transaction(tx => tx.put('mailbox', { ...original, status, runId: 'other', content: '其他运行内容' }));
+    await f.debate.decide(roomId, 'user', 'retry', f.state().version);
+    expect(f.state()).toMatchObject({ phase: 'blocked', reason: 'delivery_failed' });
+    expect(f.state().active).toBeUndefined();
+    expect(f.deliveries).toHaveLength(2);
+    expect(f.ledger.get('mailbox', messageId)?.status).toBe(status);
+    const views = new RoomReadModels({ ledger: f.ledger });
+    const view = await views.getRoom(roomId);
+    expect(view?.debate?.arguments[0]?.text).toBe('');
+    expect(JSON.stringify(view)).not.toContain('其他运行内容');
+    expect(JSON.stringify(await views.listTimeline(roomId))).not.toContain('其他运行内容');
+    await f.ledger.transaction(tx => tx.put('mailbox', original));
+    await f.debate.decide(roomId, 'user', 'retry', f.state().version);
+    expect(f.deliveries.at(-1)?.text).toContain('公开论点-p1');
+    expect(f.deliveries).toHaveLength(3);
   });
 
   it('重开账本后由收轮证据恢复已发表论点，只唤醒一次对手', async () => {

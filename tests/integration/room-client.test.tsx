@@ -175,6 +175,11 @@ describe('Web 房间使用受控 Host 契约', () => {
     expect(document.activeElement).toBe(points[0]);
     fireEvent.click(within(points[0]!).getByRole('button', { name: '查看用户消息 #1' }));
     expect(document.activeElement).toBe(inputs[0]);
+    expect(inputs[0]!.textContent).toContain('正方回应 #1');
+    expect(inputs[0]!.textContent).toContain('反方回应 #2');
+    expect(within(inputs[2]!).queryByRole('button')).toBeNull();
+    fireEvent.click(within(inputs[1]!).getByRole('button', { name: '查看论点 #2' }));
+    expect(document.activeElement).toBe(points[1]);
     fireEvent.click(screen.getByRole('button', { name: '房间设置' }));
     fireEvent.change(screen.getByLabelText('房间总预算'), { target: { value: '200' } });
     fireEvent.click(screen.getByRole('button', { name: '保存预算' }));

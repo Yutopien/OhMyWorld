@@ -29,6 +29,10 @@ export function DebatePanel({ room, client }: { room: RoomReadView; client: Room
   };
   const numberById = new Map(points.map((point, index) => [point.id, index + 1]));
   const inputById = new Map(inputs.map((input, index) => [input.id, index + 1]));
+  const replies = { pro: new Map<string, string>(), con: new Map<string, string>() };
+  for (const point of points) {
+    for (const id of point.respondsTo) replies[point.side].set(id, point.id);
+  }
   const references = (kind: 'input' | 'point', ids: string[]) => ids.map((id, index) => {
     const number = (kind === 'input' ? inputById : numberById).get(id);
     const label = t(kind === 'input' ? '查看用户消息' : '查看论点');
@@ -47,6 +51,9 @@ export function DebatePanel({ room, client }: { room: RoomReadView; client: Room
     <p>{sideName('pro')} / {sideName('con')}</p>
     <p role="status">{t('轮次')} {round} / {maxRounds} · {t(phases[phase])}
       {(phase === 'speaking' || phase === 'blocked') && ` · ${sideName(current)}`}</p>
+    {phase === 'speaking' && debate.activeInputIds && <p data-testid="debate-active-inputs">
+      {t('本次发言包含的用户消息')} · {debate.activeInputIds.length ? references('input', debate.activeInputIds) : t('无')}
+    </p>}
     {reason && <p className="rm-alert">{t(reasons.get(reason) ?? reason)}</p>}
     {verdict && <strong data-testid="debate-verdict" data-verdict={verdict}>{t('裁决结果')} · {t(verdicts[verdict])}</strong>}
     {writable && <>
@@ -72,10 +79,15 @@ export function DebatePanel({ room, client }: { room: RoomReadView; client: Room
     </>}
     {error && <p role="alert">{error}</p>}
     {inputs.length > 0 && <section><h4>{t('用户消息')}</h4>
-      {inputs.map((input, index) => <p key={input.id} id={`${prefix}-input-${index + 1}`} tabIndex={-1} data-testid="debate-input">#{index + 1} {input.text}</p>)}
+      {inputs.map((input, index) => <p key={input.id} id={`${prefix}-input-${index + 1}`} tabIndex={-1} data-testid="debate-input">
+        #{index + 1} {input.text}
+        {(['pro', 'con'] as const).map(side => {
+          const reply = replies[side].get(input.id);
+          return reply && <small key={side}> · {t(side === 'pro' ? '正方回应' : '反方回应')} {references('point', [reply])}</small>;
+        })}
+      </p>)}
       {(['pro', 'con'] as const).map(side => {
-        const answered = new Set(points.filter(point => point.side === side).flatMap(point => point.respondsTo));
-        const pending = inputs.flatMap(input => answered.has(input.id) ? [] : [input.id]);
+        const pending = inputs.flatMap(input => replies[side].has(input.id) ? [] : [input.id]);
         return <p key={side} data-testid={`debate-pending-${side}`}>
           {t(side === 'pro' ? '正方未回应' : '反方未回应')} · {pending.length ? references('input', pending) : t('无')}
         </p>;

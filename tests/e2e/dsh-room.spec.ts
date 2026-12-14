@@ -907,6 +907,10 @@ test('alternates private debate sessions, answers an interruption and records th
     await expect.poll(() => turns.slice()).toEqual(['pro']);
     await send(interruption);
     await expect(panel.getByTestId('debate-input').filter({ hasText: interruption })).toBeVisible();
+    const active = (await queryRoom(page, id)).debate!;
+    expect(active.activeInputIds).toEqual([active.inputs[0]!.id]);
+    expect(active).not.toHaveProperty('active');
+    await expect(panel.getByTestId('debate-active-inputs').getByRole('button')).toHaveText(['#1']);
     expect(turns).toEqual(['pro']);
   } finally {
     gate.abort();
@@ -936,6 +940,13 @@ test('alternates private debate sessions, answers an interruption and records th
   await expect(panel).toHaveAttribute('data-phase', 'waiting');
   await expect(speeches).toContainText(argumentsByTurn);
   expect((await queryRoom(page, id)).debate).toEqual(waiting);
+  expect(waiting).not.toHaveProperty('activeInputIds');
+  const replies = panel.getByTestId('debate-input').nth(1).getByRole('button');
+  await expect(replies).toHaveText(['#3', '#2']);
+  await replies.first().click();
+  await expect(speeches.nth(2)).toBeFocused();
+  await replies.last().click();
+  await expect(speeches.nth(1)).toBeFocused();
   for (const decision of ['pro', 'con', 'draw', 'stop']) await expect(panel.getByTestId(`debate-decision-${decision}`)).toBeEnabled();
   const deciding = page.waitForResponse(response => response.url().endsWith(hostPath) && response.request().method() === 'POST' &&
     response.request().postDataJSON()?.action?.type === 'debateDecision');
