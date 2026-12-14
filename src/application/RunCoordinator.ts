@@ -17,6 +17,7 @@ import type {
   RoomRecord, RunRecord, TaskRecord,
 } from '../types';
 import type { RoundtableDiscussion } from './roundtable-discussion';
+import type { DebateScheduling } from './debate-scheduling';
 import type { RoundtableScheduling } from './roundtable-scheduling';
 
 /** 模型回合结束的四种异常原因与正常完成。 */
@@ -52,6 +53,7 @@ export interface RunCoordinatorOptions {
   /** 观察圆桌正常收轮并刷新共享三栏快照。 */
   roundtable?: Pick<RoundtableDiscussion, 'onTurnEnd'>;
   /** 接入圆桌策略，正常与异常收轮都回到同一发言调度入口。 */
+  debate?: Pick<DebateScheduling, 'onInboxClaimed' | 'onTurnEnd'>;
   roundtableScheduling?: Pick<RoundtableScheduling, 'onTurnEnd'>;
   /** 区分圆桌广播、主持人点名与成员私聊。 */
   readTurnInputSources?: (sessionId: string, turn: string) => readonly Record<string, unknown>[];
@@ -309,6 +311,10 @@ export class RunCoordinator {
 
   /** 领取回执是任务真正开工的唯一信号：写 running、claimedTurn 与开始检查点。 */
   async onInboxClaimed(input: InboxClaimedInput): Promise<{ claimed: readonly string[]; resumed: readonly string[] }> {
+    if (this.options.ledger.get('rooms', input.roomId)?.mode === 'debate') {
+      await this.options.debate?.onInboxClaimed(input);
+      return { claimed: [], resumed: [] };
+    }
     const scope = this.scopeFor(input);
     const snapshot = this.snapshot(scope);
     if (!snapshot || snapshot.room.status !== 'active' || !['pending', 'running', 'waiting_approval'].includes(snapshot.run.status)) {
@@ -352,6 +358,10 @@ export class RunCoordinator {
   async onTurnEnd(input: TurnEndInput): Promise<{ settled: readonly { subjectId: string; state: string }[] }> {
     const turn = String(input.turn);
     const room = this.options.ledger.get('rooms', input.roomId);
+    if (room?.mode === 'debate') {
+      await this.options.debate?.onTurnEnd(input);
+      return { settled: [] };
+    }
     if (room?.mode === 'roundtable') {
       if (room.status === 'active') {
         try {

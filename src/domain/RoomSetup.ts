@@ -9,7 +9,7 @@ import type { BudgetConfig, ModelReference } from '../types/configuration';
 import { pipelineDefinition } from '../types/pipelines';
 import type { PipelineDefinition, PipelineNode, PipelineRecord } from '../types/pipelines';
 import { ROOM_ADVANCED_DEFAULTS } from '../types';
-import { roomSchema } from '../types/rooms';
+import { roomSchema, validDebateNames } from '../types/rooms';
 import type { RoomConfigSnapshot, RoomRecord } from '../types/rooms';
 import { dictionary, jsonObject, nonblank, oneOf, shape } from '../types/schema';
 import { validateRepository } from './GitWorktrees';
@@ -20,9 +20,9 @@ import type {
   TemplateExpectedVersion, ValidateOutputSchema, ValidatePipeline,
 } from './TemplateCatalog';
 
-type LiveRoomMode = Exclude<RoomRecord['mode'], 'debate'>;
+type LiveRoomMode = RoomRecord['mode'];
 type SnapshotMember = NonNullable<RoomConfigSnapshot['members']>[number];
-type RoomConfigInput = Omit<RoomConfigSnapshot, 'configVersion' | 'workingDirectory' | 'model' | 'members' | 'pipeline'>;
+type RoomConfigInput = Omit<RoomConfigSnapshot, 'configVersion' | 'workingDirectory' | 'model' | 'members' | 'pipeline' | 'debate'>;
 type SetupLedger = Pick<RunLedger, 'get' | 'list' | 'transaction'>;
 
 export interface TemplateSelection {
@@ -40,6 +40,7 @@ export interface CreateRoomInput {
   workspace: string;
   title: string;
   mode: LiveRoomMode;
+  debate?: NonNullable<RoomConfigSnapshot['debate']>;
   budget?: BudgetConfig;
   rootBudget?: BudgetConfig;
   model: ModelReference;
@@ -85,6 +86,10 @@ export class RoomSetupError extends Error {
 }
 
 const rootRole: Record<LiveRoomMode, { name: string; role: string; rolePrompt: string }> = {
+  debate: {
+    name: '主持人', role: 'moderator',
+    rolePrompt: '你是中立的辩论主持人。程序安排双方交替发言，裁决权属于用户。不要代替辩手发言或宣布胜负。',
+  },
   roundtable: {
     name: '主持人', role: 'moderator',
     rolePrompt: '你是圆桌主持人。点名、发言顺序和轮转由程序按规则调度，你不需要也不应该替程序安排谁先发言。你的职责是开题说明讨论目标、在需要时补充背景、并在收轮时归纳各方立场。默认不参与轮流发言；若房间开启主持人参与讨论，你按普通参会者发言，同样不指挥他人。',
@@ -228,6 +233,10 @@ export class RoomSetup {
       !Object.hasOwn(rootRole, input.mode) || (input.rootAgentId ?? input.rootSessionId) !== input.rootSessionId) {
       invalid('房间须绑定原生根 Session、可用模式及模型引用');
     }
+    if ((input.config && Object.hasOwn(input.config, 'debate')) || (input.mode === 'debate'
+      ? !validDebateNames(input.debate) || input.selection !== undefined || input.deliveryPolicy !== undefined ||
+        Object.keys(input.config ?? {}).some(key => key !== 'sandbox')
+      : input.debate !== undefined)) invalid('辩论须指定辩题、不同的正反方名称和 1 至 20 轮，不能混用其他模式配置');
     const request: CreateRoomInput = structuredClone(input);
     const id = request.rootSessionId;
     if (this.creating.has(id) || this.options.ledger.get('rooms', id)) {
@@ -270,6 +279,13 @@ export class RoomSetup {
       promptProfile: { ...configuredRoot.promptProfile, rolePrompt },
     };
     const roster = [root, ...members.slice(1)];
+    if (request.debate) {
+      for (const side of ['pro', 'con'] as const) {
+        roster.push({ localId: side, parentLocalId: root.localId, name: request.debate[side].trim(), role: side,
+          model: request.model, tools: { allow: ['room_message'] }, promptProfile: { rolePrompt: side === 'pro'
+            ? '你是正方辩手，请支持辩题，回应反方论据和用户补充。' : '你是反方辩手，请反对辩题，回应正方论据和用户补充。' } });
+      }
+    }
     const localBindings = this.bindingInput(selection);
     const template = selection.pipelineTemplateId === undefined ? undefined
       : await this.pipelineTemplate(workspace, selection.pipelineTemplateId);
@@ -292,6 +308,12 @@ export class RoomSetup {
     }
     const records = proposedMembers(room, roster, rootSessionId, () => this.newId('member'));
     const rootRecord = records.get(root.localId)!;
+    if (request.debate) {
+      const pro = records.get('pro')!.agentId;
+      const con = records.get('con')!.agentId;
+      if (new Set([rootSessionId, pro, con]).size !== 3) invalid('辩论成员必须绑定独立会话');
+      room.configSnapshot.debate = { topic: request.debate.topic.trim(), pro, con, maxRounds: request.debate.maxRounds };
+    }
     const pipeline = definition === undefined ? undefined
       : this.bindPipeline(room.roomId, this.newId('pipeline'), definition, records, localBindings);
     room.configSnapshot = { ...room.configSnapshot, members: roster, ...(pipeline ? { pipeline: withPipeline(pipeline) } : {}) };
@@ -306,6 +328,7 @@ export class RoomSetup {
       if (pipeline) tx.put('pipelines', pipeline, 'missing');
       if (initialRunId) tx.put('runs', {
         runId: initialRunId, roomId: room.roomId, mode, status: 'running', configVersion: room.configSnapshot.configVersion,
+        ...(mode === 'debate' && { debate: { version: 0, phase: 'ready' as const, arguments: [], inputs: [] } }),
         planVersion: 0, activeGateCount: 0, startedAt: at, updatedAt: at,
       }, 'missing');
     });
@@ -318,6 +341,7 @@ export class RoomSetup {
 
   async reselect(roomId: string, workspace: string, selection: TemplateSelection): Promise<RoomSetupResult> {
     const current = requireWritableRoom(this.options.ledger, roomId, workspace);
+    if (current.mode === 'debate') invalid('辩论房间不能重选模板');
     if (!isSelection(selection) || (!selection.organizationTemplateId && !selection.pipelineTemplateId && !selection.reportingStyle)) {
       invalid('须明确选择要重选的模板或汇报样板');
     }

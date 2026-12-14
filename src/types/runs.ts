@@ -1,5 +1,6 @@
 import { RUN_STATUSES } from '../state-machines';
 import { roomMode } from './configuration';
+import { debateState } from './debate';
 import { defineTable, nonblank, nonnegativeInteger, oneOf, positiveInteger, shape, timestamp } from './schema';
 import type { Infer } from './schema';
 
@@ -14,6 +15,7 @@ export const runSchema = defineTable('runId', shape({
   activeGateCount: nonnegativeInteger,
   updatedAt: timestamp,
 }, {
+  debate: debateState,
   rootTaskId: nonblank,
   currentTaskId: nonblank,
   currentPlanId: nonblank,

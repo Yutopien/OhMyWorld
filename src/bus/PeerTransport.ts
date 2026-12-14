@@ -59,20 +59,22 @@ function matchesNativeMessage(message: MailboxRecord, evidence: unknown): boolea
 }
 
 /** 把已放行的房间消息送入 DSH Inbox，并核对实时或持久的原生证据。 */
+export type PeerContext = string | { content: string; source: { roomId: string; originalMessageIds?: string[] } };
+
 export class PeerTransport {
   constructor(private readonly sourceMode: 'multiagent-room' | 'agent-message' = 'multiagent-room') {}
 
-  async deliver(agent: NativeAgent, message: MailboxRecord, context: string, senderName = message.from): Promise<void> {
+  async deliver(agent: NativeAgent, message: MailboxRecord, context: PeerContext, senderName = message.from): Promise<void> {
     if (!canFollowup(agent)) throw new TypeError('DSH Agent does not expose followup()');
 
-    const content = [{ type: 'text' as const, text: context === '' ? message.content : context }];
+    const content = [{ type: 'text' as const, text: typeof context === 'string' ? context || message.content : context.content }];
     let source: NativeUserMessage['source'];
     if (this.sourceMode === 'agent-message') {
       if (message.senderSessionId === undefined) throw new TypeError('Relay delivery requires senderSessionId');
       source = { kind: 'agent-message', form: 'relay', senderSessionId: message.senderSessionId };
       content.unshift({ type: 'text', text: `Agent ${senderName}${relayReference(message)}` });
     } else {
-      source = { kind: 'multiagent-room', ...roomIdentity(message) };
+      source = { ...(typeof context === 'string' ? {} : context.source), kind: 'multiagent-room', ...roomIdentity(message) };
     }
 
     await agent.followup({ id: randomUUID(), role: 'user', content, source });

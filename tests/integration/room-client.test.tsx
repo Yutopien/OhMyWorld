@@ -103,6 +103,94 @@ describe('Web 房间使用受控 Host 契约', () => {
       budget: { limit, policy: 'alert' } } }]));
   });
 
+  it('辩论建房校验去空格后的名字与轮次，使用独立顶层配置', async () => {
+    const model = { provider: 'test', model: 'native' };
+    const actions: RoomAction[] = [];
+    const client = new RoomClient('room', async (_url, init) => {
+      const request = JSON.parse(String(init?.body)) as RoomHostRequest;
+      if (request.operation === 'changes') return new Response(JSON.stringify({ ok: false,
+        error: { code: 'room/setup-required', message: '当前会话尚未配置房间' } }));
+      if (request.operation === 'action') actions.push(request.action);
+      return new Response(JSON.stringify({ ok: true, value: [model] }));
+    });
+    render(<RoomView client={client} nativeModel={model} openTrajectory={vi.fn()} />);
+    await within(await screen.findByLabelText('主控模型')).findByRole('option', { name: 'test / native' });
+    fireEvent.change(screen.getByLabelText('协作模式'), { target: { value: 'debate' } });
+    const fill = (key: string, value: string) => fireEvent.change(screen.getByTestId('debate-' + key), { target: { value } });
+    const form = screen.getByTestId('multiagent-room-create');
+    fill('topic', ' 公共交通应免费 ');
+    fill('pro', ' 甲');
+    fill('con', '甲 ');
+    fireEvent.submit(form);
+    expect(screen.getByRole('alert').textContent).toContain('互不重名');
+    fill('con', '乙');
+    fill('max-rounds', '21');
+    fireEvent.submit(form);
+    expect(actions).toEqual([]);
+    fill('max-rounds', '2');
+    fireEvent.submit(form);
+    await waitFor(() => expect(actions).toEqual([{ type: 'create', settings: { mode: 'debate', model,
+      budget: { limit: 0, policy: 'alert' }, debate: { topic: '公共交通应免费', pro: '甲', con: '乙', maxRounds: 2 } } }]));
+  });
+
+  it('辩论插话只发给根会话，显示回应关系并带版本裁决，结束后关闭操作', async () => {
+    const debate = { topic: '公共交通应免费', pro: 'worker', con: 'other', maxRounds: 2, version: 4, phase: 'speaking' as const,
+      inputs: [{ id: 'i', text: '考虑成本' }], arguments: [{ id: 'p', text: '可减少拥堵', side: 'pro' as const, respondsTo: ['i'] }] };
+    const fixture = transport(room({ mode: 'debate', debate }), (view, action) => action.type === 'debateDecision'
+      ? { ...view, debate: { ...debate, phase: 'ended', verdict: 'draw' } } : view);
+    render(<RoomView client={fixture.client} openTrajectory={vi.fn()} />);
+    expect((await screen.findByTestId('debate-argument')).textContent).toContain('回应用户消息 #1');
+    expect(screen.getByRole('status').textContent).toContain('反方');
+    expect(screen.queryByTestId('debate-decision-retry')).toBeNull();
+    fireEvent.change(screen.getByTestId('debate-message'), { target: { value: ' 补充数据 ' } });
+    fireEvent.click(screen.getByTestId('debate-send'));
+    await waitFor(() => expect(screen.getByTestId<HTMLTextAreaElement>('debate-message').value).toBe(''));
+    fireEvent.click(screen.getByTestId('debate-decision-draw'));
+    expect((await screen.findByTestId('debate-verdict')).textContent).toContain('平局');
+    expect(screen.queryByTestId('debate-message')).toBeNull();
+    expect(screen.queryByTestId('debate-decision-pro')).toBeNull();
+    expect(fixture.recorded).toEqual([{ type: 'chat', agentId: 'room', text: '补充数据' },
+      { type: 'debateDecision', decision: 'draw', version: 4 }]);
+  });
+
+  it('辩论到达上限后列出双方未回应的消息编号，保留房间预算入口', async () => {
+    const fixture = transport(room({ mode: 'debate', debate: { topic: '辩题', pro: 'worker', con: 'other', maxRounds: 1,
+      version: 7, phase: 'waiting', inputs: [{ id: 'a', text: '开场' }, { id: 'b', text: '插话' }, { id: 'c', text: '追问' }],
+      arguments: [{ id: 'one', side: 'pro', text: '正方论点', respondsTo: ['a'] },
+        { id: 'two', side: 'con', text: '反方回应', respondsTo: ['a', 'b'], parentId: 'one' }] } }));
+    render(<RoomView client={fixture.client} openTrajectory={vi.fn()} />);
+    expect((await screen.findByTestId('debate-pending-pro')).textContent).toBe('正方未回应 · #2, #3');
+    expect(screen.getByTestId('debate-pending-con').textContent).toBe('反方未回应 · #3');
+    expect(screen.getByText('已达轮次上限，新增意见仅记录，不再安排发言')).toBeTruthy();
+    const warning = screen.getByText('裁决或停止将立即结束辩论，操作不可撤销。');
+    const inputs = screen.getAllByTestId('debate-input');
+    const points = screen.getAllByTestId('debate-argument');
+    expect(warning.compareDocumentPosition(inputs[0]!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const scrollIntoView = vi.fn();
+    inputs[1]!.scrollIntoView = scrollIntoView;
+    fireEvent.click(within(screen.getByTestId('debate-pending-pro')).getByRole('button', { name: '查看用户消息 #2' }));
+    expect(scrollIntoView).toHaveBeenCalledWith({ block: 'center' });
+    expect(document.activeElement).toBe(inputs[1]);
+    fireEvent.click(within(points[1]!).getByRole('button', { name: '查看论点 #1' }));
+    expect(document.activeElement).toBe(points[0]);
+    fireEvent.click(within(points[0]!).getByRole('button', { name: '查看用户消息 #1' }));
+    expect(document.activeElement).toBe(inputs[0]);
+    fireEvent.click(screen.getByRole('button', { name: '房间设置' }));
+    fireEvent.change(screen.getByLabelText('房间总预算'), { target: { value: '200' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存预算' }));
+    await waitFor(() => expect(fixture.recorded).toEqual([{ type: 'raiseBudget', limit: 200 }]));
+    expect(screen.queryByRole('button', { name: '终止全部' })).toBeNull();
+  });
+
+  it('发言中断后展示原因并允许用户按版本重试', async () => {
+    const fixture = transport(room({ mode: 'debate', debate: { topic: '辩题', pro: 'worker', con: 'other', maxRounds: 2,
+      version: 7, phase: 'blocked', reason: 'interrupted', inputs: [], arguments: [] } }));
+    render(<RoomView client={fixture.client} openTrajectory={vi.fn()} />);
+    expect(await screen.findByText('发言已中断，请重试。')).toBeTruthy();
+    fireEvent.click(screen.getByTestId('debate-decision-retry'));
+    await waitFor(() => expect(fixture.recorded).toEqual([{ type: 'debateDecision', decision: 'retry', version: 7 }]));
+  });
+
   it('建房可填写五项高级设置，并和模式设置一起发给 Host', async () => {
     const model = { provider: 'test', model: 'native' };
     const actions: RoomAction[] = [];

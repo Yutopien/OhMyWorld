@@ -334,6 +334,32 @@ describe('RoomSetup', () => {
     expect(ledger.get('rooms', 'tree-room')?.configSnapshot.gitWorktrees).toBe(true);
   });
 
+  it('辩论建房先校验配置，再创建两名独立的同模型常驻辩手并等待开场', async () => {
+    const createRuntime = vi.fn(async () => {});
+    const { rooms, ledger } = await setup({ createRuntime });
+    const debate = { topic: ' 公共交通应免费 ', pro: ' 甲 ', con: '乙', maxRounds: 20 };
+    const request = createInput('debate', { mode: 'debate', debate });
+    for (const invalid of [createInput('debate', { mode: 'debate' }), { ...request, selection: {} },
+      { ...request, debate: { ...debate, con: '甲' } }, { ...request, debate: { ...debate, maxRounds: 21 } },
+      { ...request, config: { maxRounds: 3 } }, createInput('debate', { debate })]) {
+      await expect(rooms.create(invalid)).rejects.toMatchObject({ code: 'room/invalid-config' });
+    }
+    expect(ledger.list('rooms')).toHaveLength(0);
+    const result = await rooms.create(request);
+    expect(createRuntime).toHaveBeenCalledTimes(2);
+    expect(result.root).toMatchObject({ role: 'moderator', name: '主持人' });
+    expect(result.members).toHaveLength(2);
+    for (const [i, member] of result.members.entries()) {
+      expect(member).toMatchObject({ ...model, sessionId: member.agentId, name: ['甲', '乙'][i], lifecycle: 'resident',
+        tools: { allow: ['room_message'] },
+        inRoster: true, status: 'active', parentAgentId: 'debate' });
+    }
+    expect(new Set([result.root, ...result.members].map(item => item.sessionId)).size).toBe(3);
+    expect(result.room.configSnapshot.debate).toEqual({ topic: '公共交通应免费', maxRounds: 20,
+      pro: result.members[0]!.agentId, con: result.members[1]!.agentId });
+    expect(ledger.get('runs', result.initialRunId!)?.debate).toEqual({ phase: 'ready', version: 0, inputs: [], arguments: [] });
+  });
+
   it('用不同根 Session 隔离同名房间和预算，拦截不可用模型与越权模板引用', async () => {
     const validateModel = vi.fn(candidate => { if (candidate.model === 'missing') throw new Error('模型不在目录中'); });
     const configureRoot = vi.fn<NonNullable<RoomSetupOptions['configureRoot']>>(async root => {

@@ -29,6 +29,7 @@ export interface UserInputFanoutOptions {
   /** 读取根 Session 的用户发言；缺省时由调用方直接传入本批输入。 */
   readRootInput?: (sessionId: string) => Promise<readonly RootUserInput[] | undefined>;
   /** 把广播消息注入成员自己的原生 Session。 */
+  deliverDebate?: (member: AgentRecord, message: ReturnType<UserInputFanout['debateInput']>, isCurrent: () => boolean) => Promise<boolean>;
   deliver: (member: AgentRecord, message: UserBroadcastMessage, isCurrent: () => boolean) => boolean | void | Promise<boolean | void>;
 }
 
@@ -49,8 +50,8 @@ export class UserInputFanout {
   /** 读取根 Session 的全部用户发言后广播；调用方可传入本批输入避免重复读取。 */
   async fanout(roomId: string, inputs?: readonly RootUserInput[]): Promise<{ deliveredTo: readonly string[]; messages: readonly UserBroadcastMessage[] }> {
     const room = this.options.ledger.get('rooms', roomId);
-    if (!room || (room.mode !== 'roundtable' && room.mode !== 'debate')) {
-      throw new UserInputFanoutError('room/invalid-kind', '仅自由圆桌和辩论使用用户广播');
+    if (room?.mode !== 'roundtable' || room.status !== 'active') {
+      throw new UserInputFanoutError('room/invalid-kind', '仅活动圆桌允许全员广播，辩论按发言顺序投递');
     }
     const members = this.options.ledger.list('agents').filter(agent => agent.roomId === roomId);
     const root = members.find(agent => agent.parentAgentId === undefined && agent.inRoster);
@@ -83,6 +84,21 @@ export class UserInputFanout {
       originalMessageId: input.originalMessageId,
     };
     return await this.options.deliver(member, message, isCurrent) === false ? undefined : message;
+  }
+
+  /** 同一发言席位只唤醒一次。用户原话随本次原生输入注入，业务邮箱仍仅保存对手论点。 */
+  debateInput(roomId: string, messageId: string, heading: string, inputs: readonly RootUserInput[]) {
+    const originalMessageIds = inputs.map(input => input.originalMessageId);
+    return {
+      content: [heading, ...inputs.map(input => `【广播】${input.text}`)].join('\n\n'),
+      source: { kind: 'multiagent-room', roomId, messageId, ...(inputs.length && {
+        broadcast: true, originalMessageId: originalMessageIds[0], originalMessageIds,
+      }) },
+    };
+  }
+
+  async deliverDebate(member: AgentRecord, input: ReturnType<UserInputFanout['debateInput']>, isCurrent: () => boolean) {
+    return this.options.deliverDebate?.(member, input, isCurrent) ?? false;
   }
 
   /** 单条用户发言的广播入口，供原生事件适配层逐条调用。 */

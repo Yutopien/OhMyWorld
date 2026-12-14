@@ -8,6 +8,8 @@ export type {
   TopologyStrategy, TopologyTask,
 } from './TopologyEngine';
 
+/** 正反双方轮流回应用户，轮次耗尽后等待裁决。 */
+export { DebateStrategy } from './strategies/debate';
 /** 自由圆桌的点名、轮转、举手与轮次上限规则。 */
 export { RoundtableStrategy, DEFAULT_ROUND_LIMIT } from './strategies/roundtable';
 /** 主管-专员按负责人、依赖、审批与写范围选择可并行任务。 */

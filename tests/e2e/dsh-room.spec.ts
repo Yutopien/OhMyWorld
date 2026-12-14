@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { expect, test as base, type Locator, type Page } from '@playwright/test';
-import type { RoomHostRequest, RoomHostResult, RoomSkillOption } from '../../src/contracts';
+import type { RoomCreateSettings, RoomHostRequest, RoomHostResult, RoomSkillOption } from '../../src/contracts';
 import type { RoomReadView } from '../../src/contracts/room-views';
 
 const provider = 'room-release';
@@ -44,9 +44,11 @@ interface ModelRequest {
   tools?: { function: { name: string } }[];
 }
 
-type ModelAnswer = { text: string; tokens?: number } | { tool: string; args: object } | { hold: true };
+type ToolAnswer = { tool: string; args: object; draft?: string };
+type ModelAnswer = { text: string; tokens?: number } | ToolAnswer | { hold: true };
 type ModelScript = (request: ModelRequest) => ModelAnswer | Promise<ModelAnswer>;
-type Mode = 'roundtable' | 'supervisor' | 'pipeline';
+type Mode = RoomCreateSettings['mode'];
+type DebateSettings = NonNullable<RoomCreateSettings['debate']>;
 
 function text(message: ModelMessage): string {
   if (typeof message.content === 'string') return message.content;
@@ -62,7 +64,7 @@ function input(request: ModelRequest): string {
   return message ? userInput(message) : '';
 }
 
-function scriptedTool(request: ModelRequest, tool: string, args: object): ModelAnswer {
+function scriptedTool(request: ModelRequest, tool: string, args: object): ToolAnswer {
   expect(request.tools?.map(item => item.function.name), `DSH model request exposes ${tool}`).toContain(tool);
   return { tool, args };
 }
@@ -163,7 +165,8 @@ class DshWeb {
       } : { content: answer.text };
       const tokens = 'tokens' in answer ? answer.tokens ?? 20 : 20;
       const frames = [
-        chunk({ role: 'assistant', ...completion }, null),
+        ...('draft' in answer ? [chunk({ role: 'assistant', content: answer.draft }, null), chunk(completion, null)] :
+          [chunk({ role: 'assistant', ...completion }, null)]),
         chunk({}, 'tool' in answer ? 'tool_calls' : 'stop'),
         chunk({}, null, { prompt_tokens: tokens, completion_tokens: 8, total_tokens: tokens + 8 }),
       ];
@@ -311,9 +314,18 @@ async function queryRoom(page: Page, roomId: string): Promise<RoomReadView> {
   return host(page, { operation: 'query', roomId, query: { type: 'room' } });
 }
 
-async function createRoom(page: Page, web: DshWeb, title: string, mode: Mode, options: { budget?: number; autonomous?: boolean; additional?: boolean; gitWorktrees?: boolean } = {}) {
+async function createRoom(page: Page, web: DshWeb, title: string, mode: Mode, options: {
+  budget?: number; autonomous?: boolean; additional?: boolean; gitWorktrees?: boolean; debate?: DebateSettings;
+} = {}) {
   const form = await openCreate(page, web, options.additional);
   await form.getByLabel('协作模式').selectOption(mode);
+  if (options.debate) {
+    const { topic, pro, con, maxRounds } = options.debate;
+    await form.getByTestId('debate-topic').fill(topic);
+    await form.getByTestId('debate-pro').fill(pro);
+    await form.getByTestId('debate-con').fill(con);
+    await form.getByTestId('debate-max-rounds').fill(String(maxRounds));
+  }
   if (options.gitWorktrees) await form.locator('input[name=gitWorktrees]').check();
   await form.getByLabel('房间名称').fill(title);
   await form.getByLabel('房间总预算').fill(String(options.budget ?? 1_000_000));
@@ -326,7 +338,9 @@ async function createRoom(page: Page, web: DshWeb, title: string, mode: Mode, op
   const response = await creating;
   const outcome: RoomHostResult<unknown> = await response.json();
   if (!outcome.ok) throw new Error(`${outcome.error.code}: ${outcome.error.message}`);
-  const id: string = response.request().postDataJSON().roomId;
+  const creation = response.request().postDataJSON();
+  if (options.debate) expect(creation.action.settings.debate).toEqual(options.debate);
+  const id: string = creation.roomId;
   await expect(room(page).getByRole('heading', { name: title, exact: true })).toBeVisible();
   expect((await queryRoom(page, id)).configSnapshot.workingDirectory).toBe(await realpath(web.workspace));
   return id;
@@ -836,13 +850,107 @@ test('acknowledges a token budget alert', async ({ page, dsh }) => {
   expect((await queryRoom(page, id)).budgetAlertState).toBe('acknowledged');
 });
 
-test('shows debate as read-only', async ({ page, dsh }) => {
-  const form = await openCreate(page, dsh);
-  await form.getByLabel('协作模式').selectOption('debate');
-  await expect(form.getByText('对抗辩论目前仅供查看', { exact: true })).toBeVisible();
-  await expect(form.getByRole('button', { name: '创建房间', exact: true })).toHaveCount(0);
-  await expect(room(page).getByLabel('房间消息', { exact: true })).toHaveCount(0);
+test('alternates private debate sessions, answers an interruption and records the user verdict', async ({ page, dsh }) => {
+  const title = '发布验收：对抗辩论';
+  const debate = { topic: '图书馆应延长开放时间吗？', pro: '夜读代表', con: '运营代表', maxRounds: 2 };
+  const opening = 'E2E_DEBATE_OPEN 请从读者需求出发';
+  const interruption = 'E2E_DEBATE_COST 请回应夜班成本';
+  const argumentsByTurn = ['延时开放能服务晚归读者', '回应夜班成本：人力预算不足', '可用预约制降低成本', '预约制仍需安排值班'];
+  const turns: string[] = [];
+  const gate = new AbortController();
+  const interrupted = once(gate.signal, 'abort');
+  dsh.script = async request => {
+    const prompt = request.messages.map(userInput).findLast(message => /【辩论·(正方|反方)】/.test(message));
+    if (!prompt) {
+      expect([opening, interruption]).toContain(input(request));
+      return { text: '主持人已收到意见。' };
+    }
+    const side = prompt.includes('【辩论·正方】') ? 'pro' : 'con';
+    const turn = turns.length;
+    turns.push(side);
+    expect(turn).toBeLessThan(argumentsByTurn.length);
+    expect(side).toBe(turn % 2 === 0 ? 'pro' : 'con');
+    const context = request.messages.map(text).join('\n');
+    expect(context).toContain(debate.topic);
+    expect(context).not.toContain(`E2E_PRIVATE_${side === 'pro' ? 'con' : 'pro'}`);
+    if (turn === 0) {
+      expect(prompt).toContain(opening);
+      await interrupted;
+    } else {
+      expect(prompt).toContain(argumentsByTurn[turn - 1]!);
+      if (turn === 1 || turn === 2) expect(prompt).toContain(`【广播】${interruption}`);
+    }
+    // Stream a private assistant draft before the tool call that ends the turn.
+    return { draft: `E2E_PRIVATE_${side}_${turn}`,
+      ...scriptedTool(request, 'room_message', { kind: 'notice', to: 'broadcast', content: argumentsByTurn[turn] }) };
+  };
+
+  const id = await createRoom(page, dsh, title, 'debate', { debate });
+  const view = await queryRoom(page, id);
+  expect(view.members).toHaveLength(3);
+  expect(new Set(view.members.map(member => member.sessionId)).size).toBe(3);
+  expect(view.debate).toMatchObject({ phase: 'ready', arguments: [], inputs: [] });
+  for (const side of ['pro', 'con'] as const) {
+    expect(view.members.find(member => member.name === debate[side])).toMatchObject({
+      agentId: view.debate![side], parentAgentId: view.rootAgentId, lifecycle: 'resident', inRoster: true, status: 'active',
+    });
+  }
+  const panel = room(page).getByTestId('debate-panel');
+  const send = async (message: string) => {
+    await room(page).getByTestId('debate-message').fill(message);
+    await room(page).getByTestId('debate-send').click();
+  };
+  await expect(panel).toContainText(debate.topic);
   expect(dsh.requests).toHaveLength(0);
+  try {
+    await send(opening);
+    await expect.poll(() => turns.slice()).toEqual(['pro']);
+    await send(interruption);
+    await expect(panel.getByTestId('debate-input').filter({ hasText: interruption })).toBeVisible();
+    expect(turns).toEqual(['pro']);
+  } finally {
+    gate.abort();
+  }
+  await expect(panel).toHaveAttribute('data-phase', 'waiting');
+  const speeches = panel.getByTestId('debate-argument');
+  await expect(speeches).toHaveCount(4);
+  await expect(speeches).toContainText(argumentsByTurn);
+  expect(turns).toEqual(['pro', 'con', 'pro', 'con']);
+  expect(await speeches.evaluateAll(items => items.map(item => item.getAttribute('data-side')))).toEqual(turns);
+  await expect(panel).not.toContainText('E2E_PRIVATE_');
+  await expect(panel.getByTestId('debate-verdict')).toHaveCount(0);
+  const publicView = await queryRoom(page, id);
+  expect(JSON.stringify(publicView)).not.toContain('E2E_PRIVATE_');
+  const waiting = publicView.debate!;
+  expect(waiting.phase).toBe('waiting');
+  expect(waiting.arguments.map(item => item.text)).toEqual(argumentsByTurn);
+  expect(waiting.inputs.map(item => item.text)).toEqual([opening, interruption]);
+  const opinion = waiting.inputs[1]!;
+  expect(waiting.arguments.map(item => item.respondsTo.includes(opinion.id))).toEqual([false, true, true, false]);
+  expect(waiting.arguments.slice(1).map(item => item.parentId)).toEqual(waiting.arguments.slice(0, -1).map(item => item.id));
+
+  await dsh.stop();
+  await dsh.start();
+  await page.goto(dsh.url);
+  await reopenRoom(page, title);
+  await expect(panel).toHaveAttribute('data-phase', 'waiting');
+  await expect(speeches).toContainText(argumentsByTurn);
+  expect((await queryRoom(page, id)).debate).toEqual(waiting);
+  for (const decision of ['pro', 'con', 'draw', 'stop']) await expect(panel.getByTestId(`debate-decision-${decision}`)).toBeEnabled();
+  const deciding = page.waitForResponse(response => response.url().endsWith(hostPath) && response.request().method() === 'POST' &&
+    response.request().postDataJSON()?.action?.type === 'debateDecision');
+  await panel.getByTestId('debate-decision-con').click();
+  const response = await deciding;
+  expect(response.request().postDataJSON().action).toEqual({ type: 'debateDecision', decision: 'con', version: waiting.version });
+  expect(await response.json()).toMatchObject({ ok: true });
+  await expect(panel.getByTestId('debate-verdict')).toHaveAttribute('data-verdict', 'con');
+  await page.reload();
+  await reopenRoom(page, title);
+  await expect(panel).toHaveAttribute('data-phase', 'ended');
+  await expect(panel.getByTestId('debate-verdict')).toHaveAttribute('data-verdict', 'con');
+  await expect(panel).not.toContainText('E2E_PRIVATE_');
+  expect(turns).toHaveLength(4);
+  expect(dsh.requests).toHaveLength(6);
 });
 
 test(worktreeScenario, async ({ page, dsh }) => {

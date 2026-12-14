@@ -15,7 +15,7 @@ const scenarios = [
   'runs an A to B pipeline with a verified manifest and artifact files',
   'restarts DSH and continues work from the recovery drawer',
   'acknowledges a token budget alert',
-  'shows debate as read-only',
+  'alternates private debate sessions, answers an interruption and records the user verdict',
   'commits and merges an isolated member worktree',
   'runs parallel B and C worktrees and joins only their direct outputs at D',
 ];

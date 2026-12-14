@@ -91,7 +91,9 @@ export class ToolGuard {
 
   private roomToolError(agent: RoomToolAgent | undefined, name: RoomToolName): RoomToolError | undefined {
     const location = agent && this.operations.findToolMember(identity(agent));
-    if (location?.room?.status !== 'active' || location.member.status !== 'active' || location.room.mode === 'debate') {
+    if (location?.room?.status !== 'active' || location.member.status !== 'active' ||
+        (location.room.mode === 'debate' && (name !== 'room_message' || !location.room.configSnapshot.debate ||
+          ![location.room.configSnapshot.debate.pro, location.room.configSnapshot.debate.con].includes(location.member.agentId)))) {
       return new RoomToolError('room/forbidden', '该工具仅对活跃房间成员开放');
     }
     const { member, room } = location;

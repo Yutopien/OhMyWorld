@@ -9,6 +9,7 @@ import type { RoomOperations } from '../application';
 import type { RoomSetup, TemplateCatalog } from '../domain';
 import type { RecoveryCoordinator } from '../recovery';
 import type { LedgerChange, RunLedger } from '../storage';
+import { validDebateNames } from '../types/rooms';
 import { tableSchemas } from '../types';
 import type { AgentRecord, PipelineDefinition, RoomRecord } from '../types';
 import type { RoomReadModels } from '../views';
@@ -60,11 +61,15 @@ const advancedSettings = {
 
 const actionSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('create'), settings: z.strictObject({
-    mode: z.enum(['roundtable', 'supervisor', 'pipeline']), title: text.optional(), model, budget: roomBudget.optional(),
+    debate: z.custom<NonNullable<RoomRecord['configSnapshot']['debate']>>(validDebateNames).optional(),
+    mode: z.enum(['roundtable', 'supervisor', 'pipeline', 'debate']), title: text.optional(), model, budget: roomBudget.optional(),
     rootBudget: budget.optional(), selection: selection.optional(),
     config: z.strictObject({ ...advancedSettings, gitWorktrees: z.boolean().optional(), executionMode: executionMode.optional(), maxRounds: count.optional(),
       summarizationModel: model.optional() }).optional(), deliveryPolicy: deliveryPolicy.optional(),
-  }) }),
+  }).refine(settings => settings.mode === 'debate'
+    ? !!settings.debate && !settings.selection && !settings.deliveryPolicy && !Object.keys(settings.config ?? {}).length
+    : !settings.debate) }),
+  z.strictObject({ type: z.literal('debateDecision'), decision: z.enum(['pro', 'con', 'draw', 'stop', 'retry']), version: z.int().nonnegative() }),
   z.strictObject({ type: z.literal('rename'), title: text }),
   z.strictObject({ type: z.literal('display'), memberId: id.optional(), visible: z.boolean().optional(), onlyRoot: z.boolean().optional() }),
   z.strictObject({ type: z.literal('settings'), ...advancedSettings, maxMembers: advancedSettings.maxMembers.nullable(),
@@ -317,7 +322,12 @@ export class RoomEndpoints {
       }
     }
     if (!room) forbidden();
-    if (action.type !== 'restoreRoom' && (room.status !== 'active' || room.mode === 'debate')) {
+    if (room.mode === 'debate') {
+      const allowed = ['archiveRoom', 'restoreRoom', 'acknowledgeBudget', 'raiseBudget', 'stopForBudget'];
+      if (room.configSnapshot.debate) allowed.push('chat', 'debateDecision');
+      if (!allowed.includes(action.type) || (action.type === 'chat' && action.agentId !== roomId)) forbidden();
+    } else if (action.type === 'debateDecision') forbidden();
+    if (action.type !== 'restoreRoom' && room.status !== 'active') {
       fail('room/read-only', '当前房间仅可查看');
     }
     if ('runId' in action) this.checkRun(roomId, action.runId);

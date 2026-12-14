@@ -12,8 +12,8 @@ function participants(agents: readonly TopologyAgent[]): readonly TopologyAgent[
   return agents.filter(agent => agent.lifecycle === 'resident' && agent.inRoster && agent.status === 'active');
 }
 
-/** 汇总完成、失败和产物引用，供三种策略共用同一输出形状。 */
-function summarize(results: readonly TopologyResult[]): TopologyResultSummary {
+/** 汇总圆桌与辩论的完成、失败和产物引用。 */
+export function summarize(results: readonly TopologyResult[]): TopologyResultSummary {
   const artifacts: ArtifactReference[] = [];
   const outputRefs: string[] = [];
   let completed = 0;

@@ -365,7 +365,7 @@ describe('顺序流水线策略', () => {
 });
 
 describe('调度入口与跨模式约束', () => {
-  it('三种模式的上下文只按调用成员生成，辩论仅保留只读配置无法启动', () => {
+  it('四种模式的上下文只按调用成员生成', () => {
     const roundtable = new TopologyEngine('roundtable');
     roundtable.init([resident('jia'), resident('yi')]);
     const shared = { events: [{ eventSeq: 1, eventType: 'message' as const, actor: 'jia', target: 'broadcast', contentRef: 'session:1' }] };
@@ -385,18 +385,17 @@ describe('调度入口与跨模式约束', () => {
     expect(pipelineEngine.filterContext('agent-b', { steps: stepB, currentStepId: 'step-b' }).task?.subjectId).toBe('step-b');
     expect(pipelineEngine.filterContext('agent-c', { steps: stepB, currentStepId: 'step-b' }).task).toBeUndefined();
 
-    expect(() => new TopologyEngine('debate')).toThrowError(TopologyError);
-    try {
-      new TopologyEngine('debate');
-    } catch (error) {
-      expect((error as TopologyError).code).toBe('topology/debate-read-only');
-    }
+    const debate = new TopologyEngine('debate');
+    debate.init([resident('a'), resident('b')], { debate: { topic: '辩题', pro: 'a', con: 'b', maxRounds: 1 } });
+    const facts = { debate: { version: 1, phase: 'ready' as const, inputs: [{ id: 'user' }], arguments: [] } };
+    expect(debate.filterContext('a', facts).messages).toEqual([{ kind: 'user_input', contentRef: 'user' }]);
+    expect(debate.filterContext('host', facts).messages).toEqual([]);
   });
 
-  it('三种策略都能汇总完成与失败结果、产物引用', () => {
-    for (const mode of ['roundtable', 'supervisor', 'pipeline'] as const) {
+  it('四种策略都能汇总完成与失败结果、产物引用', () => {
+    for (const mode of ['roundtable', 'supervisor', 'pipeline', 'debate'] as const) {
       const engine = new TopologyEngine(mode);
-      engine.init([]);
+      engine.init([resident('a'), resident('b')], { debate: { topic: '辩题', pro: 'a', con: 'b', maxRounds: 1 } });
       const summary = engine.onFinish([
         { subjectId: 'one', status: 'completed', outputRef: 'manifest-one.json', artifacts: [{ path: 'one.ts' }] },
         { subjectId: 'two', status: 'failed' },

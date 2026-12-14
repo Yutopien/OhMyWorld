@@ -221,6 +221,14 @@ export interface RoomReadView extends RoomView, Readonly<RoomRecord> {
   readonly inactiveMembers?: readonly RoomMemberView[];
   /** 达到自由圆桌轮次上限后等待用户决定。 */
   readonly roundtableWaiting?: boolean;
+  readonly debate?: NonNullable<RoomRecord['configSnapshot']['debate']> & {
+    version: number;
+    phase: 'ready' | 'speaking' | 'waiting' | 'blocked' | 'ended';
+    reason?: string;
+    verdict?: 'pro' | 'con' | 'draw' | 'stop';
+    arguments: { id: string; side: 'pro' | 'con'; parentId?: string; text: string; respondsTo: string[] }[];
+    inputs: { id: string; text: string }[];
+  };
   readonly timeline: readonly RoomTimelineEventView[];
   readonly nodes: readonly RoomNodeView[];
   readonly edges: readonly RoomNodeEdgeView[];

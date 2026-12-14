@@ -5,6 +5,7 @@ import { realpath } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { templateStorageSpec, templateStore } from './host-api/template-store';
+import { DebateScheduling } from './application/debate-scheduling';
 import { DeliveryContext, RoomOperations, RoundtableConsensus, RoundtableDiscussion, RoundtableScheduling, RunCoordinator, UserInputFanout } from './application';
 import { PeerTransport, RoomMessageBus } from './bus';
 import type { RoomMessageBusOptions } from './bus';
@@ -295,7 +296,7 @@ const modePrompt: Record<RoomRecord['mode'], string> = {
   roundtable: '系统按点名、举手和加入顺序安排发言，收到点名或回应的成员应当回复。成员可用 room_message 向主持人发 notice，载荷设为 {"handRaise":true}。主持人负责串场和展示共识，不发表立场或投票。',
   supervisor: '主管分解目标并按房间执行模式提交计划。专员只处理授权任务，按合同记录产物并汇报阻塞。',
   pipeline: '按顺序完成分配的工序。读取前序清单和产物，写自己的 manifest 并提交节点结果。',
-  debate: '对抗辩论设置仅供查看。',
+  debate: '辩论由用户随时裁决。主持人只接收用户意见，不代判。正反方只在自己的发言轮逐条回应用户和对方，必须通过 room_message 向 broadcast 发一条 notice 公开完整论点和证据，不附加其他载荷。',
 };
 
 function roomEnvironment(room: RoomRecord): RuntimeRoomEnvironment {
@@ -531,15 +532,17 @@ async function attachNativeRoom(ctx: HostContext, native: NativeRoomServices, le
     discardCreation: member => runtime.discardCreation(member), onMemberCreated: () => bus.onAgentCreated(),
     reportMemberError: (_member, error) => onError(error),
   });
-  const fanout = new UserInputFanout({ ledger, async deliver(member, input, isCurrent) {
+  async function deliverInput(member: AgentRecord, input: { content: string; source: object }, isCurrent: () => boolean) {
     const target = await runtime.forDelivery(member);
     if (target.kind !== 'ready' || !isCurrent()) return false;
     target.agent.followup(nativeMessage(input.content, input.source));
     return true;
-  } });
+  }
+  const fanout = new UserInputFanout({ ledger, deliver: deliverInput, deliverDebate: deliverInput });
   const readInputs = (sessionId: string, turn: string) => readTurnInputSources(native.sessions.get(sessionId)?.snapshotEvents() ?? [], turn);
   const bus: RoomMessageBus = new RoomMessageBus({ ledger, runtime, transport, startupReconciliation: true,
-    allowDelivery: (message): boolean => roundtableScheduling.allowDelivery(message),
+    allowDelivery: (message): boolean => ledger.get('rooms', message.roomId)?.mode === 'debate'
+      ? debate.allowDelivery(message) : roundtableScheduling.allowDelivery(message),
     authorize(input) {
       if (input.actor.source === 'user') return owner(input.actor.userId);
       if (input.mode === 'roundtable' && input.actor.source === 'model' && input.actor.agent.lifecycle === 'resident' &&
@@ -556,18 +559,46 @@ async function attachNativeRoom(ctx: HostContext, native: NativeRoomServices, le
         binding?.attempt === (message.payload?.executionAttempt ?? 1) && ['assigned', 'ready'].includes(binding.status);
     },
     canReadReport: (roomId, userId, reader) => owner(userId) && reader.get('rooms', roomId) !== undefined,
-    buildContext: message => deliveryContext.buildContext(message),
+    buildContext: message => ledger.get('rooms', message.roomId)?.mode === 'debate'
+      ? debate.context(message.roomId, message.messageId, message) : deliveryContext.buildContext(message),
     readInboxEvidence: evidence.readInboxEvidence,
     // 在线结算由 EventHandlers 通知总线；离线结算证据由启动对账读取。
     readSenderTurn: () => undefined, onError,
-    onSignal: signal => { void coordinator.onDeliverySignal(signal).catch(onError); },
+    onSignal: signal => {
+      const { roomId, messageId } = signal.message;
+      if (ledger.get('rooms', roomId)?.mode !== 'debate') void coordinator.onDeliverySignal(signal).catch(onError);
+      else if (['unknown-target', 'needs_review', 'discarded'].includes(signal.kind) || signal.message.status === 'dead_letter') {
+        void debate.block(roomId, messageId, 'delivery_failed').catch(onError);
+      }
+    },
   } satisfies RoomMessageBusOptions);
   const tasks = new TaskManager({ ledger, appendAssignment: (tx, request) => bus.append(tx, request), systemBinding: (_reader, task) => task.assigneeId });
   const approvals = new ApprovalManager({ ledger, tasks });
   const completions = new CompletionWriter({ ledger, tasks, stageNodeApproval: (tx, facts) => approvals.stageNodeApproval(tx, facts) });
   const roundtableScheduling: RoundtableScheduling = new RoundtableScheduling({ ledger, bus, fanout, readTurnInputSources: readInputs,
     onChange: (roomId): void => endpoints.noteSessionChange(roomId), onError });
-  const coordinator = new RunCoordinator({ ledger, tasks, bus, roundtable, roundtableScheduling,
+  const debate: DebateScheduling = new DebateScheduling({ ledger, bus, fanout, onError, stop: member => runtime.stop(member),
+    async readInputs(roomId) {
+      return ((await readers.read(roomId))?.events ?? []).flatMap(raw => {
+        const event = objectRow(raw);
+        const data = objectRow(event?.data);
+        return event?.type === 'user/message' && objectRow(data?.source)?.kind === 'user' && typeof data?.id === 'string'
+          ? [{ originalMessageId: data.id, text: nativeInputText(event) }] : [];
+      });
+    },
+    async readTurns(sessionId) {
+      const events = (await readers.read(sessionId))?.events ?? [];
+      return events.flatMap(raw => {
+        const event = objectRow(raw);
+        const data = objectRow(event?.data);
+        if (event?.type !== 'turn/end' || !data) return [];
+        const turn = String(data.turn);
+        return readTurnInputSources(events, turn).flatMap(source => source.kind === 'multiagent-room' && typeof source.messageId === 'string'
+          ? [{ turn, id: source.messageId, completed: objectRow(data.reason)?.kind === 'completed' }] : []);
+      });
+    },
+  });
+  const coordinator = new RunCoordinator({ ledger, tasks, bus, roundtable, roundtableScheduling, debate,
     readTurnOutcome: evidence.readSenderTurn, readTurnInputSources: readInputs,
     temporary: {
       async create(member, parent) {
@@ -674,7 +705,7 @@ async function attachNativeRoom(ctx: HostContext, native: NativeRoomServices, le
     model: { messages: { ledger, bus }, tasks, results: completions, plans: approvals, members },
     lifecycle: { ledger, runtime: lifecycleRuntime, approvals, authorize: input => owner(input.userId) },
     budget: { monitor: budget, authorize: input => owner(input.userId) },
-    users: { ledger, tasks, members, approvals, reports: bus, coordinator, roundtableScheduling,
+    users: { ledger, tasks, members, approvals, reports: bus, coordinator, roundtableScheduling, debate,
       validateModel: model => setup.validateModel(model), resolveRole: (room, id) => setup.resolveRole(room, id),
       async rename(roomId, title) {
         const root = ledger.get('agents', roomId);
@@ -788,7 +819,13 @@ async function attachNativeRoom(ctx: HostContext, native: NativeRoomServices, le
   if (disposed()) return;
   const detachRecovery = recovery.attach();
   const events = new EventHandlers({ bus, coordinator, onError,
-    onInboxDiscarded: (roomId, sessionId, evidence) => roundtableScheduling.onInboxDiscarded(roomId, sessionId, evidence),
+    onInboxDiscarded(roomId, sessionId, evidence) {
+      if (ledger.get('rooms', roomId)?.mode !== 'debate') return roundtableScheduling.onInboxDiscarded(roomId, sessionId, evidence);
+      const source = objectRow(objectRow(evidence)?.source);
+      if (source?.kind === 'multiagent-room' && typeof source.messageId === 'string') {
+        void debate.block(roomId, source.messageId, 'delivery_failed').catch(onError);
+      }
+    },
     onActivityChanged: roomId => endpoints.noteSessionChange(roomId),
     locate(sessionId) {
       const member = ledger.get('agents', sessionId);
@@ -805,7 +842,7 @@ async function attachNativeRoom(ctx: HostContext, native: NativeRoomServices, le
     });
   } });
   const detachViewUpdates = source.on('session/event', (payload, raw) => {
-    void onRoomSessionEvent(ledger, endpoints, roundtableScheduling, payload, raw).catch(onError);
+    void onRoomSessionEvent(ledger, endpoints, roundtableScheduling, debate, payload, raw).catch(onError);
   });
   const detachBudget = bindBudgetEvents(source, id => budget.onSessionUsage(id), onError);
   const detachGate = ctx.on?.('llm/stream', (request, next) => (async function* () {
@@ -823,6 +860,7 @@ async function attachNativeRoom(ctx: HostContext, native: NativeRoomServices, le
     const root = ledger.get('agents', room.roomId);
     const agent = root && native.agents.get(root.agentId);
     if (root && agent?.status === 'idle') await configureRoot(root, room, agent);
+    if (room.mode === 'debate') await debate.recover(room.roomId);
     await bus.finishStartupReconciliation(room.roomId);
     roundtableScheduling.onRoomChanged(room.roomId);
   }
@@ -947,7 +985,7 @@ function nativeInputText(raw: unknown): string {
   }).join('\n');
 }
 
-async function onRoomSessionEvent(ledger: RunLedger, endpoints: RoomEndpoints, roundtable: RoundtableScheduling, payload: unknown, raw: unknown) {
+async function onRoomSessionEvent(ledger: RunLedger, endpoints: RoomEndpoints, roundtable: RoundtableScheduling, debate: DebateScheduling, payload: unknown, raw: unknown) {
   const input = objectRow(payload);
   const sessionId = objectRow(input?.session ?? input)?.id;
   if (typeof sessionId !== 'string') return;
@@ -964,8 +1002,9 @@ async function onRoomSessionEvent(ledger: RunLedger, endpoints: RoomEndpoints, r
     const title = data.title;
     if (room.title !== title) await ledger.update('rooms', room.roomId, current => ({ ...current, title, updatedAt: Date.now() }));
   }
-  if (room.status === 'active' && room.mode === 'roundtable' && event.type === 'user/message' && objectRow(data?.source)?.kind === 'user' && typeof data?.id === 'string') {
+  if (room.status === 'active' && (room.mode === 'roundtable' || room.mode === 'debate') && event.type === 'user/message' && objectRow(data?.source)?.kind === 'user' && typeof data?.id === 'string') {
     const text = nativeInputText(event);
-    if (text) roundtable.onUserInput(room.roomId, { originalMessageId: data.id, text });
+    if (text && room.mode === 'debate') await debate.onUserInput(room.roomId, data.id);
+    else if (text) roundtable.onUserInput(room.roomId, { originalMessageId: data.id, text });
   }
 }

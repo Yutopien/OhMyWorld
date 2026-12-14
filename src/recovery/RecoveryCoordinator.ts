@@ -223,6 +223,8 @@ export class RecoveryCoordinator {
     await ledger.recover();
     await ledger.transaction(tx => {
       for (const run of tx.list('runs').filter(row => !closedRuns.has(row.status))) {
+        // 辩论没有任务检查点。由 DebateScheduling 在原生会话和邮箱完成对账后核验席位。
+        if (run.mode === 'debate' && run.debate) continue;
         if (run.status === 'running') {
           const status = transitionRun(run.status, { type: 'require_review' });
           if (status) this.writeRun(tx, { ...run, status, reviewReason: restartPending });

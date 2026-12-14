@@ -6,6 +6,16 @@ import {
 } from './schema';
 import type { Infer } from './schema';
 
+const debateFields = shape({ topic: nonblank, pro: nonblank, con: nonblank, maxRounds: integerBetween(1, 20) });
+export type DebateConfig = Infer<typeof debateFields>;
+export const debate = (value: unknown): value is DebateConfig => debateFields(value) && value.pro.trim() !== value.con.trim();
+
+/** 建房时两方是显示名，快照中则是独立的常驻成员 ID。 */
+export function validDebateNames(value: unknown): value is DebateConfig {
+  return debate(value) && value.topic.length <= 65536 && [value.pro, value.con].every(name =>
+    name.length <= 512 && name.trim() !== '主持人' && !/[\r\n]/.test(name));
+}
+
 const snapshotMember = shape({ localId: nonblank, name: nonblank, role: nonblank }, {
   parentLocalId: nonblank,
   promptProfile,
@@ -33,6 +43,7 @@ const configSnapshot = shape({ configVersion: positiveInteger }, {
   model: modelReference,
   members: listOf(snapshotMember),
   pipeline: pipelineDefinition,
+  debate,
   memberVisibility: dictionary(boolean),
   onlyRoot: boolean,
   maxDepth: integerBetween(1, 5),

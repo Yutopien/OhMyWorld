@@ -79,6 +79,7 @@ export interface RoomUserServices {
   approvals: Pick<ApprovalManager, 'decide' | 'retryPlanMaterialization'>;
   reports: Pick<RoomMessageBus, 'readReport'>;
   coordinator: Pick<RunCoordinator, 'startPipeline' | 'onApprovalDecided' | 'reconcile' | 'releaseTemporary'>;
+  debate?: { decide(roomId: string, userId: string, decision: Extract<RoomAction, { type: 'debateDecision' }>['decision'], version: number): Promise<void> };
   roundtableScheduling?: { decide(roomId: string, userId: string, decision: 'continue' | 'finish'): Promise<boolean> };
   rename(roomId: string, title: string): Promise<string>;
   validateModel: RoomSetup['validateModel'];
@@ -88,7 +89,7 @@ export interface RoomUserServices {
 
 export type RoomBusinessAction = Extract<RoomAction, { type: 'rename' | 'display' | 'settings' | 'createTask' | 'updateTask' |
   'rework' | 'createMember' | 'removeMember' | 'configureMember' | 'exitGate' | 'approve' | 'reject' | 'retryPlanMaterialization' | 'openReport' |
-  'markReportRead' | 'chat' | 'steer' | 'startPipeline' | 'roundtableDecision' }>;
+  'markReportRead' | 'chat' | 'steer' | 'startPipeline' | 'roundtableDecision' | 'debateDecision' }>;
 
 export interface RoomOperationsOptions {
   ledger: Pick<RunLedger, 'get' | 'list'>;
@@ -167,7 +168,7 @@ export class RoomOperations {
 
   /** 消息联合入队后，返回账本中固化的收轮动作。 */
   async sendModelMessage(call: RoomModelCall, input: RoomModelMessage) {
-    const { member, room } = this.requireModelMember(call);
+    const { member, room } = this.requireModelMember(call, true);
     const { ledger, bus } = this.modelService('messages');
     return ledger.transaction(tx => {
       const scope = this.modelScope(member, room, call, input.taskId, tx);
@@ -259,11 +260,17 @@ export class RoomOperations {
     return { accepted: true, agentId: removed.agentId, status: removed.status };
   }
 
-  private requireModelMember(call: RoomModelCall) {
+  private requireModelMember(call: RoomModelCall, message = false) {
     const location = this.findToolMember(call);
     if (location?.room?.status !== 'active' || location.member.status !== 'active' ||
         (location.member.lifecycle === 'resident' && !location.member.inRoster) || !call.turn || !call.callId) {
       throw new RoomOperationError('room/forbidden', '模型只能用当前活跃房间成员的原生回合身份调用工具');
+    }
+    if (location.room.mode === 'debate') {
+      const debate = location.room.configSnapshot.debate;
+      if (!message || !debate || ![debate.pro, debate.con].includes(location.member.agentId)) {
+        throw new RoomOperationError('room/forbidden', '辩论仅允许辩手提交发言');
+      }
     }
     const actor = { source: 'model', agentId: location.member.agentId, senderTurn: call.turn } as const;
     return { member: location.member, room: location.room, actor };
@@ -319,7 +326,19 @@ export class RoomOperations {
     if (!userId.trim() || room?.status !== 'active') throw new RoomOperationError('room/forbidden', '此房间当前不接受用户写入');
     const actor = { source: 'user', userId } as const;
     const memberActor = { kind: 'user', id: userId } as const;
+    if (room.mode === 'debate' && (!room.configSnapshot.debate ||
+        (action.type !== 'rename' && action.type !== 'debateDecision' && !(action.type === 'chat' && action.agentId === roomId)))) {
+      throw new RoomOperationError('room/forbidden', '辩论房间仅接受主持人会话消息和用户裁决');
+    }
     switch (action.type) {
+      case 'debateDecision': {
+        if (room.mode !== 'debate' || !users.debate || !Number.isSafeInteger(action.version) || action.version < 0 ||
+            !['pro', 'con', 'draw', 'stop', 'retry'].includes(action.decision)) {
+          throw new RoomOperationError('room/forbidden', '无效的辩论裁决');
+        }
+        await users.debate.decide(roomId, userId, action.decision, action.version);
+        return { accepted: true };
+      }
       case 'rename': {
         const title = await users.rename(roomId, action.title);
         return this.changeRoomSettings(users, roomId, userId, { type: 'rename', title });
@@ -409,6 +428,10 @@ export class RoomOperations {
         const member = this.options.ledger.get('agents', action.agentId);
         if (member?.roomId !== roomId || member.status !== 'active' || !member.inRoster) {
           throw new RoomOperationError('room/unknown-target', '此成员当前不可用');
+        }
+        if (room.mode === 'debate' && !this.options.ledger.list('runs').some(run =>
+          run.roomId === roomId && isOpenRun(run) && run.debate && run.debate.phase !== 'ended')) {
+          throw new RoomOperationError('room/lifecycle-conflict', '当前辩论不接受新消息');
         }
         await users.directMessage(member, action.text, action.type);
         if (member.parentAgentId && (room.mode === 'supervisor' || room.mode === 'pipeline')) {
@@ -750,8 +773,12 @@ export class RoomOperations {
       if (action === 'budgetStopMember' && selected.length === 0) throw new RoomOperationError('room/unknown-target', '成员不在当前房间');
       effect.memberIds = selected.filter(member => member.status !== 'archived').map(member => member.agentId);
       const openRuns = runs.filter(isOpenRun);
-      if (action === 'budgetStopRoom') {
-        for (const run of openRuns) {
+      for (const run of openRuns) {
+        if (run.mode === 'debate' && run.debate) {
+          // 等待裁决没有在途发言，预算停止不能把已到上限的房间改成可重试。
+          if (run.debate.phase === 'waiting' || run.debate.phase === 'ended') continue;
+          tx.put('runs', { ...run, debate: blockDebate(run.debate, 'budget_exhausted'), updatedAt: at }, run.planVersion);
+        } else if (action === 'budgetStopRoom') {
           const status = transitionRun(run.status, { type: 'require_review' }) ?? run.status;
           this.writeRun(tx, run, status, at, 'budget_exhausted', 'budget_exhausted');
         }
@@ -910,7 +937,14 @@ export class RoomOperations {
           const run = tx.get('runs', runId);
           if (!run) continue;
           const status = transitionRun(run.status, { type: 'restore_archive', previousStatus: 'needs_review' });
-          if (status) this.writeRun(tx, run, status, at, 'archive', 'archive');
+          if (status === 'needs_review' && run.mode === 'debate' && run.debate && run.debate.phase !== 'ended') {
+            // 恢复运行只开放用户操作，已中断的发言须明确重试。
+            const { stopReason: _stop, reviewReason: _review, ...restored } = run;
+            const debate = run.debate.phase === 'speaking' ? blockDebate(run.debate, 'interrupted')
+              : { ...run.debate, version: run.debate.version + 1 };
+            const resumed = transitionRun(status, { type: 'continue', hasRunnableWork: true, waitingOnlyForApprovals: false });
+            tx.put('runs', { ...restored, status: resumed ?? status, debate, updatedAt: at }, run.planVersion);
+          } else if (status) this.writeRun(tx, run, status, at, 'archive', 'archive');
         }
       }
       tx.put('audit', { ...record, auditId: completionId(record), action: auditActions[action], createdAt: at,
@@ -1066,6 +1100,11 @@ export class RoomOperations {
 
 function rootMember(agents: readonly AgentRecord[]): AgentRecord | undefined {
   return agents.find(agent => agent.parentAgentId === undefined && agent.inRoster && agent.status === 'active');
+}
+
+function blockDebate(state: NonNullable<RunRecord['debate']>, reason: 'interrupted' | 'budget_exhausted'): NonNullable<RunRecord['debate']> {
+  const { active: _active, ...rest } = state;
+  return { ...rest, phase: 'blocked', reason, version: state.version + 1 };
 }
 
 function isOpenRun(run: RunRecord): boolean {

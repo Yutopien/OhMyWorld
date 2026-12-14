@@ -7,6 +7,8 @@ import { RoomDrawer } from '../room-drawer/RoomDrawer';
 import { RoomClientError, roomErrorText, useRoomOperation, useRoomText, useRoomView } from '../room-client';
 import type { RoomClient } from '../room-client';
 import { ModeSettings, RoomAdvancedSettingsFields, readRoomAdvancedSettings } from '../settings';
+import { validDebateNames } from '../../src/types/rooms';
+import { DebatePanel } from './DebatePanel';
 import { MemberFilter } from './MemberFilter';
 import { RoomChat } from './RoomChat';
 import { RoomTimeline, useRoomEventFilter } from './RoomTimeline';
@@ -60,7 +62,7 @@ function RoomCreate({ client, nativeModel }: { client: RoomClient; nativeModel?:
 
   async function create(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (mode === 'debate' || saving) return;
+    if (saving) return;
     const fields = new FormData(event.currentTarget);
     const selected = fields.get('model');
     const model = typeof selected === 'string' && selected !== '' ? models[Number(selected)] : undefined;
@@ -70,7 +72,15 @@ function RoomCreate({ client, nativeModel }: { client: RoomClient; nativeModel?:
     const pipelineTemplateId = String(fields.get('pipeline') ?? '');
     const summary = String(fields.get('summary') ?? '');
     const summarizationModel = summary === '' ? undefined : models[Number(summary)];
-    const advanced = readRoomAdvancedSettings(fields);
+    const debate = mode === 'debate' ? {
+      topic: String(fields.get('topic') ?? '').trim(), pro: String(fields.get('pro') ?? '').trim(),
+      con: String(fields.get('con') ?? '').trim(), maxRounds: Number(fields.get('maxRounds')),
+    } : undefined;
+    if (debate && !validDebateNames(debate)) {
+      setFailure(t('请填写辩题及与主持人互不重名的两位辩手，轮数为 1 至 20 的整数。'));
+      return;
+    }
+    const advanced = debate ? {} : readRoomAdvancedSettings(fields);
     if (!advanced) { setFailure(t('高级设置超出允许范围，请检查输入')); return; }
     const { maxMembers, ...limits } = advanced;
     const config: RoomCreateSettings['config'] = {
@@ -83,7 +93,7 @@ function RoomCreate({ client, nativeModel }: { client: RoomClient; nativeModel?:
       } }),
     };
     const settings: RoomCreateSettings = {
-      mode, ...(title && { title }), model: Number(selected) === nativeIndex && nativeModel ? nativeModel :
+      mode, ...(debate && { debate }), ...(title && { title }), model: Number(selected) === nativeIndex && nativeModel ? nativeModel :
         { provider: model.provider, model: model.model },
       budget: { limit: Number(fields.get('budget')), policy: fields.get('policy') === 'terminate' ? 'terminate' : 'alert' },
       ...((organizationTemplateId || pipelineTemplateId) && { selection: {
@@ -110,10 +120,18 @@ function RoomCreate({ client, nativeModel }: { client: RoomClient; nativeModel?:
         if (value === 'debate') setOrganizationId('');
       }
     }}>{Object.entries(modes).map(([value, label]) => <option key={value} value={value}>{t(label)}</option>)}</select></label>
-    {mode === 'debate' ? <p>{t('对抗辩论目前仅供查看')}</p> : <>
+    {mode === 'debate' ? <fieldset disabled={saving}>
+      <legend>{t('对抗辩论')}</legend>
+      <label>{t('辩题')}<textarea data-testid="debate-topic" name="topic" rows={2} maxLength={65536} required /></label>
+      <label>{t('正方名称')}<input data-testid="debate-pro" name="pro" maxLength={512} defaultValue={t('正方')} required /></label>
+      <label>{t('反方名称')}<input data-testid="debate-con" name="con" maxLength={512} defaultValue={t('反方')} required /></label>
+      <label>{t('轮次上限')}<input data-testid="debate-max-rounds" name="maxRounds" type="number" min={1} max={20} step={1} defaultValue={3} required /></label>
+      <small>{t('双方使用主控模型，各自独立发言。每轮正反方各发言一次，您可随时插话或裁决。')}</small>
+    </fieldset> : <>
       <p className="rm-muted">{t('同一工作区内，不同房间的写文件操作由用户或主控协调。')}</p>
       <label><input type="checkbox" name="gitWorktrees" />{t('为每位成员创建独立 Git 工作树')}</label>
       <p className="rm-muted">{t('需要有提交记录的 Git 仓库根目录。成员从当前提交开始，主控留在原目录。仅建房时可选，合并需手动确认。')}</p>
+    </>}
       <label>{t('房间名称')}<input name="title" /></label>
       <label>{t('主控模型')}<select name="model" value={chosenModel} onChange={event => setModelOverride(event.currentTarget.value)} required>
         <option value="">{t('选择 DSH 模型')}</option>
@@ -123,7 +141,7 @@ function RoomCreate({ client, nativeModel }: { client: RoomClient; nativeModel?:
       {mode === 'supervisor' && <label>{t('执行模式')}<select name="execution">
         <option value="approval-required">{t('审批后执行')}</option><option value="autonomous">{t('自主执行')}</option>
       </select></label>}
-      {templates.some(template => template.kind === 'organization') && <label>{t('组织模板')}
+      {mode !== 'debate' && templates.some(template => template.kind === 'organization') && <label>{t('组织模板')}
         <select name="organization" value={organizationId} onChange={event => setOrganizationId(event.currentTarget.value)}>
           <option value="">{t('从空房间开始')}</option>
           {templates.filter(template => template.kind === 'organization').map(template =>
@@ -148,13 +166,12 @@ function RoomCreate({ client, nativeModel }: { client: RoomClient; nativeModel?:
       </label>
       <small id={budgetHelpId} className="rm-muted">{t('0 表示不限预算')}</small>
       <label>{t('超限处理')}<select name="policy"><option value="alert">{t('提醒')}</option><option value="terminate">{t('终止')}</option></select></label>
-      <fieldset disabled={saving}>
+      {mode !== 'debate' && <fieldset disabled={saving}>
         <legend>{t('高级设置')}</legend>
         <RoomAdvancedSettingsFields />
-      </fieldset>
+      </fieldset>}
       {models.length === 0 && <p>{t('请先在 DSH 设置中配置模型渠道')}</p>}
       <button type="submit" disabled={saving || models.length === 0}>{t('创建房间')}</button>
-    </>}
     {(failure || catalogError) && <p role="alert">{failure ?? catalogError}</p>}
   </form>;
 }
@@ -206,6 +223,7 @@ function RoomBody({ room, client, openTrajectory, embedded, renderMessage, openR
   const [lifecycleNotice, setLifecycleNotice] = useState('');
   const lifecycle = useRoomOperation();
   const [decidingRoundtable, setDecidingRoundtable] = useState(false);
+  const archived = room.status === 'archived';
   const readOnly = room.status === 'archived' || room.mode === 'debate';
   const change = (action: RoomAction) => {
     setFailure(undefined);
@@ -262,10 +280,10 @@ function RoomBody({ room, client, openTrajectory, embedded, renderMessage, openR
     {lifecycleNotice && <p role="status">{lifecycleNotice}</p>}
     {room.budget.limit > 0 && (room.budgetAlertState === 'pending_ack' || room.budgetAlertState === 'terminate') ?
       <BudgetAlert label={t('房间总预算')} state={room.budgetAlertState} limit={room.budget.limit} used={totalTokens(room.tokenUsage)}
-        readOnly={readOnly} change={change} /> : null}
+        readOnly={archived} change={change} /> : null}
     {room.members.map(member => (member.budget && (member.budgetAlertState === 'pending_ack' || member.budgetAlertState === 'terminate')) &&
       <BudgetAlert key={member.agentId} label={member.name} state={member.budgetAlertState} limit={member.budget.limit} used={totalTokens(member.tokenUsage)}
-        agentId={member.agentId} readOnly={readOnly} change={change} />)}
+        agentId={member.agentId} readOnly={archived} change={change} />)}
     <nav className="rm-actions" aria-label={t('房间导航')}>
       <button type="button" aria-pressed={panel === 'timeline'} onClick={() => navigate('timeline')}>{t('时间线')}</button>
       <button type="button" aria-pressed={panel === 'drawer'} onClick={() => navigate('drawer')}>{t('房间详情')}</button>
@@ -283,7 +301,7 @@ function RoomBody({ room, client, openTrajectory, embedded, renderMessage, openR
     </p>}
     {failure && <p role="alert">{failure}</p>}
     {panel !== 'timeline' && panel !== 'dashboard' && roundtableDecision}
-    {panel === 'timeline' && <>
+    {panel === 'timeline' && (room.mode === 'debate' && room.debate ? <DebatePanel room={room} client={client} /> : <>
       <MemberFilter room={room} readOnly={readOnly} change={change} />
       {eventFilter.controls}
       <RoomTimeline room={room} openTrajectory={openTrajectory} eventKinds={eventFilter.kinds} renderMessage={renderMessage} />
@@ -294,18 +312,18 @@ function RoomBody({ room, client, openTrajectory, embedded, renderMessage, openR
           onChange={event => setMessage(event.currentTarget.value)} /></label>
         <button type="submit" disabled={submitting || room.roundtableWaiting || !message.trim()}>{t('发送')}</button>
       </form>}
-    </>}
+    </>)}
     {panel === 'drawer' && <RoomDrawer initialApproval={approval} room={room} client={client} readOnly={readOnly} openAgent={setAgentId} openTrajectory={openTrajectory} />}
     {panel === 'settings' && <>
-      <ModeSettings room={room} client={client} readOnly={readOnly} onClose={() => navigate('timeline')} openTrajectory={openTrajectory} />
-      {!readOnly && <section aria-label={t('房间管理')}>
-        <form key={room.title} onSubmit={event => {
+      <ModeSettings room={room} client={client} readOnly={archived} onClose={() => navigate('timeline')} openTrajectory={openTrajectory} />
+      {!archived && <section aria-label={t('房间管理')}>
+        {!readOnly && <form key={room.title} onSubmit={event => {
           event.preventDefault();
           const title = String(new FormData(event.currentTarget).get('title') ?? '').trim();
           if (title && title !== room.title) change({ type: 'rename', title });
         }}><label>{t('重命名房间')}<input name="title" defaultValue={room.title} required /></label>
           <button type="submit">{t('保存名称')}</button>
-        </form>
+        </form>}
         {confirmation === 'terminateAll' && <p>{t('会终止房间内的运行，保留已经送达的待处理消息。')}</p>}
         <div className="rm-actions">
           {confirmation ? <>
@@ -313,7 +331,7 @@ function RoomBody({ room, client, openTrajectory, embedded, renderMessage, openR
               {t(confirmation === 'archiveRoom' ? '确认归档' : '确认终止全部')}</button>
             <button type="button" disabled={lifecycle.busy} onClick={() => setConfirmation(undefined)}>{t('取消')}</button>
           </> : <>
-            <button type="button" disabled={lifecycle.busy} onClick={() => setConfirmation('terminateAll')}>{t('终止全部')}</button>
+            {!readOnly && <button type="button" disabled={lifecycle.busy} onClick={() => setConfirmation('terminateAll')}>{t('终止全部')}</button>}
             <button type="button" disabled={lifecycle.busy} onClick={() => setConfirmation('archiveRoom')}>{t('归档房间')}</button>
           </>}
         </div>
@@ -362,6 +380,11 @@ export function RoomView({ client, openTrajectory, nativeModel, surface = 'sideb
 
 const styles = `
 .rm-root {box-sizing:border-box; height:100%; overflow:auto; padding:16px; color:var(--dsw-alias-label-primary); background:var(--dsw-alias-bg-layer-1); font:inherit; overflow-wrap:anywhere;}
+.rm-debate article {margin-block:8px; padding:10px; border-inline-start:3px solid var(--dsw-alias-border-l1); background:var(--dsw-alias-bg-layer-2);}
+.rm-debate article[data-side=con] {margin-inline-start:12px; border-inline-start-style:double;}
+.rm-debate p {white-space:pre-wrap;}
+.rm-root .rm-debate-ref {padding:1px 4px; text-decoration:underline; text-underline-offset:2px;}
+.rm-debate [tabindex="-1"]:focus {outline:2px solid currentColor; outline-offset:2px; border-radius:4px;}
 .rm-root h2,.rm-root h3 {margin:0 0 10px; line-height:1.25;}
 .rm-root h2 {font-size:1.15rem;} .rm-root h3 {font-size:1rem;}
 .rm-root h4,.rm-root p,.rm-root ul,.rm-root ol {margin:6px 0;}

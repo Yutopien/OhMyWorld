@@ -7,7 +7,7 @@ import { transitionMailbox } from '../state-machines';
 import type { MailboxStatus } from '../state-machines';
 import type { LedgerMessageDraft, LedgerReader, LedgerTransaction, RunLedger } from '../storage';
 import type { AgentRecord, JsonObject, JsonValue, MailboxRecord, MessageKind, ReportRecord } from '../types';
-import { PeerTransport } from './PeerTransport';
+import { PeerTransport, type PeerContext } from './PeerTransport';
 import { TurnBarrierOutbox, hasApprovedSenderTurnRelease, isPureNotice, suspendSenderMessage, waitsForInbox } from './TurnBarrierOutbox';
 import type { SenderTurnOutcome, SenderTurnReader } from './TurnBarrierOutbox';
 import { eligibleTarget, recordDeliveryReview, resolveDeliveryTarget } from './target-resolution';
@@ -86,7 +86,7 @@ export interface RoomMessageBusOptions {
   systemBinding(request: RoomPublishRequest, reader: LedgerReader): string | undefined;
   dispatchCommitted(message: MailboxRecord, reader: LedgerReader): boolean;
   canReadReport(roomId: string, userId: string, reader: LedgerReader): boolean;
-  buildContext(message: MailboxRecord): string | Promise<string>;
+  buildContext(message: MailboxRecord): PeerContext | Promise<PeerContext | undefined>;
   readSenderTurn: SenderTurnReader;
   /** 启动对账期间等各房间显式开放投递。 */
   startupReconciliation?: boolean;
@@ -219,7 +219,24 @@ export class RoomMessageBus {
     if (kind === 'task_assign' && (!request.runId || !request.taskId || !request.taskVersion)) {
       throw new RoomMessageError('room/invalid-message', '指派需要运行、任务和版本');
     }
-    const targets = this.targets(tx, request, actor, root?.agentId);
+    // 辩论的广播是公开声明。只有本席位的对手进入 Inbox，主持人从只读视图查看。
+    let targets = this.targets(tx, request, actor, root?.agentId);
+    if (room.mode === 'debate' && actor.source === 'model') {
+      const config = room.configSnapshot.debate;
+      const run = request.runId ? tx.get('runs', request.runId) : undefined;
+      const state = run?.debate;
+      const pro = (state?.arguments.length ?? 0) % 2 === 0;
+      if (!config || run?.mode !== 'debate' || run.status !== 'running' || run.roomId !== room.roomId || state?.phase !== 'speaking' ||
+          state.active?.turn !== request.senderTurn || actor.agent.agentId !== (pro ? config.pro : config.con) || !actor.agent.inRoster ||
+          kind !== 'notice' || request.to !== 'broadcast' || !request.content.trim() || request.payload || request.artifacts ||
+          request.taskId || request.taskVersion || request.correlationId || (request.deliveryIntent && request.deliveryIntent !== 'final') ||
+          tx.list('mailbox').some(row => row.roomId === room.roomId && row.senderSessionId === request.senderSessionId &&
+            row.senderTurn === request.senderTurn && row.idempotencyKey !== request.idempotencyKey)) {
+        throw new RoomMessageError('room/forbidden-target', '仅当前辩手可在已领取的发言轮提交一次公开论点');
+      }
+      targets = targets.filter(member => member.agentId === (pro ? config.con : config.pro) && member.status === 'active');
+      if (targets.length !== 1) throw new RoomMessageError('room/unknown-target', '对方辩手不可用');
+    }
     const bindingAgentId = actor.source === 'system' && kind === 'task_assign' ? this.options.systemBinding(request, tx) : undefined;
     for (const target of request.to === 'broadcast' ? ['broadcast' as const, ...targets] : targets) {
       const input: RoomPermissionInput = {
@@ -502,6 +519,7 @@ export class RoomMessageBus {
     if (resolution.kind === 'unknown-target') return this.unavailable(message, resolution.reason);
     if (resolution.kind === 'resume-failed') return this.requireReview(message.messageId, 'resume_failed');
     const context = await this.options.buildContext(message);
+    if (context === undefined) return;
     const { agent } = resolution;
     const current = await ledger.transaction(tx => {
       const row = tx.get('mailbox', message.messageId);

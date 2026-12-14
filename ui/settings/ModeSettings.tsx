@@ -47,7 +47,8 @@ interface ModeSettingsProps {
 
 export function ModeSettings({ room, client, readOnly, onClose, openTrajectory }: ModeSettingsProps) {
   const t = useRoomText();
-  const locked = readOnly || room.status === 'archived' || room.mode === 'debate';
+  const budgetLocked = readOnly || room.status === 'archived';
+  const locked = budgetLocked || room.mode === 'debate';
   const [agentId, setAgentId] = useState<string>();
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
@@ -73,7 +74,7 @@ export function ModeSettings({ room, client, readOnly, onClose, openTrajectory }
     newBudgetLimit !== budgetLimit && (newBudgetLimit === 0 || newBudgetLimit > budgetLimit);
 
   async function apply(action: RoomAction, success: string) {
-    if (locked || pending) return;
+    if ((action.type === 'raiseBudget' ? budgetLocked : locked) || pending) return;
     setPending(true);
     setError('');
     setNotice('');
@@ -94,7 +95,7 @@ export function ModeSettings({ room, client, readOnly, onClose, openTrajectory }
       <button type="button" onClick={onClose}>{t('关闭设置')}</button>
     </header>
     <p>{t('协作模式')} · {t(modes[room.mode])}</p>
-    {room.mode === 'debate' && <p>{t('对抗辩论目前仅供查看')}</p>}
+    {!room.debate && <>
     <form key={configKey} onSubmit={event => {
       event.preventDefault();
       const data = new FormData(event.currentTarget);
@@ -154,17 +155,18 @@ export function ModeSettings({ room, client, readOnly, onClose, openTrajectory }
         {!locked && <button type="submit">{t('保存高级设置')}</button>}
       </fieldset>
     </form>
+    </>}
     <form onSubmit={event => {
       event.preventDefault();
       if (canSaveBudget) void apply({ type: 'raiseBudget', limit: newBudgetLimit }, t('已保存预算'));
     }}>
-      <fieldset disabled={locked || pending}>
+      <fieldset disabled={budgetLocked || pending}>
         <label>{t('房间总预算')}
           <input type="number" min={0} step={1} required value={budgetInput} aria-describedby={budgetHelpId}
             onChange={event => setBudgetDraft({ previousLimit: budgetLimit, value: event.target.value })} />
         </label>
         <small id={budgetHelpId} className="rm-muted">{t('0 表示不限预算')}</small>
-        {!locked && <button type="submit" disabled={!canSaveBudget}>{t('保存预算')}</button>}
+        {!budgetLocked && <button type="submit" disabled={!canSaveBudget}>{t('保存预算')}</button>}
       </fieldset>
     </form>
     {room.mode === 'supervisor' && !locked && <form onSubmit={event => {
@@ -199,6 +201,6 @@ export function ModeSettings({ room, client, readOnly, onClose, openTrajectory }
     {agentId && <AgentDetailDrawer room={room} agentId={agentId} client={client} readOnly={locked}
       onClose={() => setAgentId(undefined)} openTrajectory={openTrajectory} />}
     {room.mode === 'pipeline' && <PipelineSettings room={room} client={client} readOnly={locked} openTrajectory={openTrajectory} />}
-    <TemplateLibrary room={room} client={client} readOnly={locked} />
+    {room.mode !== 'debate' && <TemplateLibrary room={room} client={client} readOnly={locked} />}
   </aside>;
 }

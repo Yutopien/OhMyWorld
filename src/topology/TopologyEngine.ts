@@ -1,15 +1,17 @@
 import type { TaskStatus } from '../state-machines';
+import type { DebateState } from '../types/debate';
+import type { DebateConfig } from '../types/rooms';
+import { DebateStrategy } from './strategies/debate';
 import { PipelineStrategy } from './strategies/pipeline';
 import { RoundtableStrategy } from './strategies/roundtable';
 import { SupervisorStrategy } from './strategies/supervisor';
 
-/** 支持调度的房间模式；对抗辩论在 v1 只保留只读配置。 */
+/** 支持调度的房间模式。 */
 export const TOPOLOGY_MODES = ['roundtable', 'supervisor', 'pipeline', 'debate'] as const;
 export type TopologyMode = (typeof TOPOLOGY_MODES)[number];
 
 /** 调度层可识别的业务错误码。 */
 export type TopologyErrorCode =
-  | 'topology/debate-read-only'
   | 'topology/invalid-pipeline'
   | 'topology/invalid-config';
 
@@ -134,6 +136,7 @@ export interface TopologyStep {
 
 /** 策略初始化配置，从房间快照读取。 */
 export interface TopologyConfig {
+  readonly debate?: DebateConfig;
   readonly maxRounds?: number;
   readonly pipeline?: TopologyPipeline;
 }
@@ -154,6 +157,7 @@ export interface TopologyContext {
   readonly spokenThisRound?: readonly string[];
   /** 保留完整轮转名册，只从本次有待投递输入的成员中选择。 */
   readonly availableSpeakerIds?: readonly string[];
+  readonly debate?: DebateState;
   readonly userDecision?: 'continue' | 'finish';
 }
 
@@ -168,6 +172,7 @@ export type SpeakerReason =
   | 'reply'
   | 'hand_raise'
   | 'rotation'
+  | 'blocked'
   | 'task'
   | 'step_pending'
   | 'round_limit'
@@ -182,6 +187,9 @@ export type SpeakerReason =
 export interface SpeakerDecision {
   readonly agentId: string | null;
   readonly reason: SpeakerReason;
+  readonly side?: 'pro' | 'con';
+  readonly inputIds?: readonly string[];
+  readonly parentId?: string;
   readonly taskId?: string;
   readonly stepRunId?: string;
   readonly round?: number;
@@ -260,6 +268,7 @@ export interface MessageOutcome {
 export interface TopologyStats {
   readonly round?: number;
   readonly maxRounds?: number;
+  readonly debate?: DebateState;
   readonly userDecision?: 'continue' | 'finish';
   readonly tasks?: readonly TopologyTask[];
   readonly steps?: readonly TopologyStep[];
@@ -287,15 +296,15 @@ export interface TopologyResultSummary {
 
 /** init 返回的初始调度视图。 */
 export interface TopologyInitResult {
-  readonly mode: Exclude<TopologyMode, 'debate'>;
+  readonly mode: TopologyMode;
   readonly participants?: readonly string[];
   readonly order?: readonly string[];
   readonly maxRounds?: number;
 }
 
-/** v1 三种运行策略共用的纯调度接口，全部方法只吃传入事实。 */
+/** 各模式共用的纯调度接口，全部方法只读取传入事实。 */
 export interface TopologyStrategy {
-  readonly mode: Exclude<TopologyMode, 'debate'>;
+  readonly mode: TopologyMode;
   init(agents: readonly TopologyAgent[], config: TopologyConfig): TopologyInitResult;
   selectNextSpeaker(context: TopologyContext): SpeakerDecision;
   /** 主管-专员专用：一次返回所有可并行启动的任务编号。 */
@@ -306,7 +315,7 @@ export interface TopologyStrategy {
   onFinish(results: readonly TopologyResult[]): TopologyResultSummary;
 }
 
-/** 按模式创建策略；辩论仅保留只读设置，禁止启动。 */
+/** 按模式创建策略。 */
 export function createTopologyStrategy(mode: TopologyMode): TopologyStrategy {
   switch (mode) {
     case 'roundtable':
@@ -316,7 +325,7 @@ export function createTopologyStrategy(mode: TopologyMode): TopologyStrategy {
     case 'pipeline':
       return new PipelineStrategy();
     case 'debate':
-      throw new TopologyError('topology/debate-read-only', '对抗辩论在 v1 仅保留只读配置，不能启动调度');
+      return new DebateStrategy();
     default: {
       const unknown: never = mode;
       throw new TopologyError('topology/invalid-config', `未知房间模式：${String(unknown)}`);

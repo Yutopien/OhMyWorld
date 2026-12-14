@@ -246,11 +246,15 @@ async function projectTimeline(events: readonly RoomTimelineEvent[], data: RoomS
   const originals = new Set(events.flatMap(event => isNativeUserInput(event) && event.originalMessageId !== undefined
     ? [event.originalMessageId] : []));
   const timeline: RoomTimelineEventView[] = [];
+  const debate = data.room.mode === 'debate' && data.runs.find(run => run.mode === 'debate')?.debate;
+  const publicIds = debate && new Set(debate.arguments.map(node => node.id));
   for (const event of events) {
     if (event.sourceTable !== 'session' && !ledger.get(event.sourceTable, event.sourceId)) continue;
     const separator = event.sourceId.lastIndexOf(':');
     const native = event.sourceTable === 'session' ? sessions.get(event.sourceId.slice(0, separator)) : undefined;
     if (event.sourceTable === 'session' && !native) continue;
+    if (publicIds && ((native && (native.agentId !== rootAgentId || !isNativeUserInput(event))) ||
+        (event.sourceTable === 'mailbox' && !publicIds.has(event.sourceId)))) continue;
     const member = native ?? members.get(event.actor);
     const agentId = member?.agentId;
     const nativeSequence = Number(event.sourceId.slice(separator + 1));
@@ -664,7 +668,23 @@ export class RoomReadModels {
     const suspendedMessageCount = data.messages.filter(message => message.status === 'suspended').length;
     const pendingRecoveryCount = suspendedMessageCount + recovery.reduce((total, run) => total + run.canContinue.length +
       run.needsReview.length + (run.status === 'needs_review' && run.canContinue.length === 0 && run.needsReview.length === 0 ? 1 : 0), 0);
-    return { ...data.room, ...(rootAgentId === undefined ? {} : { rootAgentId }),
+    const config = data.room.configSnapshot.debate;
+    const state = data.runs.find(run => run.mode === 'debate')?.debate;
+    const originals = new Map<string, string>();
+    if (state && config && readSession) {
+      for (const event of await readSession(roomId) ?? []) {
+        if (event.type !== 'user/message' || !event.messageId) continue;
+        const text = readNativeMessageText(event.data, event.type);
+        if (text) originals.set(event.messageId, text);
+      }
+    }
+    const debate = config && state && data.room.mode === 'debate' && {
+      ...config, phase: state.phase, version: state.version,
+      ...(state.reason && { reason: state.reason }), ...(state.verdict && { verdict: state.verdict }),
+      arguments: state.arguments.map(node => ({ ...node, text: messages.get(node.id)?.content ?? '' })),
+      inputs: state.inputs.map(({ id }) => ({ id, text: originals.get(id) ?? '' })),
+    };
+    return { ...data.room, ...(debate && { debate }), ...(rootAgentId === undefined ? {} : { rootAgentId }),
       ...(data.room.mode === 'roundtable' && this.options.roundtableWaiting?.(roomId) ? { roundtableWaiting: true } : {}),
       members: roster, ...(inactiveMembers.length > 0 && { inactiveMembers }),
       runs: projectRuns(data, executions, members), timeline: await projectTimeline(events, data, rootAgentId, readSession),

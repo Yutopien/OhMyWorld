@@ -123,6 +123,7 @@ async function fixture(executionMode: 'approval-required' | 'autonomous' = 'auto
   const monitor = new BudgetMonitor({ ledger, readUsage: async () => undefined, stop: async () => {} });
   const resolveRole = vi.fn(async (_room: RoomRecord, templateId: string) => templateId === 'arch'
     ? { role: 'architect', rolePrompt: '设计架构', skills: ['office', 'office-docx'] } : undefined);
+  const decideDebate = vi.fn(async () => {});
   const decideRoundtable = vi.fn(async (_roomId: string, _userId: string, _decision: 'continue' | 'finish') => false);
   const durable = durableTemplates ? templateStore(await facility.open(templateStorageSpec), vi.fn()) : undefined;
   if (durable) cleanups.push(durable.close);
@@ -132,7 +133,7 @@ async function fixture(executionMode: 'approval-required' | 'autonomous' = 'auto
   const operations: RoomOperations = new RoomOperations({ ledger, now: () => epoch,
     budget: { monitor, authorize: request => request.userId === owner.userId },
     users: { ledger, tasks, approvals, reports: bus, coordinator, directMessage: nativeMessage, resolveRole,
-      roundtableScheduling: { decide: decideRoundtable }, validateModel: model => setup.validateModel(model),
+      debate: { decide: decideDebate }, roundtableScheduling: { decide: decideRoundtable }, validateModel: model => setup.validateModel(model),
       members: {
         create: async () => { throw new Error('该用例未装配原生建员'); },
         async remove(roomId, actor, input) {
@@ -174,7 +175,7 @@ async function fixture(executionMode: 'approval-required' | 'autonomous' = 'auto
   cleanups.push(() => endpoints.close());
   return {
     ledger, approvals, endpoints, coordinator, nativeArchive, nativeRestore, nativeMessage, nativeStop, nativeClear, resolveSession,
-    listSkills, resolveRole, workspace, decideRoundtable, validateModel,
+    listSkills, resolveRole, workspace, decideRoundtable, decideDebate, validateModel,
     holdPublication() {
       const entered = barrier();
       const release = barrier();
@@ -393,6 +394,57 @@ describe('Task 8.2 房间 Host 接口', () => {
     unwrap(await f.action({ type: 'create', settings: { mode: 'roundtable', model: { provider: 'channel', model: 'model' },
       budget: { policy: 'alert', limit: 3500 } } }, thirdRoomId));
     expect(f.ledger.get('rooms', thirdRoomId)).toMatchObject({ mode: 'roundtable', title: '同名房间', budget: { limit: 3500 } });
+  });
+
+  it('辩论 Host 严格核验建房参数、根会话输入与用户裁决', async () => {
+    const f = await fixture();
+    const debate = { topic: '公共交通应免费', pro: '甲', con: '乙', maxRounds: 1 };
+    const settings = { mode: 'debate', model: { provider: 'channel', model: 'model' } } as const;
+    const invalid = { ok: false, error: { code: 'room/invalid-request' } };
+    const raw = (action: unknown) => f.endpoints.handle(owner, { roomId: thirdRoomId, operation: 'action', action });
+    for (const bad of [settings, { ...settings, debate, mode: 'supervisor' }, { ...settings, debate, selection: {} },
+      { ...settings, debate, config: { maxRounds: 3 } }, ...[{ maxRounds: 0 }, { maxRounds: 21 }, { maxRounds: 1.5 },
+        { pro: ' 乙 ' }, { con: '主持人' }, { pro: ' ' }, { topic: ' ' }, { extra: true }]
+        .map(change => ({ ...settings, debate: { ...debate, ...change } }))]) {
+      expect(await raw({ type: 'create', settings: bad })).toMatchObject(invalid);
+    }
+    unwrap(await f.action({ type: 'create', settings: { ...settings, debate } }, thirdRoomId));
+    const pro = f.ledger.get('rooms', thirdRoomId)!.configSnapshot.debate!.pro;
+    for (const blocked of [{ type: 'chat', agentId: pro, text: '越权' }, { type: 'steer', agentId: thirdRoomId, text: '越权' },
+      { type: 'createMember', input: { name: '第三人' } }, { type: 'settings', maxRounds: 10 }, { type: 'terminateAll' }]) {
+      expect(await raw(blocked)).toMatchObject(forbidden);
+    }
+    expect(f.nativeMessage).not.toHaveBeenCalled();
+    unwrap(await f.action({ type: 'chat', agentId: thirdRoomId, text: '开始' }, thirdRoomId));
+    expect(f.nativeMessage).toHaveBeenCalledWith(expect.objectContaining({ agentId: thirdRoomId }), '开始', 'chat');
+    const action = { type: 'debateDecision', decision: 'draw', version: 0 } as const;
+    for (const patch of [{ version: -1 }, { version: 0.5 }, { decision: 'finish' }, { userId: 'fake' }]) {
+      expect(await raw({ ...action, ...patch })).toMatchObject(invalid);
+    }
+    expect(await f.action(action)).toMatchObject(forbidden);
+    expect(f.decideDebate).not.toHaveBeenCalled();
+    unwrap(await f.action(action, thirdRoomId));
+    expect(f.decideDebate).toHaveBeenCalledExactlyOnceWith(thirdRoomId, owner.userId, 'draw', 0);
+  });
+
+  it.each(['archiveRoom', 'stopForBudget'] as const)('辩论发言遇到 %s 时清除在途引用，等待用户重试', async operation => {
+    const f = await fixture();
+    unwrap(await f.action({ type: 'create', settings: { mode: 'debate', model: { provider: 'channel', model: 'model' },
+      debate: { topic: '公共交通应免费', pro: '甲', con: '乙', maxRounds: 2 } } }, thirdRoomId));
+    const run = f.ledger.list('runs').find(row => row.roomId === thirdRoomId)!;
+    await f.ledger.put('runs', { ...run, debate: { ...run.debate!, phase: 'speaking', version: 3,
+      inputs: [{ id: 'm' }], active: { id: 'turn', inputIds: ['m'] } } }, run.planVersion);
+    unwrap(await f.action({ type: operation }, thirdRoomId));
+    if (operation === 'archiveRoom') unwrap(await f.action({ type: 'restoreRoom' }, thirdRoomId));
+    const updated = f.ledger.get('runs', run.runId)!;
+    expect(updated.status).toBe('running');
+    expect(updated.debate).toEqual({ version: 4, phase: 'blocked', arguments: [], inputs: [{ id: 'm' }],
+      reason: operation === 'archiveRoom' ? 'interrupted' : 'budget_exhausted' });
+    const waiting = { ...run.debate!, phase: 'waiting' as const, version: 9 };
+    await f.ledger.put('runs', { ...updated, debate: waiting }, updated.planVersion);
+    unwrap(await f.action({ type: operation }, thirdRoomId));
+    if (operation === 'archiveRoom') unwrap(await f.action({ type: 'restoreRoom' }, thirdRoomId));
+    expect(f.ledger.get('runs', run.runId)?.debate?.phase).toBe('waiting');
   });
 
   it('建房省略总预算时默认为零，也接受显式零并保留正整数成员预算', async () => {
