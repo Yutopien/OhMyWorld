@@ -85,16 +85,17 @@ function snapshotRoom(ledger: LedgerReader, roomId: string) {
     (row.subjectType !== 'task' || !hiddenTasks.has(row.subjectId)));
   const debateRun = room.mode === 'debate' ? runs.find(run => run.mode === 'debate' && run.debate) : undefined;
   const config = room.configSnapshot.debate;
-  const points = debateRun && new Map(debateRun.debate?.arguments.map(point => [point.id, point]));
+  const debateState = config && debateRun?.debate;
+  const points = new Map(debateState?.arguments.map(point => [point.id, point]));
   const messages = ledger.list('mailbox').filter(row => {
     if (row.roomId !== roomId || (row.taskId !== undefined && hiddenTasks.has(row.taskId))) return false;
-    const point = points?.get(row.messageId);
-    return !point || !!(debateRun && config && matchesDebateArgument(debateRun, config, point, row));
+    if (room.mode !== 'debate') return true;
+    return !!(debateRun && config && matchesDebateArgument(debateRun, config, points.get(row.messageId), row));
   });
   const reports = ledger.list('reports').filter(row => row.roomId === roomId && runIds.has(row.runId) &&
     (row.taskId === undefined || !hiddenTasks.has(row.taskId)));
   const interrupts = ledger.list('interrupts').filter(row => row.roomId === roomId);
-  return { room, agents, runs, plans, tasks, approvals, pipelines, pipelineRuns, steps, checkpoints, messages, reports, interrupts };
+  return { room, agents, runs, plans, tasks, approvals, pipelines, pipelineRuns, steps, checkpoints, messages, reports, interrupts, debateState };
 }
 
 function eventLedger(data: RoomSnapshot): LedgerReader {
@@ -253,22 +254,21 @@ async function projectTimeline(events: readonly RoomTimelineEvent[], data: RoomS
   const originals = new Set(events.flatMap(event => isNativeUserInput(event) && event.originalMessageId !== undefined
     ? [event.originalMessageId] : []));
   const timeline: RoomTimelineEventView[] = [];
-  const debate = data.room.mode === 'debate' && data.runs.find(run => run.mode === 'debate')?.debate;
-  const publicIds = debate && new Set(debate.arguments.map(node => node.id));
+  const debateInputs = data.room.mode === 'debate' && new Set(data.debateState?.inputs.map(input => input.id));
   for (const event of events) {
     if (event.sourceTable !== 'session' && !ledger.get(event.sourceTable, event.sourceId)) continue;
     const separator = event.sourceId.lastIndexOf(':');
     const native = event.sourceTable === 'session' ? sessions.get(event.sourceId.slice(0, separator)) : undefined;
     if (event.sourceTable === 'session' && !native) continue;
-    if (publicIds && ((native && (native.agentId !== rootAgentId || !isNativeUserInput(event))) ||
-        (event.sourceTable === 'mailbox' && !publicIds.has(event.sourceId)))) continue;
+    if (debateInputs && native && (native.sessionId !== data.room.roomId || !isNativeUserInput(event) ||
+        !event.contentRef || !debateInputs.has(event.contentRef))) continue;
     const member = native ?? members.get(event.actor);
     const agentId = member?.agentId;
     const nativeSequence = Number(event.sourceId.slice(separator + 1));
     const message = event.sourceTable === 'mailbox' ? ledger.get('mailbox', event.sourceId) : undefined;
     const trajectory = native && Number.isSafeInteger(nativeSequence)
       ? { agentId: native.agentId, sessionId: native.sessionId, eventSeq: nativeSequence } : trajectoryFor(member, message?.senderTurn);
-    const original = isNativeUserInput(event) && (data.room.mode === 'roundtable' || data.room.mode === 'debate')
+    const original = debateInputs && native ? event.contentRef : isNativeUserInput(event) && data.room.mode === 'roundtable'
       ? event.originalMessageId ?? (event.contentRef && originals.has(event.contentRef) ? event.contentRef : undefined)
       : undefined;
     const entry: RoomTimelineEventView = { ...event,
@@ -640,7 +640,7 @@ export class RoomReadModels {
     const executions = executionList(data);
     const rootAgentId = data.agents.find(member => member.sessionId === roomId && !member.parentAgentId)?.agentId ??
       data.agents.find(member => visibleRoster(member) && !member.parentAgentId)?.agentId;
-    const readSession = this.requestSessionReader();
+    const readSession = this.requestSessionReader(data.room);
     const [events, recovery, samples] = await Promise.all([
       this.readEvents(data, readSession),
       projectRecovery(data, executions, readSession, this.options.canContinueExecution !== false),
@@ -676,7 +676,7 @@ export class RoomReadModels {
     const pendingRecoveryCount = suspendedMessageCount + recovery.reduce((total, run) => total + run.canContinue.length +
       run.needsReview.length + (run.status === 'needs_review' && run.canContinue.length === 0 && run.needsReview.length === 0 ? 1 : 0), 0);
     const config = data.room.configSnapshot.debate;
-    const state = data.runs.find(run => run.mode === 'debate')?.debate;
+    const state = data.debateState;
     const originals = new Map<string, string>();
     if (state && config && readSession) {
       for (const event of await readSession(roomId) ?? []) {
@@ -705,7 +705,7 @@ export class RoomReadModels {
     if (!data) return [];
     const rootAgentId = data.agents.find(member => member.sessionId === roomId && !member.parentAgentId)?.agentId ??
       data.agents.find(member => visibleRoster(member) && !member.parentAgentId)?.agentId;
-    const readSession = this.requestSessionReader();
+    const readSession = this.requestSessionReader(data.room);
     return projectTimeline(await this.readEvents(data, readSession), data, rootAgentId, readSession);
   }
 
@@ -725,11 +725,13 @@ export class RoomReadModels {
       ...(reworkRequest === undefined ? {} : { reworkRequest }) };
   }
 
-  private requestSessionReader(): SessionEventReader | undefined {
+  private requestSessionReader(room: RoomRecord): SessionEventReader | undefined {
     const read = this.options.readSession;
     if (!read) return undefined;
     const cache = new Map<string, ReturnType<SessionEventReader>>();
     return sessionId => {
+      // 辩论公开视图只需根会话原话，不能因辩手私有日志缺失而无法查看或裁决。
+      if (room.mode === 'debate' && sessionId !== room.roomId) return Promise.resolve(undefined);
       const pending = cache.get(sessionId) ?? read(sessionId);
       cache.set(sessionId, pending);
       return pending;

@@ -22,7 +22,7 @@ export function DebatePanel({ room, client }: { room: RoomReadView; client: Room
   if (!debate) return null;
   const { topic, maxRounds, phase, reason, verdict, version, arguments: points, inputs } = debate;
   const current = points.length % 2 === 0 ? 'pro' : 'con';
-  const round = Math.min(maxRounds, Math.floor(points.length / 2) + 1);
+  const round = phase === 'ended' ? Math.ceil(points.length / 2) : Math.min(maxRounds, Math.floor(points.length / 2) + 1);
   const sideName = (side: 'pro' | 'con') => {
     const member = room.members.find(item => item.agentId === debate[side]);
     return `${t(side === 'pro' ? '正方' : '反方')} · ${member?.name ?? debate[side]}`;
@@ -30,7 +30,9 @@ export function DebatePanel({ room, client }: { room: RoomReadView; client: Room
   const numberById = new Map(points.map((point, index) => [point.id, index + 1]));
   const inputById = new Map(inputs.map((input, index) => [input.id, index + 1]));
   const replies = { pro: new Map<string, string>(), con: new Map<string, string>() };
+  const rebuttals = new Map<string, string[]>();
   for (const point of points) {
+    if (point.parentId) rebuttals.set(point.parentId, [...(rebuttals.get(point.parentId) ?? []), point.id]);
     for (const id of point.respondsTo) replies[point.side].set(id, point.id);
   }
   const references = (kind: 'input' | 'point', ids: string[]) => ids.map((id, index) => {
@@ -80,7 +82,7 @@ export function DebatePanel({ room, client }: { room: RoomReadView; client: Room
     {error && <p role="alert">{error}</p>}
     {inputs.length > 0 && <section><h4>{t('用户消息')}</h4>
       {inputs.map((input, index) => <p key={input.id} id={`${prefix}-input-${index + 1}`} tabIndex={-1} data-testid="debate-input">
-        #{index + 1} {input.text}
+        #{index + 1} {input.text || t('原文不可用')}
         {(['pro', 'con'] as const).map(side => {
           const reply = replies[side].get(input.id);
           return reply && <small key={side}> · {t(side === 'pro' ? '正方回应' : '反方回应')} {references('point', [reply])}</small>;
@@ -96,10 +98,11 @@ export function DebatePanel({ room, client }: { room: RoomReadView; client: Room
     {points.length > 0 && <section><h4>{t('论点与回应')}</h4>
       {points.map((point, index) => <article key={point.id} id={`${prefix}-point-${index + 1}`} tabIndex={-1}
         data-testid="debate-argument" data-side={point.side}>
-        <strong>#{index + 1} · {sideName(point.side)}</strong>
+        <strong>#{index + 1} · {t('轮次')} {Math.floor(index / 2) + 1} · {sideName(point.side)}</strong>
         {point.parentId && <small> · {t('回应论点')} {references('point', [point.parentId])}</small>}
         {point.respondsTo.length > 0 && <small> · {t('回应用户消息')} {references('input', point.respondsTo)}</small>}
-        <p>{point.text}</p>
+        <p>{point.text || t('原文不可用')}</p>
+        {rebuttals.has(point.id) && <small>{t('后续反驳')} {references('point', rebuttals.get(point.id)!)}</small>}
       </article>)}
     </section>}
   </section>;

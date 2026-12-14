@@ -27,7 +27,7 @@ function member(agentId: string): AgentRecord {
 }
 const pro = member('a');
 const con = member('b');
-const host = member(roomId);
+const host = { ...member(roomId), sessionId: roomId };
 function request(agent: AgentRecord, turn: string): RoomPublishRequest {
   return {
     roomId, runId, actor: { source: 'model', agent }, senderSessionId: agent.sessionId, senderTurn: turn,
@@ -244,6 +244,46 @@ describe('辩论调度与真实账本、总线', () => {
     await f.debate.decide(roomId, 'user', 'retry', f.state().version);
     expect(f.deliveries.at(-1)?.text).toContain('公开论点-p1');
     expect(f.deliveries).toHaveLength(3);
+  });
+
+  it('公开视图只读根会话已登记的插话和已收轮的论点，私有日志不可读也能查看', async () => {
+    const f = await fixture();
+    await f.debate.onUserInput(roomId, 'u1');
+    await f.claim(pro, 'p1');
+    await f.bus.publish(request(pro, 'p1'));
+    const readSession = vi.fn(async (sessionId: string) => {
+      if (sessionId !== roomId) throw new Error('不应读取辩手会话');
+      return ['u1', 'private'].map(messageId => ({ type: 'user/message', messageId, data: { content: `原话-${messageId}` } }));
+    });
+    const views = new RoomReadModels({ ledger: f.ledger, readSession });
+    const pending = await views.listTimeline(roomId);
+    expect(pending.filter(event => event.sourceTable === 'session')).toMatchObject([
+      { originalMessageId: 'u1', broadcast: true, actor: 'user', text: '原话-u1' },
+    ]);
+    expect(pending.some(event => event.sourceTable === 'mailbox')).toBe(false);
+    await f.finish(pro, 'p1');
+    const view = await views.getRoom(roomId);
+    expect(view?.timeline.filter(event => event.sourceTable === 'mailbox')).toMatchObject([{ text: '公开论点-p1' }]);
+    expect(JSON.stringify(view)).not.toContain('原话-private');
+    expect(readSession.mock.calls).toEqual([[roomId], [roomId]]);
+  });
+
+  it('无辩论状态的旧房间不公开会话草稿、未登记的原话或历史邮箱消息', async () => {
+    const f = await fixture();
+    await f.debate.onUserInput(roomId, 'u1');
+    await f.claim(pro, 'p1');
+    await f.bus.publish(request(pro, 'p1'));
+    await f.ledger.transaction(tx => {
+      const { debate: _debate, ...legacy } = tx.get('runs', runId)!;
+      tx.put('runs', legacy, legacy.planVersion);
+    });
+    const views = new RoomReadModels({ ledger: f.ledger, readSession: async () => [
+      { type: 'assistant/message', data: { content: '草稿' } }, { type: 'user/message', messageId: 'u1', data: { content: '原话' } },
+    ] });
+    const view = await views.getRoom(roomId);
+    expect(view?.debate).toBeUndefined();
+    expect(view?.timeline.filter(event => ['session', 'mailbox'].includes(event.sourceTable))).toEqual([]);
+    expect(await views.listTimeline(roomId)).toEqual(view?.timeline);
   });
 
   it('重开账本后由收轮证据恢复已发表论点，只唤醒一次对手', async () => {

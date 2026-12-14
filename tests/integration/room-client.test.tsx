@@ -153,6 +153,21 @@ describe('Web 房间使用受控 Host 契约', () => {
       { type: 'debateDecision', decision: 'draw', version: 4 }]);
   });
 
+  it('提前裁决按最后一次公开发言显示轮次，缺失原文仍可沿攻防关系定位', async () => {
+    const fixture = transport(room({ mode: 'debate', debate: { topic: '辩题', pro: 'worker', con: 'other', maxRounds: 3,
+      version: 6, phase: 'ended', verdict: 'stop', inputs: [{ id: 'a', text: '' }],
+      arguments: [{ id: 'one', side: 'pro', text: '', respondsTo: ['a'] },
+        { id: 'two', side: 'con', text: '反方回应', respondsTo: ['a'], parentId: 'one' }] } }));
+    render(<RoomView client={fixture.client} openTrajectory={vi.fn()} />);
+    const panel = await screen.findByTestId('debate-panel');
+    expect(within(panel).getByRole('status').textContent).toContain('轮次 1 / 3');
+    expect(screen.getAllByText('原文不可用', { exact: false })).toHaveLength(2);
+    const points = screen.getAllByTestId('debate-argument');
+    fireEvent.click(within(points[0]!).getByRole('button', { name: '查看论点 #2' }));
+    expect(document.activeElement).toBe(points[1]);
+    expect(screen.queryByTestId('debate-send')).toBeNull();
+  });
+
   it('辩论到达上限后列出双方未回应的消息编号，保留房间预算入口', async () => {
     const fixture = transport(room({ mode: 'debate', debate: { topic: '辩题', pro: 'worker', con: 'other', maxRounds: 1,
       version: 7, phase: 'waiting', inputs: [{ id: 'a', text: '开场' }, { id: 'b', text: '插话' }, { id: 'c', text: '追问' }],
@@ -171,6 +186,10 @@ describe('Web 房间使用受控 Host 契约', () => {
     fireEvent.click(within(screen.getByTestId('debate-pending-pro')).getByRole('button', { name: '查看用户消息 #2' }));
     expect(scrollIntoView).toHaveBeenCalledWith({ block: 'center' });
     expect(document.activeElement).toBe(inputs[1]);
+    expect(points[0]!.textContent).toContain('后续反驳 #2');
+    expect(points[1]!.textContent).not.toContain('后续反驳');
+    fireEvent.click(within(points[0]!).getByRole('button', { name: '查看论点 #2' }));
+    expect(document.activeElement).toBe(points[1]);
     fireEvent.click(within(points[1]!).getByRole('button', { name: '查看论点 #1' }));
     expect(document.activeElement).toBe(points[0]);
     fireEvent.click(within(points[0]!).getByRole('button', { name: '查看用户消息 #1' }));

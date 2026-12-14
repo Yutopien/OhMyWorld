@@ -102,6 +102,7 @@ async function initializeWorktreeFixture(runtime: Runtime, workspace: string, ti
   expect(await realpath(workspace)).toBe(root);
   git(root, 'init', '--initial-branch=main', '--template=', '.');
   expect(await realpath(git(root, 'rev-parse', '--absolute-git-dir'))).toBe(join(root, '.git'));
+  if (title === navigationScenario) return;
   git(root, 'config', '--local', 'user.name', 'DSH Release Test');
   git(root, 'config', '--local', 'user.email', 'dsh-release@example.invalid');
   await writeFile(join(root, 'baseline.txt'), 'isolated baseline\n', { flag: 'wx' });
@@ -109,11 +110,14 @@ async function initializeWorktreeFixture(runtime: Runtime, workspace: string, ti
   git(root, 'commit', '-m', 'Isolated baseline');
 }
 
+const navigationScenario = 'creates a room from the native preset and opens it from native navigation';
+
 const test = base.extend<{ dsh: DshWeb }>({
   dsh: async ({}, use, info) => {
     const runtime: Runtime = JSON.parse(process.env.DSH_RELEASE_CONTEXT!);
     const web = new DshWeb(runtime, info.title);
-    if (info.title === worktreeScenario || info.title === dagScenario) {
+    // DSH discovers project skills at the nearest Git root, which may otherwise be above the test directory.
+    if (info.title === navigationScenario || info.title === worktreeScenario || info.title === dagScenario) {
       await initializeWorktreeFixture(runtime, web.workspace, info.title);
     }
     try {
@@ -392,7 +396,7 @@ async function reopenRoom(page: Page, title: string) {
   await expect(room(page).getByRole('heading', { name: title, exact: true })).toBeVisible();
 }
 
-test('creates a room from the native preset and opens it from native navigation', async ({ page, dsh }) => {
+test(navigationScenario, async ({ page, dsh }) => {
   const title = '发布验收：原生导航';
   const skillName = 'room-release-skill';
   const skillDir = join(dsh.workspace, '.agents', 'skills', skillName);
@@ -941,6 +945,13 @@ test('alternates private debate sessions, answers an interruption and records th
   await expect(speeches).toContainText(argumentsByTurn);
   expect((await queryRoom(page, id)).debate).toEqual(waiting);
   expect(waiting).not.toHaveProperty('activeInputIds');
+  const publicInputs = publicView.timeline.filter(event => event.sourceTable === 'session');
+  expect(publicInputs.map(event => event.text)).toEqual([opening, interruption]);
+  expect(publicInputs.every(event => event.broadcast && event.actor === 'user')).toBe(true);
+  await speeches.nth(1).getByRole('button').filter({ hasText: '#3' }).click();
+  await expect(speeches.nth(2)).toBeFocused();
+  await speeches.nth(2).getByRole('button', { name: /^(查看论点|View argument) #2$/ }).click();
+  await expect(speeches.nth(1)).toBeFocused();
   const replies = panel.getByTestId('debate-input').nth(1).getByRole('button');
   await expect(replies).toHaveText(['#3', '#2']);
   await replies.first().click();
