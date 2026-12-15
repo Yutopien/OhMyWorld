@@ -218,9 +218,31 @@ describe('Web 房间使用受控 Host 契约', () => {
     render(<RoomView client={fixture.client} openTrajectory={vi.fn()} />);
     const tree = await screen.findByTestId('debate-tree');
     fireEvent.click(within(tree).getByText('论点攻防树'));
-    expect(within(tree).getAllByRole('listitem').map(item => item.textContent)).toEqual(['#1 → #2 → #3', '#1 → #4']);
+    expect(within(tree).getAllByRole('listitem').map(item => item.firstElementChild?.textContent)).toEqual(['#1 → #2 → #3', '#1 → #4']);
+    const cite = within(tree).getAllByRole('button', { name: '引用整条路径' });
+    fireEvent.click(cite[1]!);
+    fireEvent.click(cite[0]!);
+    expect(within(tree).getAllByText('已引用整条路径')).toHaveLength(2);
+    expect(screen.getByText(/引用论点/).textContent).toBe('引用论点 · #1, #4, #2, #3');
+    fireEvent.click(screen.getByLabelText('作为裁决依据 #1'));
+    expect(within(tree).getAllByText('引用整条路径')).toHaveLength(2);
+    expect(screen.getByText(/引用论点/).textContent).toBe('引用论点 · #4, #2, #3');
     fireEvent.click(within(tree).getByRole('button', { name: '查看论点 #4' }));
     expect(document.activeElement).toBe(screen.getAllByTestId('debate-argument')[3]);
+  });
+
+  it('路径原文不全时禁用整条引用，仍可单选有原文的论点', async () => {
+    const fixture = transport(room({ mode: 'debate', debate: { topic: '辩题', pro: 'worker', con: 'other', maxRounds: 1,
+      version: 5, phase: 'waiting', inputs: [], arguments: [
+        { id: 'a', side: 'pro', text: '', respondsTo: [] },
+        { id: 'b', side: 'con', text: '质疑', parentId: 'a', respondsTo: [] },
+      ] } }));
+    render(<RoomView client={fixture.client} openTrajectory={vi.fn()} />);
+    const tree = await screen.findByTestId('debate-tree');
+    fireEvent.click(within(tree).getByText('论点攻防树'));
+    expect(within(tree).getByText('路径中有原文不可用').hasAttribute('disabled')).toBe(true);
+    fireEvent.click(screen.getByLabelText('作为裁决依据 #2'));
+    expect(screen.getByText(/引用论点/).textContent).toBe('引用论点 · #2');
   });
 
   it('发言中断后展示原因并允许用户按版本重试', async () => {

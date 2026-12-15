@@ -941,6 +941,7 @@ test('alternates private debate sessions, answers an interruption and records th
       await interrupted;
     } else {
       expect(prompt).toContain(argumentsByTurn[turn - 1]!);
+      if (turn === 3) expect(prompt).toContain('【最新论点的攻防路径】#1 → #2 → #3（');
       if (turn === 1 || turn === 2) expect(prompt).toContain(`【广播】${interruption}`);
     }
     // Stream a private assistant draft before the tool call that ends the turn.
@@ -1010,7 +1011,7 @@ test('alternates private debate sessions, answers an interruption and records th
   expect(publicInputs.every(event => event.broadcast && event.actor === 'user')).toBe(true);
   const tree = panel.getByTestId('debate-tree');
   await tree.locator('summary').click();
-  await expect(tree.getByRole('listitem')).toHaveText(['#1 → #2 → #3', '#1 → #4']);
+  await expect(tree.locator('li > div')).toHaveText(['#1 → #2 → #3', '#1 → #4']);
   await tree.getByRole('button', { name: / #4$/ }).click();
   await expect(speeches.nth(3)).toBeFocused();
   await expect(speeches.nth(3).locator('strong')).toBeInViewport();
@@ -1027,7 +1028,11 @@ test('alternates private debate sessions, answers an interruption and records th
   for (const decision of ['pro', 'con', 'draw', 'stop']) await expect(panel.getByTestId(`debate-decision-${decision}`)).toBeEnabled();
   const basis = { note: '客流数据仍然不足。\n需要补充夜班预算。', argumentIds: [waiting.arguments[1]!.id, waiting.arguments[3]!.id] };
   await speeches.nth(1).getByRole('checkbox').check();
-  await speeches.nth(3).getByRole('checkbox').check();
+  await tree.getByRole('button', { name: /引用整条路径|Cite entire path/ }).last().click();
+  await expect(speeches.nth(0).getByRole('checkbox')).toBeChecked();
+  await expect(speeches.nth(2).getByRole('checkbox')).not.toBeChecked();
+  await expect(speeches.nth(3).getByRole('checkbox')).toBeChecked();
+  await speeches.nth(0).getByRole('checkbox').uncheck();
   await panel.getByTestId('debate-note').fill(basis.note);
   const deciding = page.waitForResponse(response => response.url().endsWith(hostPath) && response.request().method() === 'POST' &&
     response.request().postDataJSON()?.action?.type === 'debateDecision');

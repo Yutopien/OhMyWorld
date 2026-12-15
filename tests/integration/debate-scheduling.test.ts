@@ -363,6 +363,24 @@ describe('辩论调度与真实账本、总线', () => {
     expect(f.deliveries.at(-1)).toMatchObject({ target: 'a', text: expect.stringContaining('#4 公开论点-retry') });
   });
 
+  it('重启收轮和手工重试都向下一席标明跨轮反驳路径，不重放其他发言正文', async () => {
+    const f = await fixture(3);
+    await publishFirstThree(f);
+    await f.claim(con, 'c2');
+    await f.bus.publish({ ...request(con, 'c2'), payload: { rebuttalTo: 1 } });
+    f.turns.set(con.sessionId, [{ turn: 'c2', id: f.state().active!.id, completed: true }]);
+    const restored = await f.reopen();
+    await restored.debate.recover(roomId);
+    const prompt = restored.deliveries.at(-1)!.text;
+    expect(prompt).toContain('【最新论点的攻防路径】#1 → #4（');
+    expect(prompt.match(/公开论点-\w+/g)).toEqual(['公开论点-c2']);
+    await restored.claim(pro, 'p3');
+    await restored.finish(pro, 'p3');
+    await restored.debate.decide(roomId, 'user', 'retry', restored.state().version);
+    expect(restored.deliveries.at(-1)).toMatchObject({ target: 'a', text: prompt });
+    expect(restored.state().arguments).toHaveLength(4);
+  });
+
   it('重开账本后由收轮证据恢复已发表论点，只唤醒一次对手', async () => {
     const before = await fixture();
     await before.debate.onUserInput(roomId, 'u1');

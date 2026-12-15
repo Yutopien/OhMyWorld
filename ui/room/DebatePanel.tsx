@@ -1,4 +1,5 @@
 import { Fragment, useId, useState } from 'react';
+import { debatePaths } from '../../src/domain/debate-argument';
 import type { RoomReadView } from '../../src/contracts';
 import { useRoomOperation, useRoomText } from '../room-client';
 import type { RoomClient } from '../room-client';
@@ -49,12 +50,7 @@ export function DebatePanel({ room, client }: { room: RoomReadView; client: Room
         target?.focus({ preventScroll: true });
       }}>#{number}</button>}</Fragment>;
   });
-  // 按发表顺序继承父节点的路径，只展示通往叶节点的完整分支。
-  const paths = new Map<string, string[]>();
-  for (const point of points) {
-    const ancestors = point.parentId && paths.get(point.parentId);
-    paths.set(point.id, [...(ancestors || []), point.id]);
-  }
+  const paths = debatePaths(points);
   const writable = room.status === 'active' && phase !== 'ended';
   const decide = (decision: keyof typeof verdicts | 'retry') =>
     void perform(() => client.action({ type: 'debateDecision', decision, version,
@@ -67,11 +63,20 @@ export function DebatePanel({ room, client }: { room: RoomReadView; client: Room
       {(phase === 'speaking' || phase === 'blocked') && ` · ${sideName(current)}`}</p>
     {points.length > 0 && <details className="rm-debate-tree" data-testid="debate-tree">
       <summary>{t('论点攻防树')}</summary>
-      <ul>{points.filter(point => !rebuttals.has(point.id)).map(point => <li key={point.id}>
-        {paths.get(point.id)?.map((id, index) => <span key={id}>
-          {index > 0 && ' → '}{references('point', [id])}
-        </span>)}
-      </li>)}</ul>
+      <ul>{points.filter(point => !rebuttals.has(point.id)).map(point => {
+        const path = paths.get(point.id)!.map(number => points[number - 1]!);
+        const available = path.every(item => item.text);
+        const cited = path.every(item => selected.includes(item.id));
+        return <li key={point.id}>
+          <div>{path.map((item, index) => <span key={item.id}>
+            {index > 0 && ' → '}{references('point', [item.id])}
+          </span>)}</div>
+          {writable && <button type="button" disabled={busy || !available || cited}
+            onClick={() => setSelected(ids => [...new Set([...ids, ...path.map(item => item.id)])])}>
+            {t(!available ? '路径中有原文不可用' : cited ? '已引用整条路径' : '引用整条路径')}
+          </button>}
+        </li>;
+      })}</ul>
     </details>}
     {phase === 'speaking' && debate.activeInputIds && <p data-testid="debate-active-inputs">
       {t('本次发言包含的用户消息')} · {debate.activeInputIds.length ? references('input', debate.activeInputIds) : t('无')}

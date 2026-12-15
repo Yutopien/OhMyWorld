@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { RoomMessageBus } from '../bus';
 import { budgetBlocksExecution } from '../domain/BudgetMonitor';
-import { debateParent, matchesDebateArgument } from '../domain/debate-argument';
+import { debateParent, debatePaths, matchesDebateArgument } from '../domain/debate-argument';
 import { transitionMailbox, transitionRun } from '../state-machines';
 import type { LedgerReader, LedgerTransaction, RunLedger } from '../storage';
 import { TopologyEngine } from '../topology';
@@ -190,10 +190,12 @@ export class DebateScheduling {
       });
       const targets = state.arguments.flatMap((point, index) => point.side !== side &&
         matchesDebateArgument(live.run, config, point, ledger.get('mailbox', point.id)) ? [index + 1] : []);
+      const path = parentId && debatePaths(state.arguments).get(parentId);
+      const branch = path && path.length > 1 ? `\n【最新论点的攻防路径】${path.map(n => `#${n}`).join(' → ')}（箭头右侧反驳左侧）。` : '';
       const heading = `【辩论·${side === 'pro' ? '正方' : '反方'}】第 ${Math.floor(state.arguments.length / 2) + 1} 轮，辩题「${config.topic}」。` +
         '请逐条回应用户意见并陈述论据。用 room_message 发送一次 to=broadcast、kind=notice，content 为全部公开发言。' +
         (targets.length > 1 ? `可反驳的对方论点编号：${targets.join('、')}。如要回应较早的论点，可附加 payload={"rebuttalTo":${targets[0]}}，将数字换成目标编号。` : '') +
-        (opponent ? `\n【对方公开论点】#${state.arguments.length} ${opponent.content}` : '');
+        branch + (opponent ? `\n【对方公开论点】#${state.arguments.length} ${opponent.content}` : '');
       return fanout.debateInput(roomId, id, heading, inputs);
     } catch (error) {
       await this.block(roomId, id, 'delivery_failed');
