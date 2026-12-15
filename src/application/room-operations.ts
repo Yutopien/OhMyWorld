@@ -64,6 +64,7 @@ export type RoomModelMessage = Pick<RoomPublishRequest, 'to' | 'content' | 'payl
 
 /** 工具与其他入口共享的业务服务，同一次任务指派核验和消息入队共用账本事务。 */
 export interface RoomModelServices {
+  memory?: Pick<import('./room-recall').RoomRecall, 'list' | 'recall'>;
   messages?: { ledger: Pick<RunLedger, 'transaction'>; bus: Pick<RoomMessageBus, 'append'> };
   tasks?: Pick<TaskManager, 'createTask' | 'listTasks' | 'updateTask'>;
   results?: Pick<CompletionWriter, 'writeNodeResult'>;
@@ -115,7 +116,7 @@ export interface RoomOperationsOptions {
 }
 
 export class RoomOperationError extends Error {
-  constructor(readonly code: 'room/forbidden' | 'room/unknown-target' | 'room/lifecycle-unavailable' | 'room/lifecycle-conflict' | 'room/tool-unavailable', message: string) {
+  constructor(readonly code: 'room/forbidden' | 'room/unknown-target' | 'room/lifecycle-unavailable' | 'room/lifecycle-conflict' | 'room/tool-unavailable' | 'room/recall-unavailable', message: string) {
     super(message);
     this.name = 'RoomOperationError';
   }
@@ -164,6 +165,23 @@ export class RoomOperations {
   /** 确定本 Host 已接通的业务服务，供工具列表按实际能力展示。 */
   hasModelService(name: keyof RoomModelServices): boolean {
     return this.options.model?.[name] !== undefined;
+  }
+
+  /** 在原生工具身份下读摘要或单条原文，绝不发送、推进辩论或收轮。 */
+  async recallModelMessage(call: RoomModelCall, ref: string) {
+    const { member, room } = this.requireModelMember(call, true);
+    const memory = this.modelService('memory');
+    if (member.lifecycle !== 'resident' || member.tools.deny?.includes('room_message') ||
+        (member.tools.allow && !member.tools.allow.includes('room_message'))) {
+      throw new RoomOperationError('room/forbidden', '当前成员没有查阅权限');
+    }
+    try {
+      const result = ref ? await memory.recall(room.roomId, ref, member.agentId) : await memory.list(room.roomId, member.agentId);
+      this.requireModelMember(call, true);
+      return result;
+    } catch {
+      throw new RoomOperationError('room/recall-unavailable', '引用不可用，请重新查询摘要');
+    }
   }
 
   /** 消息联合入队后，返回账本中固化的收轮动作。 */

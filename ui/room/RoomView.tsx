@@ -11,6 +11,7 @@ import { validDebateNames } from '../../src/types/rooms';
 import { DebatePanel } from './DebatePanel';
 import { MemberFilter } from './MemberFilter';
 import { RoomChat } from './RoomChat';
+import { RoomMemoryPanel } from './RoomMemoryPanel';
 import { RoomTimeline, useRoomEventFilter } from './RoomTimeline';
 import type { RoomMessageRenderer } from './RoomTimeline';
 import { rememberRoundtableView } from './view-preference';
@@ -243,7 +244,7 @@ function RoomBody({ room, client, openTrajectory, embedded, renderMessage, openR
   renderMessage?: RoomMessageRenderer | undefined;
 }) {
   const t = useRoomText();
-  const [panel, setPanel] = useState<'timeline' | 'drawer' | 'settings' | 'dashboard'>(initialApproval ? 'drawer' : 'timeline');
+  const [panel, setPanel] = useState<'timeline' | 'memory' | 'drawer' | 'settings' | 'dashboard'>(initialApproval ? 'drawer' : 'timeline');
   const [approval, setApproval] = useState(initialApproval);
   const eventFilter = useRoomEventFilter();
   const [agentId, setAgentId] = useState<string>();
@@ -317,6 +318,7 @@ function RoomBody({ room, client, openTrajectory, embedded, renderMessage, openR
         agentId={member.agentId} readOnly={archived} change={change} />)}
     <nav className="rm-actions" aria-label={t('房间导航')}>
       <button type="button" aria-pressed={panel === 'timeline'} onClick={() => navigate('timeline')}>{t('时间线')}</button>
+      <button type="button" aria-pressed={panel === 'memory'} onClick={() => navigate('memory')}>{t('房间摘要')}</button>
       <button type="button" aria-pressed={panel === 'drawer'} onClick={() => navigate('drawer')}>{t('房间详情')}</button>
       <button type="button" aria-pressed={panel === 'settings'} onClick={() => navigate('settings')}>{t('房间设置')}</button>
       {openRoom && <button type="button" aria-pressed={panel === 'dashboard'} onClick={() => navigate('dashboard')}>{t('房间大厅')}</button>}
@@ -344,6 +346,7 @@ function RoomBody({ room, client, openTrajectory, embedded, renderMessage, openR
         <button type="submit" disabled={submitting || room.roundtableWaiting || !message.trim()}>{t('发送')}</button>
       </form>}
     </>)}
+    {panel === 'memory' && <RoomMemoryPanel client={client} onClose={() => navigate('timeline')} />}
     {panel === 'drawer' && <RoomDrawer initialApproval={approval} room={room} client={client} readOnly={readOnly} openAgent={setAgentId} openTrajectory={openTrajectory} />}
     {panel === 'settings' && <>
       <ModeSettings room={room} client={client} readOnly={archived} onClose={() => navigate('timeline')} openTrajectory={openTrajectory} />

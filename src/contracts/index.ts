@@ -18,7 +18,7 @@ export { ROOM_HOST_PATH } from './room-actions';
 /** 用户动作契约，含房间摘要模型设置与清除。 */
 export type { RoomAction } from './room-actions';
 export type { MemberCreateSettings, MemberConfigSettings, RoomChangeCursor, RoomChangePoll, RoomCreateSettings,
-  RoomHostRequest, RoomHostResult, RoomQuery, RoomQueryValue, RoomRecoveryCommand, RoomTemplateKind, RoomTemplateSelection,
+  RoomHostRequest, RoomHostResult, RoomMemory, RecalledMessage, RoomQuery, RoomQueryValue, RoomRecoveryCommand, RoomTemplateKind, RoomTemplateSelection,
   ReportingStyle } from './room-actions';
 /** 技能目录的名称、描述、模型调用资格与安装状态。 */
 export type { RoomSkillOption } from './room-actions';

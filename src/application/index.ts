@@ -6,6 +6,9 @@ export type {
   SessionTurnOutcome, StartPipelineInput, StartPipelineReceipt, TemporaryAgentPort, TurnEndInput,
 } from './RunCoordinator';
 
+/** 四种模式的只读摘要与授权单条召回。 */
+export { RoomRecall } from './room-recall';
+
 /** 圆桌用户广播只进原生 Session，不写业务 mailbox。 */
 export { UserInputFanout, UserInputFanoutError, supportsUserBroadcast } from './UserInputFanout';
 export type { RootUserInput, UserBroadcastMessage, UserInputFanoutOptions } from './UserInputFanout';

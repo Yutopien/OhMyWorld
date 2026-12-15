@@ -141,6 +141,8 @@ const querySchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('treeMembers') }),
   z.strictObject({ type: z.literal('inspectTree'), agentId: id }),
   z.strictObject({ type: z.literal('memberSettings'), agentId: id }),
+  z.strictObject({ type: z.literal('memory') }),
+  z.strictObject({ type: z.literal('recall'), ref: z.string().regex(/^\[Ref: m[a-f0-9]{24}\]$/) }),
   z.strictObject({ type: z.literal('experimentSteps'), agentId: id }),
 ]);
 const requestSchema = z.discriminatedUnion('operation', [
@@ -171,6 +173,7 @@ export interface RoomHostPorts {
 }
 
 export interface RoomEndpointsOptions extends RoomHostPorts {
+  memory?: Pick<import('../application').RoomRecall, 'list' | 'recall'>;
   ledger: Pick<RunLedger, 'get' | 'list' | 'subscribe' | 'put'>;
   views: RoomReadModels;
   operations: RoomOperations;
@@ -271,6 +274,12 @@ export class RoomEndpoints {
       const query = request.query;
       switch (query.type) {
         case 'room': return views.getRoom(roomId);
+        case 'memory':
+        case 'recall': {
+          const memory = this.options.memory;
+          if (!room || !memory) return fail('room/recall-unavailable', '房间摘要不可用');
+          return query.type === 'memory' ? memory.list(roomId) : memory.recall(roomId, query.ref);
+        }
         case 'dashboard': return this.dashboard(user, session);
         case 'treeMembers':
           if (!room?.configSnapshot.gitWorktrees) forbidden();

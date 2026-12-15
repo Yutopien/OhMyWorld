@@ -7,6 +7,8 @@ import type {
 import type { JsonValue } from '../src/types';
 
 type QueryResult<Query extends RoomQuery> = Query extends { type: 'room' } ? RoomReadView :
+  Query extends { type: 'memory' } ? import('../src/contracts').RoomMemory :
+  Query extends { type: 'recall' } ? import('../src/contracts').RecalledMessage :
   Query extends { type: 'experimentSteps' } ? { steps: { id: string; label: string; text: string }[] } :
   Query extends { type: 'artifacts' } ? readonly import('../src/types').ArtifactRecord[] :
   Query extends { type: 'treeMembers' } ? { agentId: string; name: string }[] :

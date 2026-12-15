@@ -1,3 +1,5 @@
+/** 独立于运行账本的可重建压缩块。 */
+export { RecallBlocks, recallDomainSpec } from './recall-blocks';
 /** 账本域声明及 Host 所需的存储接口。 */
 export { ledgerDomainSpec } from './domain-spec';
 export type { LedgerDomain, LedgerIntent, LedgerStorage, LedgerTableName } from './domain-spec';

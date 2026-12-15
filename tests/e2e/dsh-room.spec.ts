@@ -1044,6 +1044,29 @@ test('alternates private debate sessions, answers an interruption and records th
   expect(waiting.arguments.map(item => item.respondsTo.includes(opinion.id))).toEqual([false, true, true, false]);
   expect(waiting.arguments.slice(1).map(item => item.parentId)).toEqual([0, 1, 0].map(index => waiting.arguments[index]!.id));
 
+  const recallLastArgument = async () => {
+    await room(page).getByRole('button', { name: '房间摘要', exact: true }).click();
+    const memory = room(page).getByTestId('room-memory');
+    const entry = memory.getByTestId('memory-entry').filter({ hasText: '晚归读者人数尚不足' });
+    await expect(entry).toHaveCount(1);
+    await expect(memory).not.toContainText('E2E_PRIVATE_');
+    await expect(memory.getByTestId('memory-original')).toHaveCount(0);
+    const ref = await entry.locator('code').innerText();
+    expect(ref).toMatch(/^\[Ref: m[^\]]+\]$/);
+    const recalling = page.waitForResponse(response => response.url().endsWith(hostPath) && response.request().method() === 'POST' &&
+      response.request().postDataJSON()?.query?.type === 'recall');
+    await entry.getByRole('button', { name: /召回原文/ }).click();
+    const result = await recalling;
+    expect(result.request().postDataJSON()).toMatchObject({ operation: 'query', roomId: id, query: { type: 'recall', ref } });
+    expect(await result.json()).toEqual({ ok: true, value: { ref, text: argumentsByTurn[3] } });
+    await expect(entry.getByTestId('memory-original')).toHaveText(argumentsByTurn[3]!);
+    await expect(memory).not.toContainText('E2E_PRIVATE_');
+    await memory.getByRole('button', { name: '关闭摘要' }).click();
+    await expect(memory).toHaveCount(0);
+    return ref;
+  };
+  const originalRef = await recallLastArgument();
+
   await dsh.stop();
   await dsh.start();
   await page.goto(dsh.url);
@@ -1109,6 +1132,7 @@ test('alternates private debate sessions, answers an interruption and records th
   expect((await queryRoom(page, id)).debate?.basis).toEqual(basis);
   await expect(panel.getByRole('checkbox')).toHaveCount(0);
   await expect(panel).not.toContainText('E2E_PRIVATE_');
+  expect(await recallLastArgument()).toBe(originalRef);
   expect(turns).toHaveLength(4);
   expect(dsh.requests).toHaveLength(6);
 });

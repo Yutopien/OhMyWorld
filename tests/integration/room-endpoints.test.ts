@@ -311,6 +311,19 @@ it('产物列表限定房间和运行，校验不接受客户端路径、其他�
     .toMatchObject({ ok: false, error: { code: 'room/invalid-request' } });
 });
 
+it('摘要和原文先核验根会话，拒绝任意路径、额外身份和多引用', async () => {
+  const f = await fixture();
+  const ref = `[Ref: m${'a'.repeat(24)}]`;
+  const request = { roomId: main.roomId, operation: 'query', query: { type: 'recall', ref } } as const;
+  expect(await f.send(request, guest)).toMatchObject(forbidden);
+  expect(await f.send({ ...request, query: { type: 'memory' } }, guest)).toMatchObject(forbidden);
+  for (const query of [{ type: 'recall', ref: '../etc' }, { type: 'recall', ref: ref + ref },
+    { type: 'recall', ref, agentId: workerId }, { type: 'memory', roomId: other.roomId }]) {
+    expect(await f.endpoints.handle(owner, { ...request, query })).toMatchObject({ ok: false, error: { code: 'room/invalid-request' } });
+  }
+  expect(await f.send(request)).toMatchObject({ ok: false, error: { code: 'room/recall-unavailable' } });
+});
+
 describe('跨房间只读大厅', () => {
   const request = { roomId: main.roomId, operation: 'query', query: { type: 'dashboard' } } as const;
 

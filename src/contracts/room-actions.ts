@@ -144,7 +144,16 @@ export type RoomSkillOption = {
 
 export type ArtifactCheck = 'verified' | 'missing' | 'corrupt';
 
+/** 按模式分组的短摘要，原文只通过单条引用返回。 */
+export interface RoomMemory {
+  sections: { title: string; entries: { ref: string; label: string; summary: string }[] }[];
+}
+/** 已完成房间、来源、权限及内容完整性核验的一条原文。 */
+export interface RecalledMessage { ref: string; text: string }
+
 export type RoomQuery =
+  | { type: 'memory' }
+  | { type: 'recall'; ref: string }
   | { type: 'artifacts' }
   | { type: 'treeMembers' }
   | { type: 'inspectTree'; agentId: string }
@@ -170,7 +179,7 @@ export type RoomHostRequest = { roomId: string } & (
   | { operation: 'changes'; cursor?: RoomChangeCursor }
 );
 
-export type RoomQueryValue = RoomReadView | import('../types').ArtifactRecord[] | RoomDashboardEntry[] | readonly RoomTimelineEventView[] | readonly RoomApprovalView[] |
+export type RoomQueryValue = RoomMemory | RecalledMessage | RoomReadView | import('../types').ArtifactRecord[] | RoomDashboardEntry[] | readonly RoomTimelineEventView[] | readonly RoomApprovalView[] |
   RoomReportDetailView | JsonValue;
 
 /** 成功和业务失败使用同一传输形状，错误保留原业务代码。 */

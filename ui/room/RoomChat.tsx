@@ -4,6 +4,7 @@ import type { RoomAction, RoomReadView, RoomTimelineEventView, RoomTrajectoryRef
 import { roomErrorText, useRoomText } from '../room-client';
 import type { RoomClient } from '../room-client';
 import { MemberFilter } from './MemberFilter';
+import { RoomMemoryPanel } from './RoomMemoryPanel';
 import { useRoomEventFilter, visibleRoomEvents } from './RoomTimeline';
 import type { RoomMessageRenderer } from './RoomTimeline';
 
@@ -15,6 +16,7 @@ export function RoomChat({ room, client, openTrajectory, renderMessage, badge }:
   const t = useRoomText();
   const { controls, kinds } = useRoomEventFilter();
   const [message, setMessage] = useState('');
+  const [memoryOpen, setMemoryOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [deciding, setDeciding] = useState(false);
   const [failure, setFailure] = useState<string>();
@@ -76,7 +78,9 @@ export function RoomChat({ room, client, openTrajectory, renderMessage, badge }:
       {room.status === 'archived' && <button type="button" onClick={() => void change({ type: 'restoreRoom' })}>{t('恢复房间')}</button>}
       <MemberFilter room={room} readOnly={readOnly} change={change} />
       {controls}
+      <button type="button" aria-expanded={memoryOpen} onClick={() => setMemoryOpen(!memoryOpen)}>{t('房间摘要')}</button>
     </div>
+    {memoryOpen && <RoomMemoryPanel client={client} onClose={() => setMemoryOpen(false)} />}
     {failure && <p role="alert">{failure}</p>}
     {visible.length === 0 && <p className="rm-muted">{t('还没有房间消息')}</p>}
     <ol className="rm-chat-list">

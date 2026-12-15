@@ -4,7 +4,8 @@ import { join } from 'node:path';
 import { DomainFacility } from '@deepseek-ai/dsh-storage-domain';
 import { JsonStorageBackend } from '@deepseek-ai/dsh-storage-json';
 import { afterEach, expect, it, vi } from 'vitest';
-import { RoomOperations } from '../../src/application';
+import { RoomOperations, RoomRecall } from '../../src/application';
+import { RecallBlocks, recallDomainSpec } from '../../src/storage';
 import { RoomMessageBus } from '../../src/bus';
 import { ApprovalManager, CompletionWriter, MemberManager, TaskManager, artifactDirectory } from '../../src/domain';
 import { apply } from '../../src/index';
@@ -136,7 +137,10 @@ async function setup(executionMode: 'autonomous' | 'approval-required' = 'autono
     disposeTasks: async () => {}, emit: () => {}, reportBackgroundError: (_member, error) => { throw error; },
     newId: kind => `${kind}-${++ids}`, now: () => 10,
   });
-  const operations = new RoomOperations({ ledger, model: { messages: { ledger, bus }, tasks, plans, results, members }, ...extra });
+  const blocks = new RecallBlocks(() => storage.open(recallDomainSpec));
+  cleanups.push(() => blocks.close());
+  const memory = new RoomRecall({ ledger, blocks });
+  const operations = new RoomOperations({ ledger, model: { memory, messages: { ledger, bus }, tasks, plans, results, members }, ...extra });
   cleanups.push(registerRoomTools(native.ctx, operations));
   const room = (roomId: string, mode: RoomMode): RoomRecord => ({ roomId, mode, title: roomId, status: 'active',
     lastEventSeq: 0, configSnapshot: { configVersion: 1, workingDirectory: workspace, executionMode },
@@ -157,7 +161,7 @@ async function setup(executionMode: 'autonomous' | 'approval-required' = 'autono
       tx.put('agents', member(`${mode}-child`, mode, { parentAgentId: mode }));
     }
   });
-  return { ledger, storage, native, workspace, operations, tasks, plans, runtimeCreate, runtimeArchive };
+  return { ledger, storage, native, workspace, operations, tasks, plans, runtimeCreate, runtimeArchive, blocks, memory };
 }
 
 afterEach(async () => {
@@ -289,6 +293,91 @@ it('圆桌广播自动收轮，主管房间不能借广播向其他成员投递'
   expect(await native.call(actor('roundtable'), 'room_message', broadcast)).toMatchObject({ isError: false });
   expect(ledger.list('mailbox')).toMatchObject([{ roomId: 'roundtable', targetId: 'roundtable-child', turnAction: 'end', deliveryMode: 'barrier' }]);
   expect(native.concluded).toHaveBeenCalledTimes(1);
+});
+
+async function publicNotice() {
+  const f = await setup();
+  const text = '公开论点🌳\n'.repeat(150) + '仅原文末尾';
+  const speaker = actor('roundtable');
+  const reader = actor('roundtable-child');
+  await f.native.call(speaker, 'room_message', { to: 'broadcast', kind: 'notice', content: text });
+  const id = f.ledger.list('mailbox')[0]!.messageId;
+  expect(await f.memory.list('roundtable')).toEqual({ sections: [] });
+  await f.ledger.update('mailbox', id, row => ({ ...row, status: 'completed' }));
+  return { ...f, speaker, reader, text, id };
+}
+
+it('工具只读召回不入队不收轮，拒绝伪造、跨房间、移出名单和过期回合', async () => {
+  const { native, ledger, reader, memory, text } = await publicNotice();
+  const query = { to: 'self', kind: 'recall', content: '' };
+  const list = await memory.list('roundtable');
+  expect(JSON.stringify(list)).not.toContain('仅原文末尾');
+  expect(await native.call(reader, 'room_message', query)).toEqual({ isError: false, value: list });
+  const ref = list.sections[0]!.entries[0]!.ref;
+  const prefix = await memory.prefix('roundtable', reader.id);
+  expect(prefix).toContain(ref);
+  expect(prefix).not.toContain('仅原文末尾');
+  expect(await memory.prefix('roundtable', 'roundtable')).toBe('');
+  const request = { ...query, content: ref };
+  expect(await native.call(reader, 'room_message', request)).toEqual({ isError: false, value: { ref, text } });
+  expect(await native.call(reader, 'room_message', { ...request, payload: {} })).toMatchObject({ isError: true });
+  expect(await native.call(root, 'room_message', request)).toMatchObject({ isError: true });
+  expect(await native.call({ ...reader, session: root.session }, 'room_message', request, true)).toMatchObject({ isError: true });
+  native.turns.set(reader.id, null);
+  expect(await native.call(reader, 'room_message', request)).toMatchObject({ isError: true });
+  native.turns.set(reader.id, 2);
+  await ledger.update('agents', reader.id, row => ({ ...row, inRoster: false }));
+  expect(await native.call(reader, 'room_message', request, true)).toMatchObject({ isError: true });
+  expect(ledger.list('mailbox')).toHaveLength(1);
+  expect(native.concluded).toHaveBeenCalledTimes(1);
+});
+
+it('圆桌用户议题不授权给成员，解压途中撤销名单也不返回历史', async () => {
+  const { ledger, blocks, reader } = await publicNotice();
+  const readInputs = vi.fn(async () => [{ originalMessageId: 'topic', text: '根用户议题' }]);
+  const memory = new RoomRecall({ ledger, blocks, readInputs });
+  const own = await memory.list('roundtable', reader.id);
+  expect(readInputs).not.toHaveBeenCalled();
+  const all = await memory.list('roundtable');
+  const ref = all.sections.find(section => section.title === '圆桌议题')!.entries[0]!.ref;
+  await expect(memory.recall('roundtable', ref, reader.id)).rejects.toMatchObject({ code: 'room/recall-unavailable' });
+  expect(await memory.recall('roundtable', ref)).toEqual({ ref, text: '根用户议题' });
+  const read = blocks.read.bind(blocks);
+  vi.spyOn(blocks, 'read').mockImplementationOnce(async (...args) => {
+    const text = await read(...args);
+    await ledger.update('agents', reader.id, row => ({ ...row, inRoster: false }));
+    return text;
+  });
+  await expect(memory.recall('roundtable', own.sections[0]!.entries[0]!.ref, reader.id)).rejects.toMatchObject({ code: 'room/recall-unavailable' });
+});
+
+it('并发预存与查询只写一块，重开后直接单条读取，损坏拒绝并允许从原记录重建', async () => {
+  const { memory, ledger, storage, text, id, blocks } = await publicNotice();
+  const [list, again] = await Promise.all([memory.list('roundtable'), memory.list('roundtable'), memory.archive('roundtable', id)]);
+  expect(list).toEqual(again);
+  const ref = list.sections[0]!.entries[0]!.ref;
+  await blocks.close();
+  const domain = await storage.open(recallDomainSpec);
+  const table = domain.table('blocks');
+  const saved = [...table.entries()];
+  expect(saved).toHaveLength(1);
+  const [key, row] = saved[0]!;
+  expect(row.data.length).toBeLessThan(text.length);
+  const reopened = new RecallBlocks(async () => domain);
+  cleanups.push(() => reopened.close());
+  const service = new RoomRecall({ ledger, blocks: reopened });
+  const get = vi.spyOn(table, 'get');
+  await expect(service.recall('root', ref)).rejects.toMatchObject({ code: 'room/recall-unavailable' });
+  await expect(service.recall('roundtable', ref, 'roundtable')).rejects.toMatchObject({ code: 'room/recall-unavailable' });
+  expect(get).not.toHaveBeenCalled();
+  expect(await service.recall('roundtable', ref)).toEqual({ ref, text });
+  expect(get).toHaveBeenCalledTimes(1);
+  await table.put(key, { ...row, data: 'broken' });
+  await expect(service.recall('roundtable', ref)).rejects.toMatchObject({ code: 'room/recall-unavailable' });
+  expect(await service.list('roundtable')).toEqual(list);
+  expect(await service.recall('roundtable', ref)).toEqual({ ref, text });
+  await ledger.update('mailbox', id, current => ({ ...current, content: '替换后的来源' }));
+  await expect(service.recall('roundtable', ref)).rejects.toMatchObject({ code: 'room/recall-unavailable' });
 });
 
 it('并行入队的第二个收轮工具在第一项写账成功后被拦截', async () => {

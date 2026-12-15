@@ -1,3 +1,6 @@
+/** 从已授权业务记录生成按模式区分的摘要来源。 */
+export { memorySources, type MemorySource } from './memory-sources';
+
 /** 只读聚合房间时间线，不复制 DSH 会话原文。 */
 export { RoomEventLogView, nextRoomEventSeq } from './RoomEventLogView';
 export type { NativeSessionEvent, RoomEventLogViewOptions, RoomTimelineEvent, SessionEventReader } from './RoomEventLogView';
