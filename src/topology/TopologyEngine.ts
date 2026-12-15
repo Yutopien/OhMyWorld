@@ -1,6 +1,7 @@
 import type { TaskStatus } from '../state-machines';
 import type { DebateState } from '../types/debate';
 import type { DebateConfig } from '../types/rooms';
+import { selectRoundtableOrder, type RoundtableOrderInput } from './roundtable-order';
 import { DebateStrategy } from './strategies/debate';
 import { PipelineStrategy } from './strategies/pipeline';
 import { RoundtableStrategy } from './strategies/roundtable';
@@ -358,6 +359,14 @@ export class TopologyEngine {
   /** 选择下一步该接收工作的成员；等待时返回 agentId=null。 */
   selectNextSpeaker(context: TopologyContext): SpeakerDecision {
     return this.strategy.selectNextSpeaker(this.withAgents(context));
+  }
+
+  /** 只对本轮可发言成员排序，不改变经典策略的成员筛选和轮次限制。 */
+  selectRoundtableOrder(id: string, input: RoundtableOrderInput): string[] {
+    if (this.mode !== 'roundtable') {
+      throw new TopologyError('topology/invalid-config', '仅圆桌模式支持发言排序扩展');
+    }
+    return selectRoundtableOrder(id, input);
   }
 
   /** 主管-专员可一次取得多个互不冲突的并行任务，其他模式返回空数组。 */

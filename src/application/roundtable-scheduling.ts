@@ -1,3 +1,5 @@
+import { budgetBlocksExecution } from '../domain/BudgetMonitor';
+import { collectOrder, roundtableContext } from './roundtable-order';
 import { randomUUID } from 'node:crypto';
 import type { RoomMessageBus } from '../bus';
 import { transitionMailbox } from '../state-machines';
@@ -14,6 +16,8 @@ export interface RoundtableSchedulingOptions {
   bus: Pick<RoomMessageBus, 'readyDiscussionMessages' | 'flush'>;
   fanout: Pick<UserInputFanout, 'deliverTo'>;
   readTurnInputSources(sessionId: string, turn: string): readonly Record<string, unknown>[];
+  /** 以成员模型发起不带工具或私有会话的圆桌征询。 */
+  consult?(member: AgentRecord, system: string, input: string, signal: AbortSignal): Promise<string>;
   onChange(roomId: string): void;
   onError(error: unknown): void;
 }
@@ -22,6 +26,8 @@ interface Topic {
   input: RootUserInput;
   remaining: Set<string>;
   first: boolean;
+  previous?: string;
+  result?: Awaited<ReturnType<typeof collectOrder>>;
 }
 
 type Speech = { member: AgentRecord; id: string; source: 'broadcast' | 'mailbox' };
@@ -36,6 +42,7 @@ interface RoundtableState {
   startedAt: number;
   lastSpeakerId?: string;
   active?: Speech;
+  collecting?: AbortController;
   waiting: boolean;
   deciding: boolean;
   finished: boolean;
@@ -51,7 +58,8 @@ export class RoundtableScheduling {
 
   /** 用户原话保留在根会话，每个活跃参与者按策略依次收到同一广播。 */
   onUserInput(roomId: string, input: RootUserInput): void {
-    if (!this.room(roomId)) return;
+    const room = this.room(roomId);
+    if (!room || (room.configSnapshot.roundtableStrategy && budgetBlocksExecution(room))) return;
     const state = this.state(roomId);
     if (state.seenTopics.has(input.originalMessageId)) return;
     state.seenTopics.add(input.originalMessageId);
@@ -76,6 +84,8 @@ export class RoundtableScheduling {
         delete state.active;
         state.lastSpeakerId = active.member.agentId;
         if (input.outcome === 'completed') {
+          const topic = state.topics[0];
+          if (active.source === 'broadcast' && topic?.input.originalMessageId === active.id) topic.previous = active.member.agentId;
           state.spoken.add(active.member.agentId);
           const hand = this.hands(input.roomId, state).get(active.member.agentId);
           if (hand && hand.senderTurn !== turn) state.usedHands.set(active.member.agentId, hand.messageId);
@@ -127,6 +137,13 @@ export class RoundtableScheduling {
     const state = this.rooms.get(roomId);
     if (!this.room(roomId) || !state?.waiting || state.deciding) return false;
     if (!this.engine.shouldTerminate({ userDecision: decision })) {
+      if (this.room(roomId)?.configSnapshot.roundtableStrategy) {
+        state.deciding = true;
+        try {
+          await this.saveProgress(roomId, state, state.completed);
+          if (this.rooms.get(roomId) !== state || !this.room(roomId)) return false;
+        } finally { state.deciding = false; }
+      }
       state.continuedFrom = state.completed;
       state.waiting = false;
       this.options.onChange(roomId);
@@ -163,12 +180,14 @@ export class RoundtableScheduling {
 
   /** 房间终止或归档时清掉待安排输入，已写入的会话与邮箱由既有生命周期处理。 */
   stop(roomId: string): void {
+    this.rooms.get(roomId)?.collecting?.abort();
     if (this.rooms.delete(roomId)) this.options.onChange(roomId);
   }
 
   /** 卸载时让尚未完成恢复的原生投递失效。 */
   close(): void {
     this.closed = true;
+    for (const state of this.rooms.values()) state.collecting?.abort();
     this.rooms.clear();
   }
 
@@ -187,9 +206,21 @@ export class RoundtableScheduling {
     if (existing) return existing;
     const lastStop = this.options.ledger.list('audit').filter(row => row.roomId === roomId &&
       (row.action === 'roundtable/finish' || (row.action === 'lifecycle/intent' &&
-        (row.detail.operation === 'terminateAll' || row.detail.operation === 'archiveRoom'))))
+        (row.detail.operation === 'terminateAll' || row.detail.operation === 'archiveRoom' || row.detail.operation === 'budgetStopRoom'))))
       .reduce((latest, row) => Math.max(latest, row.createdAt), 0);
     const state = { ...this.newState(), startedAt: lastStop };
+    const room = this.room(roomId);
+    if (room?.configSnapshot.roundtableStrategy) {
+      const records = this.options.ledger.list('audit').filter(row => row.roomId === roomId);
+      for (const row of records) if (row.action === 'roundtable/order') state.seenTopics.add(row.targetId);
+      const progress = records.filter(row => row.action === 'roundtable/progress' && row.createdAt > lastStop)
+        .sort((a, b) => a.createdAt - b.createdAt).at(-1)?.detail;
+      if (progress && typeof progress.completed === 'number' && typeof progress.continuedFrom === 'number') {
+        state.completed = progress.completed;
+        state.continuedFrom = progress.continuedFrom;
+        state.waiting = state.completed >= this.limit(room, state);
+      }
+    }
     this.rooms.set(roomId, state);
     return state;
   }
@@ -235,8 +266,9 @@ export class RoundtableScheduling {
   private advance(roomId: string): void {
     const room = this.room(roomId);
     if (!room) return;
-    const current = this.rooms.get(roomId);
-    if (current?.waiting || current?.finished) return;
+    if (room.configSnapshot.roundtableStrategy && budgetBlocksExecution(room)) return;
+    const current = room.configSnapshot.roundtableStrategy ? this.state(roomId) : this.rooms.get(roomId);
+    if (current?.waiting || current?.finished || current?.collecting) return;
     const mailbox = this.options.bus.readyDiscussionMessages(roomId);
     const discussion = mailbox.filter(row => this.isDiscussionMessage(row));
     const state = current ?? (discussion.length ? this.state(roomId) : undefined);
@@ -253,6 +285,7 @@ export class RoundtableScheduling {
     if (members.length && members.every(member => state.spoken.has(member.agentId))) {
       state.completed++;
       state.spoken.clear();
+      if (room.configSnapshot.roundtableStrategy) void this.saveProgress(roomId, state, state.continuedFrom).catch(this.options.onError);
     }
     for (const topic of state.topics) {
       for (const id of topic.remaining) if (!ids.has(id)) topic.remaining.delete(id);
@@ -283,7 +316,32 @@ export class RoundtableScheduling {
       this.options.onChange(roomId);
       return;
     }
-    const member = members.find(candidate => candidate.agentId === choice.agentId);
+    const strategy = room.configSnapshot.roundtableStrategy;
+    let selected = choice.agentId;
+    if (strategy && strategy !== 'classic' && topic && (!point || mentions.length || replyTo)) {
+      if (!topic.result) {
+        // 逐次使用原策略推导并列顺序，包括点名、举手与上一位发言者。
+        const fallback: AgentRecord[] = [];
+        const remaining = new Set(topic.remaining);
+        let lastSpeakerId = state.lastSpeakerId;
+        while (remaining.size) {
+          const next = this.engine.selectNextSpeaker({ agents: members, events, availableSpeakerIds: [...remaining],
+            spokenThisRound: [...state.spoken], ...(lastSpeakerId && { lastSpeakerId }) });
+          const candidate = members.find(item => item.agentId === next.agentId);
+          if (!candidate || !remaining.delete(candidate.agentId)) break;
+          fallback.push(candidate);
+          lastSpeakerId = candidate.agentId;
+        }
+        const previous = members.find(item => item.agentId === topic.previous);
+        const controller = state.collecting = new AbortController();
+        void this.prepare(roomId, state, topic, strategy, fallback, previous, controller);
+        return;
+      }
+      if (choice.reason !== 'mentioned' && choice.reason !== 'reply') {
+        selected = topic.result.order.find(id => topic.remaining.has(id)) ?? selected;
+      }
+    }
+    const member = members.find(candidate => candidate.agentId === selected);
     if (!member) return;
     const namedByUser = mentions.includes(member.agentId) || replyTo === member.agentId;
     const message = !namedByUser && ready.find(row => row.targetId === member.agentId);
@@ -292,16 +350,54 @@ export class RoundtableScheduling {
       void this.options.bus.flush().catch(this.options.onError);
     } else if (topic?.remaining.delete(member.agentId)) {
       topic.first = false;
+      const context = roundtableContext(this.options, strategy, member, topic.remaining, topic.result?.responses);
+      if (strategy === 'swarm') {
+        delete topic.previous;
+        delete topic.result;
+      }
       const active = { member, id: topic.input.originalMessageId, source: 'broadcast' } as const;
       state.active = active;
       const isCurrent = () => this.rooms.get(roomId) === state && state.active === active && this.room(roomId) !== undefined;
-      void this.options.fanout.deliverTo(member, topic.input, isCurrent)
+      void this.options.fanout.deliverTo(member, topic.input, isCurrent, context)
         .catch(error => { this.options.onError(error); return undefined; }).then(result => {
           if (!result && isCurrent()) {
             delete state.active;
             this.advance(roomId);
           }
         });
+    }
+  }
+
+  private async saveProgress(roomId: string, state: RoundtableState, continuedFrom: number) {
+    const { completed } = state;
+    await this.options.ledger.transaction(tx => {
+      if (this.rooms.get(roomId) !== state || !this.room(roomId)) return;
+      tx.put('audit', { auditId: randomUUID(), roomId, actorId: 'orchestrator', action: 'roundtable/progress',
+        targetType: 'room', targetId: roomId, createdAt: Date.now(), detail: { completed, continuedFrom } });
+    });
+  }
+
+  private async prepare(roomId: string, state: RoundtableState, topic: Topic, strategy: string,
+    fallback: AgentRecord[], previous: AgentRecord | undefined, controller: AbortController) {
+    try {
+      const result = await collectOrder(this.options, this.engine, strategy, fallback, topic.input.text, previous, controller.signal);
+      if (controller.signal.aborted) return;
+      // 不保存用户原话、模型原文或提案。重启后不重发已经安排过的广播。
+      await this.options.ledger.transaction(tx => {
+        if (controller.signal.aborted || tx.get('rooms', roomId)?.status !== 'active') return;
+        tx.put('audit', { auditId: randomUUID(), roomId, actorId: 'orchestrator', action: 'roundtable/order',
+          targetType: 'message', targetId: topic.input.originalMessageId, createdAt: Date.now(),
+          detail: { strategy, order: result.order, replies: result.responses.size } });
+      });
+      topic.result = result;
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      this.options.onError(error);
+      // 不能确认排序持久化时不投递，允许后续用户输入继续。
+      state.topics = state.topics.filter(item => item !== topic);
+    } finally {
+      delete state.collecting;
+      if (!controller.signal.aborted && this.rooms.get(roomId) === state) this.advance(roomId);
     }
   }
 

@@ -74,9 +74,9 @@ export class UserInputFanout {
   }
 
   /** 把同一条用户广播送入圆桌策略选中的成员会话。 */
-  async deliverTo(member: AgentRecord, input: RootUserInput, isCurrent = () => true): Promise<UserBroadcastMessage | undefined> {
+  async deliverTo(member: AgentRecord, input: RootUserInput, isCurrent = () => true, context?: string): Promise<UserBroadcastMessage | undefined> {
     const message: UserBroadcastMessage = {
-      role: 'user', content: `【广播】${input.text}`,
+      role: 'user', content: `${context ? `${context}\n\n` : ''}【广播】${input.text}`,
       source: {
         kind: 'multiagent-room', roomId: member.roomId, messageId: input.originalMessageId,
         originalMessageId: input.originalMessageId, broadcast: true,

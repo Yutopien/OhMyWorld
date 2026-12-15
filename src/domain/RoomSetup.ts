@@ -238,6 +238,9 @@ export class RoomSetup {
       ? !validDebateNames(input.debate) || input.selection !== undefined || input.deliveryPolicy !== undefined ||
         Object.keys(input.config ?? {}).some(key => key !== 'sandbox')
       : input.debate !== undefined)) invalid('辩论须指定辩题、不同的正反方名称和 1 至 20 轮，不能混用其他模式配置');
+    if (input.config?.roundtableStrategy !== undefined && input.mode !== 'roundtable') {
+      invalid('圆桌策略仅适用于自由圆桌');
+    }
     const request: CreateRoomInput = structuredClone(input);
     const id = request.rootSessionId;
     if (this.creating.has(id) || this.options.ledger.get('rooms', id)) {

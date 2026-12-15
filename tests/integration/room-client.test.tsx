@@ -103,7 +103,7 @@ describe('Web 房间使用受控 Host 契约', () => {
       budget: { limit, policy: 'alert' } } }]));
   });
 
-  it('辩论建房校验去空格后的名字与轮次，使用独立顶层配置', async () => {
+  async function renderCreateForm() {
     const model = { provider: 'test', model: 'native' };
     const actions: RoomAction[] = [];
     const client = new RoomClient('room', async (_url, init) => {
@@ -115,7 +115,37 @@ describe('Web 房间使用受控 Host 契约', () => {
     });
     render(<RoomView client={client} nativeModel={model} openTrajectory={vi.fn()} />);
     await within(await screen.findByLabelText('主控模型')).findByRole('option', { name: 'test / native' });
+    return { actions, model };
+  }
+
+  it.each([
+    ['bidding', '意愿竞价'], ['blackboard', '黑板协作'], ['swarm', '动态接力'],
+    ['moa', '分层融合（MoA）'], ['jury', '陪审团投票'], ['custom', 'vendor-roundtable'],
+  ])('圆桌建房提交 %s，从房间快照显示策略', async (choice, label) => {
+    const { actions } = await renderCreateForm();
+    const select = screen.getByLabelText<HTMLSelectElement>('圆桌策略');
+    expect(select.value).toBe('');
+    fireEvent.change(select, { target: { value: choice } });
+    if (choice === 'custom') {
+      const field = screen.getByLabelText<HTMLInputElement>('策略 ID');
+      fireEvent.change(field, { target: { value: '   ' } });
+      expect(field.checkValidity()).toBe(false);
+      fireEvent.change(field, { target: { value: ` ${label} ` } });
+    }
+    const roundtableStrategy = choice === 'custom' ? label : choice;
+    fireEvent.click(screen.getByRole('button', { name: '创建房间' }));
+    await waitFor(() => expect(actions).toMatchObject([{ type: 'create', settings: { mode: 'roundtable', config: { roundtableStrategy } } }]));
+    cleanup();
+    const { client } = transport(room({ configSnapshot: { configVersion: 1, roundtableStrategy } }));
+    render(<RoomView client={client} openTrajectory={vi.fn()} surface="roundtable" />);
+    expect((await screen.findByTestId('multiagent-room-nav')).textContent).toContain(label);
+  });
+
+  it('辩论建房校验去空格后的名字与轮次，使用独立顶层配置', async () => {
+    const { actions, model } = await renderCreateForm();
+    fireEvent.change(screen.getByLabelText('圆桌策略'), { target: { value: 'bidding' } });
     fireEvent.change(screen.getByLabelText('协作模式'), { target: { value: 'debate' } });
+    expect(screen.queryByLabelText('圆桌策略')).toBeNull();
     const fill = (key: string, value: string) => fireEvent.change(screen.getByTestId('debate-' + key), { target: { value } });
     const form = screen.getByTestId('multiagent-room-create');
     fill('topic', ' 公共交通应免费 ');
@@ -717,7 +747,7 @@ describe('原生会话中的自由圆桌', () => {
     }));
     render(<RoomView client={client} openTrajectory={vi.fn()} surface="roundtable" />);
     const label = { running: '运行中', waiting_input: '等待输入', idle: '空闲' }[activity];
-    expect((await screen.findByTestId('multiagent-room-nav')).textContent).toBe(`自由圆桌 · 2 人 · ${label}`);
+    expect((await screen.findByTestId('multiagent-room-nav')).textContent).toBe(`自由圆桌 · 经典轮转 · 2 人 · ${label}`);
   });
 
   it('沿用房间成员筛选和原有聊天动作', async () => {

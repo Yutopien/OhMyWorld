@@ -23,10 +23,38 @@ import type { OpenRoom } from './RoomDashboard';
 
 type HallNavigation = { openRoom?: OpenRoom | undefined; initialApproval?: string | undefined };
 
-/** 为原生会话行提供简明、无交互的房间状态。 */
-export function RoomBadge({ room }: { room: RoomReadView }) {
+const strategies = [
+  { id: '', label: '经典轮转', help: '点名优先，通常按成员加入顺序轮流发言。' },
+  { id: 'bidding', label: '意愿竞价', help: '成员用 0–100 分表示发言意愿，分数高的先发言。' },
+  { id: 'blackboard', label: '黑板协作', help: '成员共享黑板内容，能补充更多缺漏的成员优先发言。' },
+  { id: 'swarm', label: '动态接力', help: '由上一位发言成员选择下一位发言人。' },
+  { id: 'moa', label: '分层融合（MoA）', help: '成员先独立提出方案，最后一位成员综合各方提案。' },
+  { id: 'jury', label: '陪审团投票', help: '成员投票选出第一位发言人。' },
+];
+
+function RoundtableStrategyField() {
   const t = useRoomText();
-  const badge = [t(modes[room.mode]), `${room.members.length} ${t('人')}`, t(roomPhase(room))].join(' · ');
+  const helpId = useId();
+  const [selection, setSelection] = useState('');
+  const strategy = strategies.find(item => item.id === selection);
+  return <>
+    <label>{t('圆桌策略')}<select name="strategy" aria-describedby={helpId} value={selection}
+      onChange={event => setSelection(event.currentTarget.value)}>
+      {strategies.map(item => <option key={item.id} value={item.id}>{t(item.label)}</option>)}
+      <option value="custom">{t('自定义策略')}</option>
+    </select></label>
+    {!strategy && <label>{t('策略 ID')}<input name="customStrategy" required pattern="\s*[a-z][a-z0-9_\-]{0,63}\s*" aria-describedby={helpId} /></label>}
+    <small className="rm-muted" id={helpId}>{strategy ? t(strategy.help) : t('输入主机已注册的 ID，以小写字母开头，最多 64 位，可含小写字母、数字、下划线和连字符。')}</small>
+  </>;
+}
+
+/** 为原生会话行提供简明、无交互的房间状态。 */
+export function RoomBadge({ room, showStrategy = false }: { room: RoomReadView; showStrategy?: boolean }) {
+  const t = useRoomText();
+  const id = room.configSnapshot.roundtableStrategy ?? '';
+  const strategy = strategies.find(item => item.id === (id === 'classic' ? '' : id));
+  const badge = [t(modes[room.mode]), ...(showStrategy && room.mode === 'roundtable' ? [strategy ? t(strategy.label) : id] : []),
+    `${room.members.length} ${t('人')}`, t(roomPhase(room))].join(' · ');
   return <span title={badge} data-testid="multiagent-room-nav">{badge}</span>;
 }
 
@@ -70,6 +98,7 @@ function RoomCreate({ client, nativeModel }: { client: RoomClient; nativeModel?:
     const title = String(fields.get('title') ?? '').trim();
     const organizationTemplateId = String(fields.get('organization') ?? '');
     const pipelineTemplateId = String(fields.get('pipeline') ?? '');
+    const roundtableStrategy = String(fields.get('customStrategy') ?? fields.get('strategy') ?? '').trim();
     const summary = String(fields.get('summary') ?? '');
     const summarizationModel = summary === '' ? undefined : models[Number(summary)];
     const debate = mode === 'debate' ? {
@@ -88,6 +117,7 @@ function RoomCreate({ client, nativeModel }: { client: RoomClient; nativeModel?:
       ...(fields.has('gitWorktrees') && { gitWorktrees: true }),
       ...(typeof maxMembers === 'number' && { maxMembers }),
       ...(mode === 'supervisor' && { executionMode: fields.get('execution') === 'autonomous' ? 'autonomous' : 'approval-required' }),
+      ...(mode === 'roundtable' && roundtableStrategy && { roundtableStrategy }),
       ...(mode === 'roundtable' && summarizationModel && { summarizationModel: {
         provider: summarizationModel.provider, model: summarizationModel.model,
       } }),
@@ -120,6 +150,7 @@ function RoomCreate({ client, nativeModel }: { client: RoomClient; nativeModel?:
         if (value === 'debate') setOrganizationId('');
       }
     }}>{Object.entries(modes).map(([value, label]) => <option key={value} value={value}>{t(label)}</option>)}</select></label>
+    {mode === 'roundtable' && <RoundtableStrategyField />}
     {mode === 'debate' ? <fieldset disabled={saving}>
       <legend>{t('对抗辩论')}</legend>
       <label>{t('辩题')}<textarea data-testid="debate-topic" name="topic" rows={2} maxLength={65536} required /></label>
@@ -272,7 +303,7 @@ function RoomBody({ room, client, openTrajectory, embedded, renderMessage, openR
   return <>
     <header className="rm-header">
       {!embedded && <h2>{room.title || t('多智能体房间')}</h2>}
-      <RoomBadge room={room} />
+      <RoomBadge room={room} showStrategy />
     </header>
     {room.status === 'archived' && <div className="rm-alert">{t('房间已归档，可只读查看。恢复后请手动继续。')}
       <button type="button" disabled={lifecycle.busy} onClick={() => void applyLifecycle('restoreRoom')}>{t('恢复房间')}</button></div>}
@@ -360,7 +391,7 @@ export function RoomView({ client, openTrajectory, nativeModel, surface = 'sideb
   if (showRoom) {
     inner = embedded
       ? <RoomChat key={client.roomId} room={room} client={client} openTrajectory={openTrajectory}
-          renderMessage={renderMessage} badge={<RoomBadge room={room} />} />
+          renderMessage={renderMessage} badge={<RoomBadge room={room} showStrategy />} />
       : <RoomBody openRoom={openRoom} initialApproval={initialApproval} key={client.roomId} room={room} client={client} openTrajectory={openTrajectory} embedded={false}
           renderMessage={renderMessage} />;
   } else if (room) {

@@ -20,7 +20,10 @@ import { RoomEndpoints, registerRoomEndpoints } from './host-api';
 import type { RoomHostPorts, RoomWebContext } from './host-api';
 import { MailboxReconciliation, RecoveryCoordinator, sessionRecoveryReaders } from './recovery';
 import type { RecoveryCoordinatorOptions } from './recovery';
-import { AgentRuntime, RoomSkillCatalog, SessionReaders, generateRoundtableSummary, providerUsageSchema, readCompletedTurnTexts,
+/** 可信 Host 插件可注册圆桌排序策略，并在卸载时调用返回的注销函数。 */
+export { registerTopology, hasTopology } from './topology';
+export type { TopologyProvider, RoundtableOrderInput } from './topology';
+import { AgentRuntime, RoomSkillCatalog, SessionReaders, generateRoomText, generateRoundtableSummary, providerUsageSchema, readCompletedTurnTexts,
   readTurnInputSources, setupAgent } from './runtime';
 import type { AgentRuntimeAdapters, AgentRuntimeContext, LiveConfiguration, NativeAgent, NativeAgentContext,
   NativeSkillCatalogSource, RoundtableModelRequest, RuntimeRoomEnvironment, RuntimeSandbox, SessionReaderContext } from './runtime';
@@ -576,7 +579,22 @@ async function attachNativeRoom(ctx: HostContext, native: NativeRoomServices, le
   const tasks = new TaskManager({ ledger, appendAssignment: (tx, request) => bus.append(tx, request), systemBinding: (_reader, task) => task.assigneeId });
   const approvals = new ApprovalManager({ ledger, tasks });
   const completions = new CompletionWriter({ ledger, tasks, stageNodeApproval: (tx, facts) => approvals.stageNodeApproval(tx, facts) });
+  const orderUsage = 'roundtable/order-usage';
   const roundtableScheduling: RoundtableScheduling = new RoundtableScheduling({ ledger, bus, fanout, readTurnInputSources: readInputs,
+    async consult(member, system, input, signal) {
+      const { roomId } = member;
+      await budget.admitRoomRequest(roomId);
+      signal.throwIfAborted();
+      const current = ledger.get('agents', member.agentId);
+      const room = ledger.get('rooms', roomId);
+      if (room?.status !== 'active' || room.mode !== 'roundtable' || current?.roomId !== roomId || !current.inRoster ||
+          current.lifecycle !== 'resident' || current.status !== 'active' || current.sessionId !== member.sessionId) return '';
+      return generateRoomText(request => native.llm.stream(request), current, system, input, signal, async usage => {
+        await ledger.put('audit', { auditId: randomUUID(), action: orderUsage, roomId, targetId: member.agentId,
+          targetType: 'agent', actorId: 'orchestrator', createdAt: Date.now(), detail: { ...usage } }, 'missing');
+        await budget.refreshRoom(roomId);
+      }, '圆桌征询未正常结束');
+    },
     onChange: (roomId): void => endpoints.noteSessionChange(roomId), onError });
   const debate: DebateScheduling = new DebateScheduling({ ledger, bus, fanout, onError, stop: member => runtime.stop(member),
     async readInputs(roomId) {
@@ -694,7 +712,7 @@ async function attachNativeRoom(ctx: HostContext, native: NativeRoomServices, le
     readRoomUsage(roomId) {
       // 审计只保存用量样本，模型的输入发言和输出快照都不落账。
       const samples = ledger.list('audit').flatMap(row => {
-        if (row.roomId !== roomId || (row.action !== usageAction && row.action !== experimentUsage)) return [];
+        if (row.roomId !== roomId || (row.action !== usageAction && row.action !== orderUsage && row.action !== experimentUsage)) return [];
         const usage = providerUsageSchema.safeParse(row.detail);
         return usage.success ? [{ time: row.createdAt, usage: usage.data }] : [];
       });

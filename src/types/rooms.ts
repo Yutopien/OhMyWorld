@@ -49,6 +49,8 @@ const configSnapshot = shape({ configVersion: positiveInteger }, {
   maxDepth: integerBetween(1, 5),
   maxMembers: positiveInteger,
   maxRounds: positiveInteger,
+  // 只持久化注册名。读取时不依赖本机是否仍装有提供方。
+  roundtableStrategy: (value: unknown): value is string => typeof value === 'string' && /^[a-z][a-z0-9_-]{0,63}$/.test(value),
   summarizationModel: modelReference,
   retryLimit: integerBetween(1, 5),
   reworkLimit: integerBetween(1, 5),

@@ -12,7 +12,7 @@ export type { LiveConfiguration } from './agent-setup';
 export { SessionReaders, readCompletedTurnTexts, readTurnInputSources } from './session-readers';
 export type { ProviderUsageSample, RuntimeSessionSnapshot, SessionReaderContext } from './session-readers';
 /** 通过 DSH 执行无工具的圆桌摘要请求，并校验模型用量。 */
-export { generateRoundtableSummary, providerUsageSchema } from './roundtable-model';
+export { generateRoomText, generateRoundtableSummary, providerUsageSchema } from './roundtable-model';
 export type { RoundtableModelRequest } from './roundtable-model';
 /** 通过 DSH 原生服务压缩空闲成员会话。 */
 export { compactIdleAgent } from './agent-compaction';

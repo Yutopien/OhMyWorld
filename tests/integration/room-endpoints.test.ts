@@ -478,6 +478,20 @@ describe('Task 8.2 房间 Host 接口', () => {
     expect(f.ledger.get('rooms', thirdRoomId)).toMatchObject({ mode: 'roundtable', title: '同名房间', budget: { limit: 3500 } });
   });
 
+  it('Host 只在圆桌接受已注册策略，并从快照返回选择', async () => {
+    const f = await fixture();
+    const create = (mode: string, roundtableStrategy: unknown) => f.endpoints.handle(owner, { roomId: thirdRoomId,
+      operation: 'action', action: { type: 'create', settings: { mode, model: { provider: 'channel', model: 'model' },
+        config: { roundtableStrategy } } } });
+    for (const value of ['not-installed', 'constructor', 'bidding ', { id: 'jury' }]) {
+      expect(await create('roundtable', value)).toMatchObject({ ok: false, error: { code: 'room/invalid-request' } });
+    }
+    expect(await create('supervisor', 'jury')).toMatchObject({ ok: false, error: { code: 'room/invalid-request' } });
+    expect(f.ledger.get('rooms', thirdRoomId)).toBeUndefined();
+    expect(await create('roundtable', 'bidding')).toMatchObject({ ok: true });
+    expect(f.ledger.get('rooms', thirdRoomId)?.configSnapshot.roundtableStrategy).toBe('bidding');
+  });
+
   it('辩论 Host 严格核验建房参数、根会话输入与用户裁决', async () => {
     const f = await fixture();
     const debate = { topic: '公共交通应免费', pro: '甲', con: '乙', maxRounds: 1 };

@@ -28,7 +28,7 @@ export interface RoomCreateSettings {
   budget?: BudgetConfig;
   rootBudget?: BudgetConfig;
   selection?: RoomTemplateSelection;
-  config?: Pick<RoomConfigSnapshot, 'gitWorktrees' | 'executionMode' | 'maxRounds' | 'summarizationModel'> & RoomAdvancedSettings;
+  config?: Pick<RoomConfigSnapshot, 'gitWorktrees' | 'executionMode' | 'maxRounds' | 'roundtableStrategy' | 'summarizationModel'> & RoomAdvancedSettings;
   deliveryPolicy?: 'conservative' | 'responsive';
 }
 

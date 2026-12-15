@@ -320,9 +320,11 @@ async function queryRoom(page: Page, roomId: string): Promise<RoomReadView> {
 
 async function createRoom(page: Page, web: DshWeb, title: string, mode: Mode, options: {
   budget?: number; autonomous?: boolean; additional?: boolean; gitWorktrees?: boolean; debate?: DebateSettings;
+  roundtableStrategy?: string;
 } = {}) {
   const form = await openCreate(page, web, options.additional);
   await form.getByLabel('协作模式').selectOption(mode);
+  if (options.roundtableStrategy) await form.getByLabel('圆桌策略').selectOption(options.roundtableStrategy);
   if (options.debate) {
     const { topic, pro, con, maxRounds } = options.debate;
     await form.getByTestId('debate-topic').fill(topic);
@@ -551,6 +553,50 @@ test(navigationScenario, async ({ page, dsh }) => {
   await conflict.selectOption('replace');
   await preview.getByRole('button', { name: '确认导入', exact: true }).click();
   await expect.poll(read).toMatchObject({ name: '迁移角色', version: 3 });
+});
+
+test('orders roundtable broadcasts by bid and retains the strategy after reload', async ({ page, dsh }) => {
+  const title = '发布验收：意愿竞价';
+  const id = await createRoom(page, dsh, title, 'roundtable', { roundtableStrategy: 'bidding' });
+  const badge = room(page).getByTestId('multiagent-room-nav');
+  await expect(badge).toContainText('意愿竞价');
+  // Reverse the joining order so classic rotation cannot satisfy the assertion.
+  const low = await addMember(page, id, '先加入者', 'E2E_BID_LOW');
+  const high = await addMember(page, id, '后加入者', 'E2E_BID_HIGH');
+  const original = '请各自回答：先看成本，还是先看风险？\n保留  两个空格。';
+  const bids = new Set<string>();
+  const deliveries: { name: string; content: string }[] = [];
+  dsh.script = request => {
+    const system = request.messages.filter(message => message.role === 'system').map(text).join('\n');
+    if (system.includes('[roundtable:bidding]')) {
+      expect(request.tools ?? []).toEqual([]);
+      const candidates = [low, high].filter(member => system.includes(member.name));
+      expect(candidates).toHaveLength(1);
+      const name = candidates[0]!.name;
+      bids.add(name);
+      return { text: name === high.name ? '95' : '15' };
+    }
+    if (request.model === summaryModel) return { text: JSON.stringify({ settled: [], disputes: [], stances: {} }) };
+    const content = input(request);
+    if (content.startsWith('【广播】')) {
+      expect(bids).toEqual(new Set([high.name, low.name]));
+      const name = system.includes('E2E_BID_HIGH') ? high.name : system.includes('E2E_BID_LOW') ? low.name : 'unknown';
+      deliveries.push({ name, content });
+      return { text: `${name}已发言` };
+    }
+    return { text: '主持人已收到' };
+  };
+  await sendRoom(page, original);
+  await expect.poll(() => deliveries).toEqual([high, low].map(({ name }) => ({ name, content: `【广播】${original}` })));
+  expect(bids).toEqual(new Set([high.name, low.name]));
+  await expect(badge).toContainText('空闲');
+  const row = page.getByRole('treeitem').filter({ has: page.getByText(title, { exact: true }) });
+  await expect(row.getByTestId('multiagent-room-nav')).toHaveText('自由圆桌 · 3 人 · 空闲');
+  await expect(row.getByText(title, { exact: true })).toBeVisible();
+  await page.reload();
+  await reopenRoom(page, title);
+  await expect(badge).toContainText('意愿竞价');
+  expect((await queryRoom(page, id)).configSnapshot.roundtableStrategy).toBe('bidding');
 });
 
 test('delivers a roundtable mention and preserves the broadcast text', async ({ page, dsh }) => {

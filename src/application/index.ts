@@ -16,6 +16,8 @@ export type { ConsensusGenerator, ConsensusNotice, RoundtableConsensusOptions } 
 /** 根据原生收轮和活跃名册刷新圆桌共识，为成员提供公共 L3 上下文。 */
 export { RoundtableDiscussion } from './roundtable-discussion';
 export type { RoundtableDiscussionOptions, RoundtableUtterance } from './roundtable-discussion';
+/** 供建房入口核验本机已注册的圆桌策略。 */
+export { hasTopology } from '../topology';
 /** 按原生回合和已提交消息协调圆桌发言，达到轮次上限时等待用户决定。 */
 export { RoundtableScheduling } from './roundtable-scheduling';
 export type { RoundtableSchedulingOptions } from './roundtable-scheduling';

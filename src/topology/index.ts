@@ -8,6 +8,9 @@ export type {
   TopologyStrategy, TopologyTask,
 } from './TopologyEngine';
 
+export { hasTopology, registerTopology } from './roundtable-order';
+export type { RoundtableOrderInput, TopologyProvider } from './roundtable-order';
+
 /** 正反双方轮流回应用户，轮次耗尽后等待裁决。 */
 export { DebateStrategy } from './strategies/debate';
 /** 自由圆桌的点名、轮转、举手与轮次上限规则。 */

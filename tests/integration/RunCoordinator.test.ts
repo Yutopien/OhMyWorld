@@ -10,7 +10,8 @@ import { ApprovalManager, CompletionWriter, TaskManager } from '../../src/domain
 import { EventHandlers } from '../../src/events';
 import type { RoomEventSource } from '../../src/events';
 import { readCompletedTurnTexts, readTurnInputSources } from '../../src/runtime';
-import type { ConsensusGenerator } from '../../src/application';
+import { registerTopology } from '../../src/topology';
+import type { ConsensusGenerator, RoundtableSchedulingOptions } from '../../src/application';
 import { RunLedger } from '../../src/storage';
 import type { AgentRecord, RoomRecord, RunRecord, TaskRecord } from '../../src/types';
 
@@ -784,7 +785,7 @@ describe('Task 6.2 圆桌广播与共识快照', () => {
     return { ledger, root, alpha, beta };
   }
 
-  async function schedulingFixture(maxRounds = 10) {
+  async function schedulingFixture(maxRounds = 10, roundtableStrategy?: string, consult?: RoundtableSchedulingOptions['consult']) {
     const f = await roundtableFixture();
     const root = member(roomId, { sessionId: roomId });
     delete root.parentAgentId;
@@ -799,7 +800,7 @@ describe('Task 6.2 圆桌广播与共识快照', () => {
       }
       tx.put('agents', member('temp', { lifecycle: 'temporary', inRoster: false }));
       tx.put('agents', member('archived', { status: 'archived', inRoster: false }));
-      tx.update('rooms', roomId, row => ({ ...row, configSnapshot: { ...row.configSnapshot, maxRounds } }));
+      tx.update('rooms', roomId, row => ({ ...row, configSnapshot: { ...row.configSnapshot, maxRounds, ...(roundtableStrategy && { roundtableStrategy }) } }));
     });
     type InboxMessage = { source: Record<string, unknown>; content: [{ text: string }] };
     const deliveries: { sessionId: string; content: string; source: Record<string, unknown>; native?: InboxMessage }[] = [];
@@ -825,7 +826,7 @@ describe('Task 6.2 圆桌广播与共识快照', () => {
       } }) },
     });
     cleanups.push(() => bus.close());
-    const scheduling = new RoundtableScheduling({ ledger: f.ledger, bus, fanout, onChange, onError: errors, readTurnInputSources: readInputs });
+    const scheduling = new RoundtableScheduling({ ledger: f.ledger, bus, fanout, onChange, onError: errors, readTurnInputSources: readInputs, ...(consult && { consult }) });
     const unsubscribe = f.ledger.subscribe(changes => {
       if (changes.some(change => change.table === 'agents' || change.table === 'mailbox')) scheduling.onRoomChanged(roomId);
     });
@@ -847,6 +848,139 @@ describe('Task 6.2 圆桌广播与共识快照', () => {
     };
     return { ...f, root, charlie, scheduling, bus, events, end, send, broadcasts, completeBroadcast, deliveries, errors, onChange };
   }
+
+  it('竞价单飞、逐题重收，点名优先，恢复后拒绝已排过的原话', async () => {
+    const consult = vi.fn(async (actor: AgentRecord) => actor.agentId === 'charlie' ? '95' : '20');
+    const f = await schedulingFixture(2, 'bidding', consult);
+    f.send('a'); f.send('a'); f.send('b', '@alpha 开始');
+    f.scheduling.onRoomChanged(roomId);
+    await vi.waitFor(() => expect(f.broadcasts()).toHaveLength(1));
+    expect(consult.mock.calls.map(([actor]) => actor.agentId)).toEqual(['beta', 'alpha', 'charlie']);
+    for (let i = 0; i < 3; i++) await f.completeBroadcast(i, i + 1);
+    await vi.waitFor(() => expect(f.broadcasts()).toHaveLength(4));
+    expect(f.broadcasts().map(row => row.sessionId)).toEqual([f.charlie, f.beta, f.alpha, f.alpha].map(m => m.sessionId));
+    expect(consult).toHaveBeenCalledTimes(6);
+    for (let i = 3; i < 6; i++) await f.completeBroadcast(i, i + 1);
+    expect(f.scheduling.waitingForDecision(roomId)).toBe(true);
+    const orders = f.ledger.list('audit').filter(row => row.action === 'roundtable/order');
+    expect(orders).toHaveLength(2);
+    expect(JSON.stringify(orders)).not.toContain('请交换意见');
+    await vi.waitFor(() => expect(f.ledger.list('audit').filter(row => row.action === 'roundtable/progress')).toHaveLength(2));
+    f.scheduling.stop(roomId);
+    f.scheduling.onRoomChanged(roomId);
+    expect(f.scheduling.waitingForDecision(roomId)).toBe(true);
+    expect(await f.scheduling.decide(roomId, 'user', 'continue')).toBe(true);
+    f.scheduling.stop(roomId);
+    f.send('b');
+    expect(f.scheduling.waitingForDecision(roomId)).toBe(false);
+    expect(consult).toHaveBeenCalledTimes(6);
+  });
+
+  it('征询途中移出最高分成员，异常和非法分数按轮转兜底', async () => {
+    let resolve!: (value: string) => void;
+    const promise = new Promise<string>(accept => { resolve = accept; });
+    const pending = { promise, resolve };
+    const f = await schedulingFixture(10, 'bidding', async actor => {
+      if (actor.agentId === 'beta') return pending.promise;
+      if (actor.agentId === 'alpha') throw new Error('未响应');
+      return '101';
+    });
+    f.send('a');
+    await f.ledger.update('agents', 'beta', row => ({ ...row, inRoster: false }));
+    pending.resolve('100');
+    await vi.waitFor(() => expect(f.broadcasts()[0]?.sessionId).toBe(f.alpha.sessionId));
+    expect(f.errors).toHaveBeenCalledTimes(1);
+  });
+
+  it('整轮超时按已收分数排序，不等待忽略取消的模型', async () => {
+    const deadline = new AbortController();
+    const consult = vi.fn(async (actor: AgentRecord) => {
+      if (actor.agentId === 'charlie') return new Promise<string>(() => { deadline.abort(); });
+      return actor.agentId === 'alpha' ? '90' : '20';
+    });
+    const f = await schedulingFixture(10, 'bidding', consult);
+    const timer = vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(deadline.signal);
+    try {
+      f.send('slow');
+      expect(timer).toHaveBeenCalledWith(30_000);
+      await vi.waitFor(() => expect(f.broadcasts()[0]?.sessionId).toBe(f.alpha.sessionId));
+      expect(consult).toHaveBeenCalledTimes(3);
+    } finally { timer.mockRestore(); }
+  });
+
+  it('停止期间撤销征询，迟到分数不唤醒成员', async () => {
+    let resolve!: (value: string) => void;
+    const promise = new Promise<string>(accept => { resolve = accept; });
+    const pending = { promise, resolve };
+    const consult = vi.fn(async (_actor: AgentRecord, _system: string, _input: string, signal: AbortSignal) => {
+      expect(signal.aborted).toBe(false);
+      return pending.promise;
+    });
+    const f = await schedulingFixture(10, 'bidding', consult);
+    f.send('stop');
+    f.scheduling.stop(roomId);
+    expect(consult.mock.calls[0]?.[3].aborted).toBe(true);
+    pending.resolve('100');
+    await new Promise(resolve => setImmediate(resolve));
+    expect(consult).toHaveBeenCalledTimes(1);
+    expect(f.broadcasts()).toHaveLength(0);
+    expect(f.ledger.list('audit').some(row => row.action === 'roundtable/order')).toBe(false);
+  });
+
+  it('动态接力由上一席选择下一人，候选不含已发言者', async () => {
+    const consult = vi.fn(async (_actor: AgentRecord, _system: string, _input: string) => 'charlie');
+    const f = await schedulingFixture(10, 'swarm', consult);
+    f.send('topic');
+    await vi.waitFor(() => expect(f.broadcasts()[0]?.sessionId).toBe(f.beta.sessionId));
+    expect(consult).not.toHaveBeenCalled();
+    await f.completeBroadcast(0, 1);
+    await vi.waitFor(() => expect(f.broadcasts()[1]?.sessionId).toBe(f.charlie.sessionId));
+    expect(consult.mock.calls[0]?.[0].agentId).toBe('beta');
+    expect(consult.mock.calls[0]?.[2]).not.toContain('beta');
+  });
+
+  it('MoA 只向末席交付独立提案，审计中不保留提案', async () => {
+    const f = await schedulingFixture(10, 'moa', async actor => '独立草稿-' + actor.agentId);
+    f.send('topic');
+    await vi.waitFor(() => expect(f.broadcasts()).toHaveLength(1));
+    await f.completeBroadcast(0, 1); await f.completeBroadcast(1, 2);
+    expect(f.broadcasts().slice(0, 2).every(row => !row.content.includes('独立草稿'))).toBe(true);
+    expect(f.broadcasts()[2]?.content).toContain('独立草稿-beta');
+    expect(f.broadcasts()[2]?.content).toContain('独立草稿-alpha');
+    expect(JSON.stringify(f.ledger.list('audit'))).not.toContain('独立草稿');
+  });
+
+  it('黑板按缺口评分，定向消息不进入征询或公共资料', async () => {
+    const consult = vi.fn(async (actor: AgentRecord, _system: string, _input: string) => actor.agentId === 'alpha' ? '85' : '0');
+    const f = await schedulingFixture(10, 'blackboard', consult);
+    await f.bus.publish({ roomId, actor: { source: 'model', agent: f.alpha }, senderSessionId: f.alpha.sessionId,
+      senderTurn: '1', kind: 'notice', to: f.root.agentId, content: '私有资料', idempotencyKey: 'private' });
+    f.send('topic');
+    await vi.waitFor(() => expect(f.broadcasts()[0]?.sessionId).toBe(f.alpha.sessionId));
+    expect(f.broadcasts()[0]?.content).toContain('公共黑板');
+    expect(f.broadcasts()[0]?.content).not.toContain('私有资料');
+    expect(consult.mock.calls.every(call => !call[2].includes('私有资料'))).toBe(true);
+  });
+
+  it('陪审团一人一票，越界选票不计', async () => {
+    const f = await schedulingFixture(10, 'jury', async actor => actor.agentId === 'alpha' ? 'temp' : 'alpha');
+    f.send('topic');
+    await vi.waitFor(() => expect(f.broadcasts()[0]?.sessionId).toBe(f.alpha.sessionId));
+    expect(f.broadcasts()[0]?.content).toContain('2 票');
+  });
+
+  it('自定义注册只调整顺序，卸载后旧快照按经典顺序继续', async () => {
+    const unregister = registerTopology('last-first', () => ['temp', 'charlie', 'charlie']);
+    try {
+      const f = await schedulingFixture(10, 'last-first');
+      f.send('first');
+      await vi.waitFor(() => expect(f.broadcasts()[0]?.sessionId).toBe(f.charlie.sessionId));
+      unregister();
+      f.scheduling.stop(roomId);
+      f.send('next');
+      await vi.waitFor(() => expect(f.broadcasts()[1]?.sessionId).toBe(f.beta.sessionId));
+    } finally { unregister(); }
+  });
 
   it('主持人默认不参与轮转，房间开启后纳入参与者集合', async () => {
     // 默认配置：主持人（无 parentAgentId）不进入轮转。
