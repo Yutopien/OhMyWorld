@@ -219,6 +219,10 @@ export class DebateScheduling {
   }
 
   async decide(roomId: string, userId: string, decision: Decision, version: number, basis?: VerdictBasis) {
+    // 在事务外读取根会话，进入事务后仍须核对版本和本场登记记录。
+    const originals = decision !== 'retry' && validVerdictBasis(basis) && basis.inputIds?.length
+      ? new Set((await this.options.readInputs(roomId)).filter(input => input.text.trim()).map(input => input.originalMessageId))
+      : undefined;
     const speaker = await this.options.ledger.transaction(tx => {
       const live = current(tx, roomId);
       if (!live || live.state.version !== version || !['running', 'needs_review'].includes(live.run.status) ||
@@ -230,6 +234,12 @@ export class DebateScheduling {
         return !matchesDebateArgument(live.run, live.config, point, tx.get('mailbox', id));
       }))) {
         throw Object.assign(new Error('裁决依据无效，请检查引用的公开论点'), { code: 'room/config-conflict' });
+      }
+      if (basis?.inputIds?.length) {
+        const registered = new Set(live.state.inputs.map(input => input.id));
+        if (basis.inputIds.some(id => !registered.has(id) || !originals?.has(id))) {
+          throw Object.assign(new Error('裁决依据无效，请检查引用的用户消息'), { code: 'room/config-conflict' });
+        }
       }
       const { active: _active, reason: _reason, ...state } = live.state;
       const { reviewReason: _review, ...run } = live.run;

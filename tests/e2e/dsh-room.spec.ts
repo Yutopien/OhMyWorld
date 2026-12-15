@@ -1026,7 +1026,15 @@ test('alternates private debate sessions, answers an interruption and records th
   await replies.last().click();
   await expect(speeches.nth(1)).toBeFocused();
   for (const decision of ['pro', 'con', 'draw', 'stop']) await expect(panel.getByTestId(`debate-decision-${decision}`)).toBeEnabled();
-  const basis = { note: '客流数据仍然不足。\n需要补充夜班预算。', argumentIds: [waiting.arguments[1]!.id, waiting.arguments[3]!.id] };
+  const basis = { note: '客流数据仍然不足。\n需要补充夜班预算。', argumentIds: [waiting.arguments[1]!.id, waiting.arguments[3]!.id],
+    inputIds: [opinion.id] };
+  const citeOpinion = panel.getByTestId('debate-input').nth(1).getByRole('checkbox');
+  const draftInputs = panel.getByTestId('debate-cited-inputs');
+  await citeOpinion.check();
+  await expect(draftInputs.getByRole('button')).toHaveText(['#2']);
+  await citeOpinion.uncheck();
+  await expect(draftInputs).toHaveCount(0);
+  await citeOpinion.check();
   await speeches.nth(1).getByRole('checkbox').check();
   await tree.getByRole('button', { name: /引用整条路径|Cite entire path/ }).last().click();
   await expect(speeches.nth(0).getByRole('checkbox')).toBeChecked();
@@ -1047,7 +1055,9 @@ test('alternates private debate sessions, answers an interruption and records th
   await expect(panel.getByTestId('debate-verdict')).toHaveAttribute('data-verdict', 'con');
   const recorded = panel.getByTestId('debate-basis');
   await expect(recorded.locator('p').first()).toHaveText(basis.note);
-  await expect(recorded.getByRole('button')).toHaveText(['#2', '#4']);
+  await expect(recorded.getByRole('button')).toHaveText(['#2', '#2', '#4']);
+  await recorded.getByRole('button').first().click();
+  await expect(panel.getByTestId('debate-input').nth(1)).toBeFocused();
   await recorded.getByRole('button').last().click();
   await expect(speeches.nth(3)).toBeFocused();
   expect((await queryRoom(page, id)).debate?.basis).toEqual(basis);

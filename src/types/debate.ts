@@ -1,12 +1,13 @@
 import { listOf, nonblank, nonnegativeInteger, oneOf, shape, text } from './schema';
 import type { Infer } from './schema';
 
-const basisFields = shape({ note: text, argumentIds: listOf(nonblank) });
+const basisFields = shape({ note: text, argumentIds: listOf(nonblank) }, { inputIds: listOf(nonblank) });
 export type VerdictBasis = Infer<typeof basisFields>;
 
 export function validVerdictBasis(value: unknown): value is VerdictBasis {
   return basisFields(value) && value.note.length <= 2000 && value.note === value.note.trim() &&
-    (value.note.length > 0 || value.argumentIds.length > 0) && value.argumentIds.length <= 40 &&
+    (value.note.length > 0 || value.argumentIds.length > 0 || !!value.inputIds?.length) && value.argumentIds.length <= 40 &&
+    (!value.inputIds || new Set(value.inputIds).size === value.inputIds.length) &&
     new Set(value.argumentIds).size === value.argumentIds.length;
 }
 

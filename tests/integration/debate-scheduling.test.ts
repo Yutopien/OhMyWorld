@@ -173,6 +173,23 @@ describe('辩论调度与真实账本、总线', () => {
     expect(f.state().verdict).toBe('draw');
   });
 
+  it('只引用本场登记且根会话有原文的意见，拒绝时不写裁决或审计', async () => {
+    const f = await fixture();
+    for (const id of ['u1', 'u2', 'missing']) await f.debate.onUserInput(roomId, id);
+    const { version } = f.state();
+    const basis = { note: '', argumentIds: [], inputIds: ['u2', 'u1'] };
+    for (const id of ['private', 'missing', 'u1']) {
+      await expect(f.debate.decide(roomId, 'user', 'stop', version, { ...basis, inputIds: ['u1', id] }))
+        .rejects.toMatchObject({ code: 'room/config-conflict' });
+    }
+    expect(f.state().version).toBe(version);
+    expect(f.ledger.list('audit').filter(row => row.action === 'debate/stop')).toHaveLength(0);
+    await f.debate.decide(roomId, 'user', 'stop', version, basis);
+    const reopened = await f.reopen();
+    expect(reopened.state().basis).toEqual(basis);
+    expect(JSON.stringify(reopened.state())).not.toContain('原话-');
+  });
+
   it('裁决只引用本场已公开论点，重启保留依据且不向辩手发送理由', async () => {
     const f = await fixture(2);
     await publishFirstThree(f);

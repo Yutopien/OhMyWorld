@@ -677,6 +677,7 @@ export class RoomReadModels {
       run.needsReview.length + (run.status === 'needs_review' && run.canContinue.length === 0 && run.needsReview.length === 0 ? 1 : 0), 0);
     const config = data.room.configSnapshot.debate;
     const state = data.debateState;
+    const inputIds = new Set(state?.inputs.map(input => input.id));
     const originals = new Map<string, string>();
     if (state && config && readSession) {
       for (const event of await readSession(roomId) ?? []) {
@@ -691,6 +692,7 @@ export class RoomReadModels {
       ...(state.reason && { reason: state.reason }), ...(state.verdict && { verdict: state.verdict }),
       ...(state.phase === 'ended' && state.verdict && state.basis && { basis: {
         note: state.basis.note, argumentIds: state.basis.argumentIds.filter(id => state.arguments.some(point => point.id === id)),
+        ...(state.basis.inputIds && { inputIds: state.basis.inputIds.filter(id => inputIds.has(id)) }),
       } }),
       arguments: state.arguments.map(node => ({ ...node, text: messages.get(node.id)?.content ?? '' })),
       inputs: state.inputs.map(({ id }) => ({ id, text: originals.get(id) ?? '' })),

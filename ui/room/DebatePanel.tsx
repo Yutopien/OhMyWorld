@@ -20,6 +20,7 @@ export function DebatePanel({ room, client }: { room: RoomReadView; client: Room
   const [message, setMessage] = useState('');
   const [note, setNote] = useState('');
   const [selected, setSelected] = useState<string[]>([]);
+  const [selectedInputs, setSelectedInputs] = useState<string[]>([]);
   const { busy, error, perform } = useRoomOperation();
   const debate = room.debate;
   if (!debate) return null;
@@ -54,7 +55,9 @@ export function DebatePanel({ room, client }: { room: RoomReadView; client: Room
   const writable = room.status === 'active' && phase !== 'ended';
   const decide = (decision: keyof typeof verdicts | 'retry') =>
     void perform(() => client.action({ type: 'debateDecision', decision, version,
-      ...(decision !== 'retry' && (note.trim() || selected.length) && { basis: { note: note.trim(), argumentIds: selected } }),
+      ...(decision !== 'retry' && (note.trim() || selected.length || selectedInputs.length) && { basis: {
+        note: note.trim(), argumentIds: selected, ...(selectedInputs.length > 0 && { inputIds: selectedInputs }),
+      } }),
     }));
   return <section data-testid="debate-panel" data-phase={phase} className="rm-debate">
     <h3>{topic}</h3>
@@ -85,6 +88,7 @@ export function DebatePanel({ room, client }: { room: RoomReadView; client: Room
     {verdict && <strong data-testid="debate-verdict" data-verdict={verdict}>{t('裁决结果')} · {t(verdict === 'stop' ? '已停止，未判胜负' : verdicts[verdict])}</strong>}
     {verdict && debate.basis && <div data-testid="debate-basis">
       {debate.basis.note && <p>{debate.basis.note}</p>}
+      {!!debate.basis.inputIds?.length && <p>{t('引用用户消息')} · {references('input', debate.basis.inputIds)}</p>}
       {debate.basis.argumentIds.length > 0 && <p>{t('引用论点')} · {references('point', debate.basis.argumentIds)}</p>}
     </div>}
     {writable && <>
@@ -102,8 +106,10 @@ export function DebatePanel({ room, client }: { room: RoomReadView; client: Room
       {phase === 'blocked' && <button type="button" disabled={busy} data-testid="debate-decision-retry"
         onClick={() => decide('retry')}>{t('重试发言')}</button>}
       <h4>{t('用户裁决')}</h4>
+      {inputs.length > 0 && <small className="rm-muted">{t('可在下方勾选用户消息和论点作为裁决依据。')}</small>}
       <label>{t('裁决理由（选填）')}<textarea data-testid="debate-note" rows={2} maxLength={2000}
         value={note} disabled={busy} onChange={event => setNote(event.currentTarget.value)} /></label>
+      {selectedInputs.length > 0 && <p data-testid="debate-cited-inputs">{t('引用用户消息')} · {references('input', selectedInputs)}</p>}
       {selected.length > 0 && <p>{t('引用论点')} · {references('point', selected)}</p>}
       <small className="rm-muted">{t('裁决或停止将立即结束辩论，操作不可撤销。')}</small>
       <div className="rm-actions">
@@ -114,7 +120,12 @@ export function DebatePanel({ room, client }: { room: RoomReadView; client: Room
     {error && <p role="alert">{error}</p>}
     {inputs.length > 0 && <section><h4>{t('用户消息')}</h4>
       {inputs.map((input, index) => <p key={input.id} id={`${prefix}-input-${index + 1}`} tabIndex={-1} data-testid="debate-input">
-        #{index + 1} {input.text || t('原文不可用')}
+        {writable && (input.text.trim() || selectedInputs.includes(input.id)) ? <label>
+          <input type="checkbox" disabled={busy} checked={selectedInputs.includes(input.id)} onChange={event => {
+            const checked = event.currentTarget.checked;
+            setSelectedInputs(ids => checked ? [...ids, input.id] : ids.filter(id => id !== input.id));
+          }} />{t('引用此用户消息')} #{index + 1}
+        </label> : `#${index + 1}`} {input.text || t('原文不可用')}
         {(['pro', 'con'] as const).map(side => {
           const reply = replies[side].get(input.id);
           return reply && <small key={side}> · {t(side === 'pro' ? '正方回应' : '反方回应')} {references('point', [reply])}</small>;

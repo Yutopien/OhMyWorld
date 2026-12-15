@@ -510,7 +510,8 @@ describe('Task 8.2 房间 Host 接口', () => {
     const basis = { note: '证据不足', argumentIds: [] };
     for (const patch of [{ decision: 'retry', basis }, { basis: { ...basis, note: ' ' } },
       { basis: { ...basis, note: '字'.repeat(2001) } }, { basis: { ...basis, argumentIds: ['a', 'a'] } },
-      { basis: { ...basis, actorId: 'fake' } }]) {
+      { basis: { ...basis, inputIds: ['a', 'a'] } }, { basis: { ...basis, inputIds: [' '] } },
+      { basis: { ...basis, inputIds: [{ text: '伪造原话' }] } }, { basis: { ...basis, actorId: 'fake' } }]) {
       expect(await raw({ ...action, ...patch })).toMatchObject(invalid);
     }
     expect(f.decideDebate).toHaveBeenCalledTimes(1);

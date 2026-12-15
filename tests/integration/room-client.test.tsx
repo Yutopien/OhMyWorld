@@ -169,6 +169,19 @@ describe('Web 房间使用受控 Host 契约', () => {
     expect(screen.queryByTestId('debate-send')).toBeNull();
   });
 
+  it('可单独引用未回应的用户意见，取消勾选后只提交剩余编号，缺失原文不可选', async () => {
+    const fixture = transport(room({ mode: 'debate', debate: { topic: '辩题', pro: 'worker', con: 'other', maxRounds: 1,
+      version: 7, phase: 'blocked', inputs: [{ id: 'a', text: '开场' }, { id: 'b', text: '追问' }, { id: 'c', text: '' }],
+      arguments: [] } }));
+    render(<RoomView client={fixture.client} openTrajectory={vi.fn()} />);
+    const inputs = await screen.findAllByTestId('debate-input');
+    expect(within(inputs[2]!).queryByRole('checkbox')).toBeNull();
+    for (const index of [0, 1, 0]) fireEvent.click(within(inputs[index]!).getByRole('checkbox'));
+    fireEvent.click(screen.getByTestId('debate-decision-stop'));
+    await waitFor(() => expect(fixture.recorded).toEqual([{ type: 'debateDecision', decision: 'stop', version: 7,
+      basis: { note: '', argumentIds: [], inputIds: ['b'] } }]));
+  });
+
   it('辩论到达上限后列出双方未回应的消息编号，保留房间预算入口', async () => {
     const fixture = transport(room({ mode: 'debate', debate: { topic: '辩题', pro: 'worker', con: 'other', maxRounds: 1,
       version: 7, phase: 'waiting', inputs: [{ id: 'a', text: '开场' }, { id: 'b', text: '插话' }, { id: 'c', text: '追问' }],
