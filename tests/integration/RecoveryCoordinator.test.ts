@@ -218,6 +218,63 @@ describe('Task 7.1 启动对账和用户恢复', () => {
     expect(f.ledger.get('tasks', 'unknown')?.attempt).toBe(2);
   });
 
+  it('旧结果省略回合时只在原步骤内匹配，已开始与未开始结论冲突时保留核验', () => {
+    expect(recoveryToolEvidence([
+      { type: 'tool/call', data: { turnSeq: 7, step: 1, call: { id: 'old' } } },
+      { type: 'tool/result', data: { callId: 'old', result: { error: { code: 'TOOL_NOT_STARTED' } } } },
+      { type: 'tool/call', data: { turn: 7, step: 1, callId: 'another' } },
+      { type: 'step/end', data: { turn: 7, step: 1 } },
+      { type: 'tool/result', data: { callId: 'another', code: 'TOOL_NOT_STARTED' } },
+    ])).toEqual([{ turn: '7', turnSeq: 7, step: '1', toolCallId: 'old', code: 'TOOL_OUTCOME_UNKNOWN' }]);
+  });
+
+  it('旧账本中的未知结果优先于残缺的会话投影，更新普通中断原因并拒绝未核验跳过', async () => {
+    const f = await fixture();
+    f.setSession('worker', [tool('7', 'b', 'TOOL_NOT_STARTED'), end('7', 'interrupted')]);
+    await f.ledger.put('tasks', task('old', { status: 'needs_review', reviewReason: 'interrupted_turn_open' }));
+    await f.checkpoint('old');
+    await f.ledger.put('runs', { ...f.run, status: 'needs_review', reviewReason: 'interrupted_turn_open' }, 0);
+    await f.ledger.put('interrupts', { interruptId: 'old', roomId: scope.roomId, agentId: 'worker', turnSeq: 7,
+      toolCallId: 'a', outcome: 'unknown', createdAt: base });
+    await f.recovery.startup();
+    expect(f.ledger.get('runs', scope.runId)?.reviewReason).toBe('tool_outcome_unknown');
+    expect(f.ledger.get('checkpoints', 'check-old')?.error).toBe('tool_outcome_unknown');
+    await expect(f.recovery.act(scope, user, { type: 'continue' })).resolves.toMatchObject({ continued: [], needsReview: ['old'] });
+    await expect(f.recovery.act(scope, user, { type: 'skip', subjectId: 'old' })).rejects.toThrow('核验');
+  });
+
+  it('同一编号跨步骤和跨回合复用，旧回合未知不污染新回合，重复结果不增写', async () => {
+    const f = await fixture();
+    const first = { type: 'tool/result', data: { turn: 7, step: 1, message: { toolCallId: 'a' }, code: 'TOOL_NOT_STARTED' } };
+    const second = { type: 'tool/result', data: { turn: 7, step: 2, message: { source: { kind: 'tool', callId: 'a' } },
+      error: { code: 'TOOL_OUTCOME_UNKNOWN' } } };
+    f.setSession('worker', [first, first, { type: 'tool/call', data: { turn: 7, step: 2, callId: 'a' } }, second,
+      end('7', 'interrupted'), { type: 'turn/start', data: { turn: 8 } },
+      { type: 'tool/result', data: { call: { id: 'a' }, result: { error: { code: 'TOOL_NOT_STARTED' } } } }, end('8', 'interrupted')]);
+    for (const turn of ['7', '8']) {
+      await f.ledger.put('tasks', task(turn, { claimedTurn: turn }));
+      await f.checkpoint(turn);
+    }
+    await f.recovery.startup();
+    expect(f.ledger.list('interrupts').map(row => [row.turnSeq, row.outcome])).toEqual([[7, 'known'], [7, 'unknown'], [8, 'known']]);
+    await expect(f.recovery.act(scope, user, { type: 'continue' })).resolves.toMatchObject({ continued: ['8'], needsReview: ['7'] });
+    expect(f.nativeRuntime.continueExecution).toHaveBeenCalledOnce();
+  });
+
+  it.each([{}, { toolCallId: ' ' }, { callId: 'a', message: { toolCallId: 'b' } },
+    { message: { toolCallId: 'a', source: { callId: 'b' } } }])('编号缺失或冲突时不捏造证据，也不允许其他调用放行 %j', async fields => {
+    const f = await fixture();
+    f.setSession('worker', [{ type: 'tool/result', data: { turn: 7, ...fields, error: { code: 'TOOL_OUTCOME_UNKNOWN' } } },
+      tool('7', 'safe', 'TOOL_NOT_STARTED'), end('7', 'interrupted')]);
+    await f.ledger.put('tasks', task('uncertain'));
+    await f.checkpoint('uncertain');
+    await f.recovery.startup();
+    expect(f.ledger.list('interrupts').map(row => row.toolCallId)).toEqual(['safe']);
+    expect(f.ledger.get('tasks', 'uncertain')?.reviewReason).toBe('tool_outcome_unknown');
+    await expect(f.recovery.act(scope, user, { type: 'continue' })).resolves.toMatchObject({ continued: [] });
+    expect(f.nativeRuntime.continueExecution).not.toHaveBeenCalled();
+  });
+
   it('同一回合有未开始和结果未知的调用，重启后两次继续均保留待核验与外部文件', async () => {
     const f = await fixture();
     const output = join(f.directory, 'already-written.txt');
@@ -236,12 +293,13 @@ describe('Task 7.1 启动对账和用户恢复', () => {
     expect(await readFile(output, 'utf8')).toBe('写入已发生，回执尚未落盘');
   });
 
-  it('DSH 0.2.2-rc.5 同一步补闭两个工具调用时，不因其中一个未开始而继续整个回合', async () => {
+  it.each([false, true])('DSH 同一步补闭两条结果，原生和旧版混用=%s，重复启动后仍需人工核验', async mixed => {
     const f = await fixture();
     // 取自原生 interruptedTurnClosers，调用编号在 message 内，保留实际归属字段。
     const result = (callId: string, code: string) => ({
       type: 'tool/result', surfaceOp: 'append',
-      data: { turn: 7, step: 1, message: { toolCallId: callId, source: { kind: 'tool', callId }, isError: true }, error: { code } },
+      data: { turn: 7, step: 1, ...(mixed && callId === 'second' ? { toolCallId: callId } : {}),
+        message: { toolCallId: callId, source: { kind: 'tool', callId }, isError: true }, error: { code } },
     });
     f.setSession('worker', [
       { type: 'turn/start', data: { turn: 7 } }, { type: 'step/start', data: { turn: 7, step: 1 } },
@@ -250,12 +308,24 @@ describe('Task 7.1 启动对账和用户恢复', () => {
       result('first', 'TOOL_OUTCOME_UNKNOWN'), result('second', 'TOOL_NOT_STARTED'),
       { type: 'step/end', data: { turn: 7, step: 1 } }, { type: 'turn/end', data: { turn: 7, reason: { kind: 'interrupted' } } },
     ]);
-    await f.ledger.put('tasks', task('native'));
+    await f.ledger.put('tasks', task('native', mixed ? { status: 'needs_review', reviewReason: 'interrupted_turn_open' } : {}));
     await f.checkpoint('native');
     await f.recovery.startup();
     await expect(f.recovery.act(scope, user, { type: 'continue' })).resolves.toMatchObject({ continued: [], needsReview: ['native'] });
     expect(f.nativeRuntime.continueExecution).not.toHaveBeenCalled();
-    expect(f.ledger.get('tasks', 'native')).toMatchObject({ status: 'needs_review', attempt: 1 });
+    expect(f.ledger.get('tasks', 'native')).toMatchObject({ status: 'needs_review', attempt: 1, reviewReason: 'tool_outcome_unknown' });
+    const rows = f.ledger.list('interrupts');
+    expect(rows).toMatchObject([{ toolCallId: 'first', turnSeq: 7, outcome: 'unknown' },
+      { toolCallId: 'second', turnSeq: 7, outcome: 'known', resolution: 'TOOL_NOT_STARTED' }]);
+    const notices = f.notices.length;
+    f.advance(1000);
+    await new RecoveryCoordinator(f.recoveryOptions).startup();
+    expect(f.notices).toHaveLength(notices);
+    expect(f.ledger.list('interrupts')).toEqual(rows);
+    await expect(f.recovery.act(scope, user, { type: 'skip', subjectId: 'native' })).rejects.toThrow('核验');
+    await expect(f.recovery.act(scope, user, { type: 'retry', subjectId: 'native', attempt: 1 })).rejects.toThrow('核验');
+    await expect(f.recovery.act(scope, user, { type: 'complete', input: { taskId: 'native', attempt: 1,
+      completionNote: '尚未核验', artifactsConfirmed: true } })).rejects.toThrow('核验');
   });
 
   it('先补齐意图并把在跑节点转待核验，再沿父子顺序恢复，归档和创建中成员不唤醒', async () => {

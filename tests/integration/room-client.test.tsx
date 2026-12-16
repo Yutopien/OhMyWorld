@@ -893,7 +893,11 @@ describe('节点、任务与恢复操作', () => {
       checkpoints: [], interrupts: [], artifacts: [], messageIds: [], pendingApprovalIds: [],
     });
     const safe = one('safe', '安全任务');
-    const unknown = { ...one('unknown', '待核验任务'), reviewReason: 'tool_outcome_unknown' };
+    const common = { roomId: 'room', agentId: 'worker', turnSeq: 7, createdAt: 1 };
+    const unknown: RoomRecoveryExecutionView = { ...one('unknown', '待核验任务'), reviewReason: 'tool_outcome_unknown', interrupts: [
+      { ...common, interruptId: '1', toolCallId: 'write', outcome: 'unknown' },
+      { ...common, interruptId: '2', toolCallId: 'notify', outcome: 'known', resolution: 'TOOL_NOT_STARTED' },
+    ] };
     const group = { runId: 'run', mode: 'supervisor', status: 'needs_review', canContinue: [safe], needsReview: [unknown], messages: [] } as const;
     const fixture = transport(room({ recovery: [group], pendingRecoveryCount: 2 }), (state, action) =>
       action.type === 'recover' && action.action.type === 'continue' && action.action.subjectId === undefined
@@ -905,6 +909,13 @@ describe('节点、任务与恢复操作', () => {
     fireEvent.click(panel.getByRole('button', { name: /待核验任务/ }));
     expect(panel.getByText(/工具结果未知/)).toBeTruthy();
     expect(panel.queryByRole('button', { name: '继续执行' })).toBeNull();
+    expect(panel.getByText('notify').parentElement?.textContent).toContain('工具未开始');
+    expect(panel.getByText('write').parentElement?.textContent).toContain('TOOL_OUTCOME_UNKNOWN');
+    fireEvent.click(panel.getByRole('button', { name: '跳过' }));
+    const confirm = panel.getByRole('button', { name: '确认' });
+    expect(confirm.hasAttribute('disabled')).toBe(true);
+    fireEvent.click(panel.getByLabelText('已核验工具副作用'));
+    expect(confirm.hasAttribute('disabled')).toBe(false);
     expect(fixture.recorded).toEqual([{ type: 'recover', runId: 'run', action: { type: 'continue' } }]);
   });
 

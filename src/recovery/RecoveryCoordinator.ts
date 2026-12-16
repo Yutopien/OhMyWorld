@@ -19,6 +19,8 @@ const closedRuns = new Set(['completed', 'failed', 'cancelled', 'archived']);
 export interface RecoveryToolEvidence {
   turn: string;
   turnSeq: number;
+  /** 旧日志未提供步骤时省略。 */
+  step?: string;
   toolCallId: string;
   code: 'TOOL_OUTCOME_UNKNOWN' | 'TOOL_NOT_STARTED';
 }
@@ -95,30 +97,63 @@ function turnId(value: unknown): string | undefined {
 
 /** 从原生事件读取补闭的工具结果，保留发生时的回合和调用编号。 */
 export function recoveryToolEvidence(events: readonly unknown[]): RecoveryToolEvidence[] {
-  const evidence: RecoveryToolEvidence[] = [];
-  const calls = new Map<string, string>();
+  return inspectTools(events).evidence;
+}
+
+// 一个快照只属于一个成员会话。无法可靠归属的补闭结果阻止继续，但不伪造调用编号。
+function inspectTools(events: readonly unknown[]) {
+  const results = new Map<string, RecoveryToolEvidence>();
+  const uncertain = new Set<string | undefined>();
+  const started = new Map<string, { turn: string; step: string | undefined }>();
   let activeTurn: string | undefined;
+  let activeStep: string | undefined;
   for (const raw of events) {
     const event = record(raw);
     const data = record(event?.data);
     if (!data) continue;
-    const turn = turnId(data.turn ?? data.turnSeq) ?? activeTurn;
-    if (event?.type === 'turn/start') activeTurn = turn ?? turnId(event.seq);
-    const id = data.toolCallId ?? data.callId ?? record(data.call)?.id;
-    if (event?.type === 'tool/call' && typeof id === 'string' && turn) calls.set(id, turn);
-    if (event?.type === 'tool/result' && typeof id === 'string') {
-      const result = record(data.result);
-      const error = record(result?.error ?? data.error);
-      const code = error?.code ?? result?.code ?? data.code;
-      const owner = calls.get(id) ?? turn;
-      if (owner && (code === 'TOOL_OUTCOME_UNKNOWN' || code === 'TOOL_NOT_STARTED')) {
-        const seq = Number(owner);
-        evidence.push({ turn: owner, turnSeq: Number.isSafeInteger(seq) && seq >= 0 ? seq : 0, toolCallId: id, code });
-      }
+    const explicit = turnId(data.turn ?? data.turnSeq);
+    if (event?.type === 'turn/start') {
+      activeTurn = explicit ?? turnId(event.seq);
+      activeStep = undefined;
     }
-    if (event?.type === 'turn/end') activeTurn = undefined;
+    if (event?.type === 'turn/end') { activeTurn = activeStep = undefined; }
+    if (event?.type === 'step/start') activeStep = turnId(data.step);
+    if (event?.type === 'step/end') activeStep = undefined;
+    if (event?.type === 'turn/start' || event?.type === 'turn/end' || event?.type === 'step/start' || event?.type === 'step/end') {
+      started.clear();
+    }
+    if (event?.type !== 'tool/result' && event?.type !== 'tool/call') continue;
+    const message = record(data.message);
+    const ids = [data.toolCallId, data.callId, record(data.call)?.id, message?.toolCallId,
+      record(message?.source)?.callId].filter(value => value !== undefined);
+    const id = ids[0];
+    // 旧结果可能只有调用编号。仅用当前步骤尚未结束的调用补足归属，绝不覆盖显式回合。
+    const call = typeof id === 'string' ? started.get(id) : undefined;
+    const turn = explicit ?? activeTurn ?? call?.turn;
+    const step = turnId(data.step) ?? activeStep ?? (call?.turn === turn ? call?.step : undefined);
+    if (event.type === 'tool/call') {
+      if (typeof id === 'string' && turn) started.set(id, { turn, step });
+      continue;
+    }
+    if (typeof id === 'string') started.delete(id);
+    const result = record(data.result);
+    const codes = [record(data.error)?.code, record(result?.error)?.code, result?.code, data.code];
+    if (!codes.includes('TOOL_OUTCOME_UNKNOWN') && !codes.includes('TOOL_NOT_STARTED')) continue;
+    if (!turn?.trim() || typeof id !== 'string' || !id.trim() || ids.some(value => value !== id) ||
+        (activeTurn !== undefined && activeTurn !== turn) || (activeStep !== undefined && activeStep !== step)) {
+      uncertain.add(turn?.trim() || undefined);
+      if (activeTurn) uncertain.add(activeTurn);
+      continue;
+    }
+    const seq = Number(turn);
+    const key = JSON.stringify([turn, step, id]);
+    const recorded = call?.turn === turn && (call.step === undefined || call.step === step);
+    const unknown = codes.includes('TOOL_OUTCOME_UNKNOWN') || recorded || results.get(key)?.code === 'TOOL_OUTCOME_UNKNOWN';
+    if (unknown) uncertain.add(turn);
+    results.set(key, { turn, turnSeq: Number.isSafeInteger(seq) && seq >= 0 ? seq : 0,
+      ...(step === undefined ? {} : { step }), toolCallId: id, code: unknown ? 'TOOL_OUTCOME_UNKNOWN' : 'TOOL_NOT_STARTED' });
   }
-  return evidence;
+  return { evidence: [...results.values()], requiresReview: (turn: string) => uncertain.has(turn) || uncertain.has(undefined) };
 }
 
 /** 把只读 Session 投影接到消息对账，读取 Inbox 与持久事件，查不到时保留不确定性。 */
@@ -245,7 +280,7 @@ export class RecoveryCoordinator {
 
   private async reconcileRoom(roomId: string): Promise<void> {
     const { ledger } = this.options;
-    const sessions = new Map<string, Session>();
+    const sessions = new Map<string, { session: Session; tools: ReturnType<typeof inspectTools> }>();
     const memberReasons = new Map<string, string>();
     const agents = orderedMembers(ledger.list('agents').filter(row => row.roomId === roomId));
     for (const member of agents) {
@@ -262,8 +297,9 @@ export class RecoveryCoordinator {
         if (live.kind === 'unknown-target' && live.reason === 'session_missing') session = undefined;
       }
       if (session) {
-        sessions.set(member.agentId, session);
-        await this.rememberToolEvidence(member, session);
+        const tools = inspectTools(session.events);
+        sessions.set(member.agentId, { session, tools });
+        await this.rememberToolEvidence(member, tools.evidence);
       } else {
         memberReasons.set(member.agentId, memberReasons.get(member.agentId) ?? 'session_missing');
         if (memberReasons.get(member.agentId) === 'session_missing' && member.status !== 'orphaned') {
@@ -274,6 +310,9 @@ export class RecoveryCoordinator {
         }
       }
     }
+    // 原生日志可能已不完整，不能用剩余的未开始结果覆盖账本中的未知证据。
+    const unknownTurns = new Set(ledger.list('interrupts').filter(row => row.roomId === roomId && row.outcome === 'unknown')
+      .map(row => JSON.stringify([row.agentId, String(row.turnSeq)])));
     const runs = ledger.list('runs').filter(run => run.roomId === roomId && !closedRuns.has(run.status));
     for (const run of runs) {
       const scope = scopeOf(run);
@@ -290,19 +329,30 @@ export class RecoveryCoordinator {
         const reasons: { subjectId: string; reason: string }[] = [];
         for (const subject of executionSubjects(tx, current)) {
           const memberReason = subject.assigneeId && memberReasons.get(subject.assigneeId);
-          if (memberReason && !['completed', 'cancelled', 'skipped', 'invalidated', 'awaiting_reply'].includes(subject.row.status)) {
+          const snapshot = subject.assigneeId ? sessions.get(subject.assigneeId) : undefined;
+          const { claimedTurn, reviewReason, status } = subject.row;
+          // 旧版可能只读到了同轮的未开始结果。只升级待核验项，不重开已处置节点。
+          if (status === 'needs_review' && reviewReason === 'tool_outcome_unknown') continue;
+          if (status === 'needs_review' && claimedTurn && (snapshot?.tools.requiresReview(claimedTurn) ||
+              unknownTurns.has(JSON.stringify([subject.assigneeId, claimedTurn])))) {
+            this.review(tx, current, subject, 'tool_outcome_unknown');
+            reasons.push({ subjectId: subject.id, reason: 'tool_outcome_unknown' });
+          } else if (memberReason && !['completed', 'cancelled', 'skipped', 'invalidated', 'awaiting_reply'].includes(subject.row.status)) {
             this.review(tx, current, subject, memberReason);
             reasons.push({ subjectId: subject.id, reason: memberReason });
           } else if (subject.row.status === 'needs_review' && subject.row.reviewReason === restartPending) {
-            const session = subject.assigneeId ? sessions.get(subject.assigneeId) : undefined;
-            const reason = this.startedReason(tx, current, subject, session);
+            const reason = this.startedReason(tx, current, subject, snapshot?.session);
             this.review(tx, current, subject, reason);
             reasons.push({ subjectId: subject.id, reason });
           }
         }
         const ready = tx.get('runs', run.runId) ?? current;
-        if (ready.status === 'needs_review' && ready.reviewReason === restartPending) {
-          this.writeRun(tx, { ...ready, reviewReason: reasons[0]?.reason ?? 'unknown' });
+        if (ready.status === 'needs_review' && reviewAfterRestart.has(ready.reviewReason ?? '')) {
+          if (reasons.some(item => item.reason === 'tool_outcome_unknown') && ready.reviewReason !== 'tool_outcome_unknown') {
+            this.writeRun(tx, { ...ready, reviewReason: 'tool_outcome_unknown' });
+          } else if (ready.reviewReason === restartPending) {
+            this.writeRun(tx, { ...ready, reviewReason: reasons[0]?.reason ?? 'unknown' });
+          }
         }
         return reasons;
       });
@@ -316,22 +366,30 @@ export class RecoveryCoordinator {
   private startedReason(reader: LedgerReader, run: RunRecord, subject: Subject, session: Session | undefined): string {
     if (!session) return 'unknown';
     const turn = subject.row.claimedTurn;
-    if (turn && recoveryToolEvidence(session.events).some(event => event.turn === turn && event.code === 'TOOL_OUTCOME_UNKNOWN')) {
-      return 'tool_outcome_unknown';
-    }
     if (!lastCheckpoint(reader, run.runId, subject)) return 'checkpoint_lag';
     if (!turn) return 'unknown';
     const outcome = readTurnEnd(session.events, turn);
     return !outcome || outcome === 'interrupted' ? 'interrupted_turn_open' : 'missing_result';
   }
 
-  private async rememberToolEvidence(member: AgentRecord, session: Session): Promise<void> {
+  private async rememberToolEvidence(member: AgentRecord, results: readonly RecoveryToolEvidence[]): Promise<void> {
+    if (!results.length) return;
     await this.options.ledger.transaction(tx => {
-      for (const evidence of recoveryToolEvidence(session.events)) {
-        const { turn, turnSeq, toolCallId, code } = evidence;
-        const interruptId = createHash('sha256').update(JSON.stringify([member.agentId, turn, toolCallId])).digest('hex');
+      const seen = new Set<string>();
+      for (const { turn, turnSeq, toolCallId, code, step } of results) {
+        // 首次出现沿用旧主键，只有同轮不同步骤复用编号时才扩展键。
+        const identity = [member.agentId, turn, toolCallId];
+        const key = JSON.stringify(identity);
+        const interruptId = createHash('sha256').update(seen.has(key) ? JSON.stringify([...identity, step]) : key).digest('hex');
+        seen.add(key);
         const previous = tx.get('interrupts', interruptId);
-        if (previous) continue;
+        if (previous) {
+          if (previous.outcome === 'known' && code === 'TOOL_OUTCOME_UNKNOWN') {
+            const { resolution: _stale, ...original } = previous;
+            tx.put('interrupts', { ...original, outcome: 'unknown' });
+          }
+          continue;
+        }
         const row: InterruptRecord = {
           interruptId, roomId: member.roomId, agentId: member.agentId, turnSeq, toolCallId,
           outcome: code === 'TOOL_OUTCOME_UNKNOWN' ? 'unknown' : 'known', createdAt: this.now(),
@@ -440,11 +498,11 @@ export class RecoveryCoordinator {
     const session = await this.options.sessions.read(member.sessionId);
     const turn = subject.row.claimedTurn;
     if (!session || !turn) return false;
-    const evidence = recoveryToolEvidence(session.events).filter(item => item.turn === turn);
-    if (evidence.some(item => item.code === 'TOOL_OUTCOME_UNKNOWN')) return false;
+    const tools = inspectTools(session.events);
+    if (tools.requiresReview(turn)) return false;
     if (budgetStop) {
       if (checkpoint.stopReason !== 'budget_exhausted' || checkpoint.status !== 'stopped' || !readTurnEnd(session.events, turn)) return false;
-    } else if (!evidence.some(item => item.code === 'TOOL_NOT_STARTED')) {
+    } else if (!tools.evidence.some(item => item.turn === turn && item.code === 'TOOL_NOT_STARTED')) {
       // 崩溃轮只有确认工具尚未开始才归入一键安全继续。
       return false;
     }
@@ -455,7 +513,8 @@ export class RecoveryCoordinator {
       if (!liveRun || closedRuns.has(liveRun.status) || room?.status !== 'active' || budgetBlocksExecution(room) ||
         budgetBlocksExecution(ledger.get('agents', member.agentId))) return false;
       const live = executionSubjects(ledger, liveRun).find(item => item.id === subject.id);
-      if (live?.row.status !== 'needs_review' || live.row.attempt !== subject.row.attempt) return false;
+      if (live?.row.status !== 'needs_review' || live.row.attempt !== subject.row.attempt || live.row.claimedTurn !== turn ||
+          live.row.reviewReason !== subject.row.reviewReason || live.assigneeId !== member.agentId) return false;
       const resumed = await resume({ ...scopeOf(run), member, subjectId: subject.id, attempt: subject.row.attempt, checkpoint });
       if (!resumed.turn.trim()) throw new Error('原生恢复未返回领取回合');
       return ledger.transaction(tx => {

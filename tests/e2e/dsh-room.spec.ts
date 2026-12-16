@@ -1,7 +1,7 @@
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, realpath, truncate, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
@@ -44,7 +44,7 @@ interface ModelRequest {
   tools?: { function: { name: string } }[];
 }
 
-type ToolAnswer = { tool: string; args: object; draft?: string };
+type ToolAnswer = { tool: string; args: object; draft?: string; second?: { tool: string; args: object } };
 type ModelAnswer = { text: string; tokens?: number } | ToolAnswer | { hold: true };
 type ModelScript = (request: ModelRequest) => ModelAnswer | Promise<ModelAnswer>;
 type Mode = RoomCreateSettings['mode'];
@@ -110,6 +110,7 @@ async function initializeWorktreeFixture(runtime: Runtime, workspace: string, ti
   git(root, 'commit', '-m', 'Isolated baseline');
 }
 
+const interruptionScenario = 'keeps mixed native tool interruptions under review after DSH restart and reload';
 const navigationScenario = 'creates a room from the native preset and opens it from native navigation';
 
 const test = base.extend<{ dsh: DshWeb }>({
@@ -165,7 +166,9 @@ class DshWeb {
         choices: usage ? [] : [{ index: 0, delta, finish_reason: finishReason }], ...(usage && { usage }),
       });
       const completion = 'tool' in answer ? {
-        tool_calls: [{ index: 0, id: `call_${id}`, type: 'function', function: { name: answer.tool, arguments: JSON.stringify(answer.args) } }],
+        tool_calls: (answer.second ? [answer, answer.second] : [answer]).map(({ tool, args }, index) => ({
+          index, id: index ? `call_${id}_${index}` : `call_${id}`, type: 'function', function: { name: tool, arguments: JSON.stringify(args) },
+        })),
       } : { content: answer.text };
       const tokens = 'tokens' in answer ? answer.tokens ?? 20 : 20;
       const frames = [
@@ -182,7 +185,7 @@ class DshWeb {
     }
   });
 
-  constructor(private readonly runtime: Runtime, title: string) {
+  constructor(private readonly runtime: Runtime, private readonly title: string) {
     const name = createHash('sha256').update(title).digest('hex').slice(0, 12);
     this.workspace = join(runtime.workspace, name, 'deepseek-harness', 'default-workspace');
     const home = runtime.env.DSH_HOME;
@@ -203,6 +206,9 @@ class DshWeb {
     // JSON is a YAML subset. The overlay configures only stock DSH services.
     await writeFile(patch, JSON.stringify([
       { id: 'workspace-controller', config: { documentsDirectory } },
+      ...(this.title === interruptionScenario ? [{ id: 'session-persistence-jsonl', config: {
+        root: join(this.releaseHome, 'sessions'), compression: 'none',
+      } }] : []),
       { id: 'agent-default-model', config: { provider, model } },
       { id: 'session-title-llm', disabled: true },
       { id: 'llm-deepseek', disabled: true },
@@ -262,6 +268,39 @@ class DshWeb {
       child.stdout?.destroy();
       child.stderr?.destroy();
     }
+  }
+
+  async stopAfterFirstToolCall(sessionId: string) {
+    expect(this.title).toBe(interruptionScenario);
+    await this.stop();
+    const scratch = dirname(dirname(this.releaseHome));
+    // Windows 的临时目录可能是 8.3 短路径。先展开父目录，再逐层拒绝重定向。
+    expect(basename(scratch)).toMatch(/^dshr-[a-zA-Z0-9]{6}$/);
+    const canonical = join(await realpath(tmpdir()), basename(scratch));
+    expect(await realpath(scratch)).toBe(canonical);
+    const root = join(canonical, 'profiles', basename(this.releaseHome), 'sessions');
+    expect(await realpath(root)).toBe(root);
+    const matches: { path: string; lines: string[] }[] = [];
+    for (const file of await readdir(root, { recursive: true })) {
+      if (!file.endsWith('.jsonl')) continue;
+      const path = join(root, file);
+      expect(await realpath(path)).toBe(path);
+      const lines = (await readFile(path, 'utf8')).split('\n');
+      const header = JSON.parse(lines[0]!);
+      if (header.type === 'session' && header.id === sessionId) matches.push({ path, lines });
+    }
+    expect(matches, `isolated session ${sessionId}`).toHaveLength(1);
+    const { path, lines } = matches[0]!;
+    const events = lines.map(line => line && JSON.parse(line));
+    const message = events.findLastIndex(event => event.type === 'assistant/message');
+    const calls = events[message].data.message.content.filter((block: { type: string }) => block.type === 'tool-call');
+    expect(calls).toMatchObject([{ name: 'read' }, { name: 'read' }]);
+    const first = events.findIndex((event, index) => index > message && event.type === 'tool/call');
+    expect(first).toBeGreaterThan(message);
+    expect(events[first].data.callId).toBe(calls[0].id);
+    // Preserve the native prefix byte-for-byte. DSH supplies both nested tool/result events on resume.
+    await truncate(path, Buffer.byteLength(lines.slice(0, first + 1).join('\n') + '\n'));
+    return { unknown: calls[0].id as string, notStarted: calls[1].id as string };
   }
 
   async close() {
@@ -941,6 +980,72 @@ test('restarts DSH and continues work from the recovery drawer', async ({ page, 
       memberRequests: dsh.requests.filter(hasWork).length };
   }, { timeout: 30000 }).toMatchObject({ status: 'completed', attempt: 2 });
   expect(await settings()).toMatchObject({ presetId: 'standard', pluginTemplateId: templateId });
+});
+
+test(interruptionScenario, async ({ page, dsh }) => {
+  const title = '发布验收：混合工具中断';
+  const id = await createRoom(page, dsh, title, 'supervisor', { autonomous: true });
+  const member = await addMember(page, id, '中断专员', 'E2E_INTERRUPTED_MEMBER', 'read\nnode_result');
+  const files = ['first.txt', 'second.txt'];
+  for (const file of files) await writeFile(join(dsh.workspace, file), file, { flag: 'wx' });
+  let created = false;
+  let held = false;
+  dsh.script = request => {
+    if (!created && input(request) === recoveryPrompt) {
+      created = true;
+      return scriptedTool(request, 'task_create', taskDraft(recoveryTask, 'E2E_INTERRUPTED_WORK', member.agentId));
+    }
+    if (!request.messages.some(item => item.role === 'system' && text(item).includes('E2E_INTERRUPTED_MEMBER')) ||
+        !request.messages.some(item => text(item).includes('E2E_INTERRUPTED_WORK'))) return { text: '等待工具核验' };
+    const results = request.messages.filter(item => item.role === 'tool');
+    if (!results.length) return { ...scriptedTool(request, 'read', { file_path: files[0] }),
+      second: scriptedTool(request, 'read', { file_path: files[1] }) };
+    expect(results).toHaveLength(2);
+    held = true;
+    return { hold: true };
+  };
+  await sendRoom(page, recoveryPrompt);
+  await expect.poll(() => held).toBe(true);
+  const run = (await queryRoom(page, id)).runs.find(row => row.tasks.some(task => task.title === recoveryTask))!;
+  const task = run.tasks.find(row => row.title === recoveryTask)!;
+  expect(task).toMatchObject({ status: 'running', attempt: 1 });
+  const calls = await dsh.stopAfterFirstToolCall(member.sessionId);
+  dsh.script = () => ({ hold: true });
+  await dsh.start();
+  await page.goto(dsh.url);
+  for (const refresh of [false, true]) {
+    if (refresh) await page.reload();
+    await reopenRoom(page, title);
+    const recovery = await drawer(page, '待恢复');
+    const review = recovery.locator('section').filter({ has: page.getByRole('heading', { name: '需逐条核验' }) });
+    const card = review.locator('.room-drawer-card').filter({ has: page.getByRole('button', { name: new RegExp(recoveryTask) }) });
+    await card.getByRole('button', { name: new RegExp(recoveryTask) }).click();
+    await expect(card.getByRole('alert')).toContainText('工具结果未知');
+    await expect(card.getByRole('heading', { name: '工具中断证据' })).toBeVisible();
+    const evidence = (callId: string) => card.getByRole('listitem').filter({ has: page.getByText(callId, { exact: true }) });
+    await expect(evidence(calls.unknown)).toContainText('TOOL_OUTCOME_UNKNOWN');
+    await expect(evidence(calls.notStarted)).toContainText('工具未开始');
+    await expect(evidence(calls.notStarted)).toContainText('TOOL_NOT_STARTED');
+    await expect(recovery.getByRole('button', { name: /^(一键继续|继续执行)$/ })).toHaveCount(0);
+    await card.getByRole('button', { name: '重试', exact: true }).click();
+    await expect(card.getByRole('checkbox', { name: '已核验工具副作用' })).not.toBeChecked();
+    await expect(card.getByRole('button', { name: '确认', exact: true })).toBeDisabled();
+    const result = await host(page, { operation: 'action', roomId: id, action: { type: 'recover', runId: run.runId,
+      action: refresh ? { type: 'continue' } : { type: 'continue', subjectId: task.taskId } } });
+    expect(result).toMatchObject({ continued: [], needsReview: [task.taskId] });
+    const current = await queryRoom(page, id);
+    expect(current.runs.flatMap(row => row.tasks).find(row => row.taskId === task.taskId)).toMatchObject({
+      status: 'needs_review', reviewReason: 'tool_outcome_unknown', attempt: 1,
+    });
+    const group = current.recovery.find(row => row.runId === run.runId)!;
+    expect(group.canContinue).toHaveLength(0);
+    const item = group.needsReview.find(row => row.execution.subjectId === task.taskId)!;
+    expect(item.interrupts).toHaveLength(2);
+    expect(item.interrupts).toEqual(expect.arrayContaining([
+      expect.objectContaining({ toolCallId: calls.unknown, outcome: 'unknown' }),
+      expect.objectContaining({ toolCallId: calls.notStarted, outcome: 'known' }),
+    ]));
+  }
 });
 
 test('acknowledges a token budget alert', async ({ page, dsh }) => {

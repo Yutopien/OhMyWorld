@@ -147,7 +147,8 @@ function RecoveryExecution({ item, safe, selector, messages, jump, ...props }: R
         {item.interrupts.length > 0 && <section>
           <h6>{t('工具中断证据')}</h6>
           <ul>{item.interrupts.map(row => <li key={row.interruptId}>
-            <code>{row.toolCallId}</code> · {t('回合')} {row.turnSeq} · {row.outcome === 'unknown' ? 'TOOL_OUTCOME_UNKNOWN' : t('结果已知')}
+            <code>{row.toolCallId}</code> · {t('回合')} {row.turnSeq} · {row.outcome === 'unknown' ? 'TOOL_OUTCOME_UNKNOWN'
+              : t(row.resolution === 'TOOL_NOT_STARTED' ? '工具未开始' : '结果已知')}
             {row.resolution && ` · ${row.resolution}`}
           </li>)}</ul>
         </section>}

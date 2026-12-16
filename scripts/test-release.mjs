@@ -16,6 +16,7 @@ const scenarios = [
   'runs a supervisor plan and gates the handoff between resident members',
   'runs an A to B pipeline with a verified manifest and artifact files',
   'restarts DSH and continues work from the recovery drawer',
+  'keeps mixed native tool interruptions under review after DSH restart and reload',
   'acknowledges a token budget alert',
   'alternates private debate sessions, answers an interruption and records the user verdict',
   'commits and merges an isolated member worktree',
