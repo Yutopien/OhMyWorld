@@ -218,6 +218,46 @@ describe('Task 7.1 启动对账和用户恢复', () => {
     expect(f.ledger.get('tasks', 'unknown')?.attempt).toBe(2);
   });
 
+  it('同一回合有未开始和结果未知的调用，重启后两次继续均保留待核验与外部文件', async () => {
+    const f = await fixture();
+    const output = join(f.directory, 'already-written.txt');
+    await writeFile(output, '写入已发生，回执尚未落盘');
+    f.setSession('worker', [tool('7', 'second', 'TOOL_NOT_STARTED'), tool('7', 'first', 'TOOL_OUTCOME_UNKNOWN'), end('7', 'interrupted')]);
+    await f.ledger.put('tasks', task('mixed'));
+    await f.checkpoint('mixed');
+    await f.recovery.startup();
+    for (let i = 0; i < 2; i++) {
+      await expect(f.recovery.act(scope, user, { type: 'continue', subjectId: 'mixed' }))
+        .resolves.toMatchObject({ continued: [], needsReview: ['mixed'] });
+    }
+    expect(f.nativeRuntime.continueExecution).not.toHaveBeenCalled();
+    expect(f.ledger.get('tasks', 'mixed')).toMatchObject({ status: 'needs_review', reviewReason: 'tool_outcome_unknown', attempt: 1 });
+    expect(f.ledger.list('interrupts')).toHaveLength(2);
+    expect(await readFile(output, 'utf8')).toBe('写入已发生，回执尚未落盘');
+  });
+
+  it('DSH 0.2.2-rc.5 同一步补闭两个工具调用时，不因其中一个未开始而继续整个回合', async () => {
+    const f = await fixture();
+    // 取自原生 interruptedTurnClosers，调用编号在 message 内，保留实际归属字段。
+    const result = (callId: string, code: string) => ({
+      type: 'tool/result', surfaceOp: 'append',
+      data: { turn: 7, step: 1, message: { toolCallId: callId, source: { kind: 'tool', callId }, isError: true }, error: { code } },
+    });
+    f.setSession('worker', [
+      { type: 'turn/start', data: { turn: 7 } }, { type: 'step/start', data: { turn: 7, step: 1 } },
+      { type: 'assistant/message', data: { turn: 7, step: 1, message: { content: ['first', 'second'].map(id => ({ type: 'tool-call', id })) } } },
+      { type: 'tool/call', data: { turn: 7, step: 1, callId: 'first' } },
+      result('first', 'TOOL_OUTCOME_UNKNOWN'), result('second', 'TOOL_NOT_STARTED'),
+      { type: 'step/end', data: { turn: 7, step: 1 } }, { type: 'turn/end', data: { turn: 7, reason: { kind: 'interrupted' } } },
+    ]);
+    await f.ledger.put('tasks', task('native'));
+    await f.checkpoint('native');
+    await f.recovery.startup();
+    await expect(f.recovery.act(scope, user, { type: 'continue' })).resolves.toMatchObject({ continued: [], needsReview: ['native'] });
+    expect(f.nativeRuntime.continueExecution).not.toHaveBeenCalled();
+    expect(f.ledger.get('tasks', 'native')).toMatchObject({ status: 'needs_review', attempt: 1 });
+  });
+
   it('先补齐意图并把在跑节点转待核验，再沿父子顺序恢复，归档和创建中成员不唤醒', async () => {
     const f = await fixture();
     await f.ledger.beginIntent({ key: 'creation-intent', action: 'creating', targetId: 'worker' });
