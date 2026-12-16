@@ -336,6 +336,28 @@ describe('Task 6.2 运行协调与任务推进', () => {
     expect(f.notices).toEqual([]);
   });
 
+  it('旧指派送达后改验收，迟来的旧领取回执不能让旧版结果入账', async () => {
+    const f = await fixture();
+    const manager = new TaskManager({ ledger: f.ledger, appendAssignment: f.bus.append.bind(f.bus), now: () => now });
+    await f.seedTask(task('A', { execution: 'existing-member' }));
+    await f.coordinator.reconcile(scope);
+    const first = f.assignment('A')!;
+    const evidence = { kind: 'multiagent-room', messageId: first.messageId, runId, from: first.from };
+    const sessionId = f.worker.sessionId;
+    await f.bus.onInboxReceipt({ kind: 'inserted', sessionId, evidence });
+    await manager.updateTask(scope, user, { taskId: 'A', taskVersion: 1, acceptance: ['v2'] });
+    expect(f.dispatchRequests()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ taskVersion: 1, status: 'delivered' }),
+      expect.objectContaining({ taskVersion: 2, status: 'queued' }),
+    ]));
+    await f.bus.onInboxReceipt({ kind: 'claimed', sessionId, turn: 'turn-a', evidence });
+    await f.coordinator.onInboxClaimed({ ...scope, sessionId, turn: 'turn-a', messageId: first.messageId });
+    await expect(f.completions.writeNodeResult(scope, { source: 'model', agentId: 'worker', senderTurn: 'turn-a' }, resultInput('A')))
+      .rejects.toMatchObject({ code: 'node/version-conflict' });
+    expect(f.ledger.get('tasks', 'A')).toMatchObject({ taskVersion: 2, acceptance: ['v2'], attempt: 1 });
+    expect(f.ledger.list('mailbox').filter(row => row.kind === 'node_result')).toEqual([]);
+  });
+
   it('排队、送达、领取三个事件只在领取时写开工与开始检查点', async () => {
     const f = await fixture();
     await f.ledger.put('tasks', task('A'));
@@ -357,6 +379,31 @@ describe('Task 6.2 运行协调与任务推进', () => {
     await f.coordinator.onInboxClaimed({ roomId, runId, sessionId: f.worker.sessionId, turn: 'turn-a' });
     expect(f.ledger.get('tasks', 'A')).toMatchObject({ status: 'running', claimedTurn: 'turn-a' });
     expect(f.ledger.list('checkpoints')).toMatchObject([{ subjectType: 'task', subjectId: 'A', status: 'running', attempt: 1 }]);
+  });
+
+  it('领取后拒绝合同变更，取消后迟到的结果和收轮都不能放行下游', async () => {
+    const f = await fixture();
+    await f.seedTask(task('B', { assigneeId: 'reviewer', dependsOn: ['A'] }));
+    await f.seedTaskAndClaim(task('A'));
+    const original = f.ledger.get('tasks', 'A');
+    expect(original).toMatchObject({ status: 'running', claimedTurn: 'turn-a' });
+    const contract = { taskId: 'A', taskVersion: 1 };
+    for (const change of [{ acceptance: ['补充验收'] }, { writeScope: ['new.md'] }, { assigneeId: 'reviewer' }]) {
+      await expect(f.tasks.updateTask(scope, user, { ...contract, ...change }))
+        .rejects.toMatchObject({ code: 'task/update-conflict' });
+    }
+    expect(f.ledger.get('tasks', 'A')).toEqual(original);
+    expect(f.dispatchRequests()).toHaveLength(1);
+    expect(f.ledger.list('audit').filter(row => row.action === 'task_update')).toEqual([]);
+    await f.tasks.updateTask(scope, user, { ...contract, status: 'cancelled' });
+    await expect(f.completions.writeNodeResult(scope, { source: 'model', agentId: 'worker', senderTurn: 'turn-a' }, resultInput('A')))
+      .rejects.toMatchObject({ code: 'node/version-conflict' });
+    await f.coordinator.onTurnEnd({ ...scope, sessionId: f.worker.sessionId, turn: 'turn-a', outcome: 'completed' });
+    await f.coordinator.reconcile(scope);
+    expect(f.ledger.get('tasks', 'A')).toMatchObject({ status: 'cancelled', taskVersion: 2, attempt: 1 });
+    expect(f.ledger.list('checkpoints')).toMatchObject([{ subjectId: 'A', attempt: 1, status: 'stopped' }]);
+    expect(f.ledger.list('mailbox').filter(row => row.kind === 'node_result')).toEqual([]);
+    expect(f.dispatchRequests().filter(row => row.taskId === 'B')).toEqual([]);
   });
 
   it('缺结果、回合不符或审批未过都不派下游，三项齐备后只派一次', async () => {
