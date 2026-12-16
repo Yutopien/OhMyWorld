@@ -962,6 +962,48 @@ describe('Task 8.2 房间 Host 接口', () => {
     expect((await f.query<RoomReadView>({ type: 'room' })).status).toBe('active');
   });
 
+  it('即使房主传入确认标志也不能把房间或成员归档升级为物理删除', async () => {
+    const f = await fixture();
+    const before = () => ({ rooms: f.ledger.list('rooms'), agents: f.ledger.list('agents'),
+      runs: f.ledger.list('runs'), audit: f.ledger.list('audit') });
+    const initial = before();
+    for (const action of [
+      { type: 'hardDeleteRoom', confirm: true }, { type: 'hardDeleteMember', agentId: workerId, confirm: true },
+      { type: 'archiveRoom', hardDelete: true }, { type: 'archiveMember', agentId: workerId, hardDelete: true },
+    ]) {
+      expect(await f.endpoints.handle(owner, { roomId: main.roomId, operation: 'action', action }))
+        .toMatchObject({ ok: false, error: { code: 'room/invalid-request' } });
+    }
+    expect(before()).toEqual(initial);
+    expect(f.nativeArchive).not.toHaveBeenCalled();
+    expect(f.nativeStop).not.toHaveBeenCalled();
+  });
+
+  it('归档中途失败时保留意图，恢复先补齐原归档审计且不复活已单独归档的成员', async () => {
+    const f = await fixture();
+    unwrap(await f.action({ type: 'archiveMember', agentId: workerId }));
+    const worker = f.ledger.get('agents', workerId);
+    const otherRun = f.ledger.get('runs', other.runId);
+    f.nativeArchive.mockClear().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('模拟第二个会话归档失败'));
+    expect(await f.action({ type: 'archiveRoom' })).toMatchObject({ ok: false });
+    expect(f.nativeArchive).toHaveBeenCalledTimes(2);
+    expect(f.ledger.get('rooms', main.roomId)).toMatchObject({ status: 'archived', archivedBy: owner.userId });
+    const history = () => f.ledger.list('audit').filter(row => row.targetType === 'room' && row.targetId === main.roomId);
+    const intents = history().filter(row => row.action === 'lifecycle/intent' && row.detail.operation === 'archiveRoom');
+    expect(intents).toHaveLength(1);
+    expect(history().filter(row => row.action === 'archive')).toHaveLength(0);
+    const archiveId = intents[0]!.auditId;
+    unwrap(await f.action({ type: 'restoreRoom' }));
+    expect(history().filter(row => row.action === 'archive')).toEqual([
+      expect.objectContaining({ actorId: owner.userId, detail: expect.objectContaining({ lifecycleIntentId: archiveId }) }),
+    ]);
+    expect(history().find(row => row.action === 'restore')?.detail.archiveId).toBe(archiveId);
+    expect(f.ledger.get('agents', workerId)).toEqual(worker);
+    expect(f.ledger.get('agents', reviewerId)).toMatchObject({ status: 'active', inRoster: true });
+    expect(f.ledger.get('runs', main.runId)?.status).toBe('needs_review');
+    expect(f.ledger.get('runs', other.runId)).toEqual(otherRun);
+  });
+
   it('受控 Host 分别执行单成员清队列和整房终止', async () => {
     const f = await fixture();
     unwrap(await f.action({ type: 'clearQueue', agentId: workerId }));
