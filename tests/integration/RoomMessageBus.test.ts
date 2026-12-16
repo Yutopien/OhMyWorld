@@ -137,6 +137,31 @@ describe('Task 4.1 消息总线和原生回执', () => {
     expect(s.row(system.messageId)).toMatchObject({ kind: 'system_notice', deliveryMode: 'immediate' });
   });
 
+  it('同名房间的成员不能互相点名或冒充发送者，广播重放只投递给本房成员', async () => {
+    const s = await setup('roundtable');
+    const outside = { ...member('outside'), roomId: 'another-room' };
+    await s.ledger.transaction(tx => {
+      tx.put('rooms', { ...s.room, roomId: outside.roomId });
+      tx.put('agents', outside);
+      tx.put('agents', { ...member('namesake', outside.agentId), roomId: outside.roomId, name: worker.name });
+    });
+    for (const to of [outside.agentId, outside.name]) {
+      await expect(s.bus.publish(s.request({ to }))).rejects.toMatchObject({ code: 'room/unknown-target' });
+    }
+    await expect(s.bus.publish(s.request({ actor: { source: 'model', agent: outside }, senderSessionId: outside.sessionId })))
+      .rejects.toMatchObject({ code: 'room/forbidden-target' });
+    expect(s.ledger.list('mailbox')).toEqual([]);
+    const request = s.request({ to: 'broadcast' });
+    const [first, replay] = await Promise.all([s.bus.publish(request), s.bus.publish(request)]);
+    expect(replay).toEqual(first);
+    expect(s.ledger.list('mailbox').map(row => row.targetId).sort()).toEqual([peer.agentId, worker.agentId]);
+    await s.bus.onSenderTurnEnd(root.sessionId, request.senderTurn!, 'completed');
+    await s.bus.flush();
+    expect(s.attempts.map(item => item.agentId).sort()).toEqual([peer.agentId, worker.agentId]);
+    const named = await s.bus.publish(s.request({ to: worker.name, senderTurn: 'sender-2' }));
+    expect(s.row(named.messageId)?.targetId).toBe(worker.agentId);
+  });
+
   it('提问与显式收轮汇报走屏障，进度通知立即处理，只有匹配的正常发送轮才放行', async () => {
     const s = await setup();
     const question = await s.bus.publish(s.request({ kind: 'question' }));

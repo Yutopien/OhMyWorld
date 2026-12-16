@@ -1,7 +1,8 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
 import { DomainFacility } from '@deepseek-ai/dsh-storage-domain';
 import { JsonStorageBackend } from '@deepseek-ai/dsh-storage-json';
@@ -15,6 +16,7 @@ import { roomPhase } from '../../src/contracts';
 import type { RoomDashboardEntry, RoomAction, RoomChangePoll, RoomCreateSettings, RoomHostRequest, RoomHostResult, RoomQuery, RoomSkillOption } from '../../src/contracts';
 import type { RoomApprovalView, RoomReadView, RoomReportDetailView, RoomTimelineEventView } from '../../src/contracts/room-views';
 import { ApprovalManager, BudgetMonitor, RoomSetup, TaskManager, TemplateCatalog } from '../../src/domain';
+import { artifactObjectPath, storeArtifact } from '../../src/domain/ArtifactRegistry';
 import { registerRoomEndpoints, RoomEndpoints } from '../../src/host-api/room-endpoints';
 import type { RoomHostPorts, RoomWebContext } from '../../src/host-api';
 import { templateStorageSpec, templateStore } from '../../src/host-api/template-store';
@@ -309,6 +311,43 @@ it('产物列表限定房间和运行，校验不接受客户端路径、其他�
   }
   expect(await f.send({ ...request, query: { ...request.query, path: '../other' } } as RoomHostRequest))
     .toMatchObject({ ok: false, error: { code: 'room/invalid-request' } });
+});
+
+it('同工作区两房复用相同内容对象，访问权和历史副本核验仍按房间隔离', async () => {
+  const f = await fixture();
+  const bytes = Buffer.from('相同的交付内容');
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  const register = async (scope: typeof main) => {
+    const row = { ...scope, artifactId: createHash('sha256').update(scope.roomId).digest('hex'),
+      subjectType: 'task', subjectId: 'report', attempt: 1, source: 'result.txt', sha256, size: bytes.length, createdAt: epoch,
+      historyPath: `.multiagent/artifacts/${scope.runId}/report/history/task/1/${'b'.repeat(64)}/files/0/result.txt` } as const;
+    const path = join(f.workspace, row.historyPath);
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, bytes);
+    storeArtifact(f.workspace, row);
+    await f.ledger.put('artifacts', row);
+    return row;
+  };
+  const a = await register(main);
+  const b = await register(other);
+  const check = (roomId: string, artifactId: string, user = owner) =>
+    f.send({ roomId, operation: 'query', query: { type: 'verifyArtifact', artifactId } }, user);
+  expect(unwrap(await check(main.roomId, a.artifactId))).toBe('verified');
+  expect(unwrap(await check(other.roomId, b.artifactId, guest))).toBe('verified');
+  expect(unwrap(await f.send({ roomId: other.roomId, operation: 'query', query: { type: 'artifacts' } }, guest))).toEqual([b]);
+  expect(await check(other.roomId, a.artifactId, guest)).toMatchObject(forbidden);
+  expect(await check(main.roomId, a.artifactId, guest)).toMatchObject(forbidden);
+  expect(await check(main.roomId, b.artifactId)).toMatchObject(forbidden);
+  await writeFile(join(f.workspace, a.historyPath), Buffer.alloc(bytes.length));
+  expect(unwrap(await check(main.roomId, a.artifactId))).toBe('corrupt');
+  expect(unwrap(await check(other.roomId, b.artifactId, guest))).toBe('verified');
+  // 复原 A 的历史，再单独破坏共用对象，区分两种故障的影响范围。
+  await writeFile(join(f.workspace, a.historyPath), bytes);
+  expect(unwrap(await check(main.roomId, a.artifactId))).toBe('verified');
+  await writeFile(join(f.workspace, artifactObjectPath(sha256)), Buffer.alloc(bytes.length));
+  expect(unwrap(await check(main.roomId, a.artifactId))).toBe('corrupt');
+  expect(unwrap(await check(other.roomId, b.artifactId, guest))).toBe('corrupt');
+  expect(await check(other.roomId, a.artifactId, guest)).toMatchObject(forbidden);
 });
 
 it('摘要和原文先核验根会话，拒绝任意路径、额外身份和多引用', async () => {
